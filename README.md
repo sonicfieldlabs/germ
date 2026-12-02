@@ -8,10 +8,10 @@ listened to, and traced through lineage. A listening from Oída can become a
 prompt or source in GERM; a successful render can become a descendant in
 Akousmata and return to Oída for another listening.
 
-Current release: `0.8.1` (GitHub, 14 November 2026).
-Its generator catalogue names each model's purpose (music, sfx or any), size and a
-recommended duration, so a listening loop can sound with Small Music after a musical
-ear and Small SFX otherwise. 0.8.0 was the release of 4 November and 0.7.0 that of 14 October 2026.
+Current release: `0.8.1` (see [CHANGELOG.md](CHANGELOG.md) for release history).
+Its generator catalogue names each model's purpose (`music`, `sfx`, or `any`),
+size, and recommended duration, so a listening loop can sound with Small Music
+after a musical ear and Small SFX otherwise.
 
 GERM is part of two Sonic Field Labs constellations: it cultivates within
 [The Listening Stack](https://sonicfield.org/stack) and describes its material
