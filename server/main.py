@@ -124,12 +124,16 @@ def owner_identity() -> dict[str, object]:
     }
 
 
+_CORS_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("GERM_ALLOWED_ORIGINS", "").split(",")
+    if origin.strip()
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[],
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_origins=_CORS_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -224,6 +228,11 @@ def root() -> dict[str, str]:
 
 @app.get("/docs", include_in_schema=False)
 def api_docs() -> HTMLResponse:
+    if os.getenv("GERM_ENABLE_DOCS", "0").strip().lower() not in {"1", "true", "yes"}:
+        return JSONResponse(
+            status_code=404,
+            content={"detail": "Interactive Swagger docs are disabled by default (set GERM_ENABLE_DOCS=1 to enable)."},
+        )
     response = get_swagger_ui_html(
         openapi_url=app.openapi_url,
         title=f"{PRODUCT_NAME} — documentation",
