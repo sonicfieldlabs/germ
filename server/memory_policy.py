@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import os
 import re
 
 import httpx
@@ -141,7 +140,9 @@ class AdmissionSession:
         An Oída without the batch route, or any failure, leaves each record to be read on
         its own when it is checked; nothing is assumed from a failed prefetch.
         """
-        if not os.getenv("LISTENINGSTACK_WORKSPACE_ID"):
+        from server.workspace_compat import workspace_id
+
+        if not workspace_id():
             return
         from server.registry import settings
 
@@ -252,7 +253,9 @@ def admitted_pure(store, identifier, pure, session):
     forgotten = getattr(store, "forgotten", lambda _: None)(identifier)
     if forgotten or pure["covenant_blocks"]:
         raise HTTPException(423, "Selected memory is withheld or forgotten")
-    if os.getenv("LISTENINGSTACK_WORKSPACE_ID"):
+    from server.workspace_compat import workspace_id
+
+    if workspace_id():
         try:
             current = session.current(identifier)
             current_digest = current["record_sha256"] if "record_sha256" in current else digest(current.get("record"))
@@ -272,7 +275,9 @@ def admitted_record(store, record, session=None, with_digest=False):
         raise HTTPException(423, "Selected memory is withheld or forgotten")
     # In a managed workspace Oída owns the current (not only archived) policy.
     # Standalone GERM uses the canonical store and cumulative covenant above.
-    if os.getenv("LISTENINGSTACK_WORKSPACE_ID"):
+    from server.workspace_compat import workspace_id
+
+    if workspace_id():
         try:
             if session is not None:
                 current = session.current(identifier)

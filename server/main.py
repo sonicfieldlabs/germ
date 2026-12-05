@@ -16,6 +16,11 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from server.playback import install_playback_gate
 from server.config import get_settings
 from server.identity import LEGACY_ENGINE_NAME, PRODUCT_DESCRIPTION, PRODUCT_NAME, __version__
+from server.workspace_compat import (
+    workspace_binding_headers,
+    workspace_generation,
+    workspace_id,
+)
 from server.routes import (
     akousma,
     audio_tools,
@@ -81,8 +86,8 @@ app = FastAPI(
     docs_url=None,
 )
 
-_WORKSPACE_ID = os.getenv("LISTENINGSTACK_WORKSPACE_ID")
-_WORKSPACE_GENERATION = os.getenv("LISTENINGSTACK_WORKSPACE_GENERATION")
+_WORKSPACE_ID = workspace_id()
+_WORKSPACE_GENERATION = workspace_generation()
 _WORKSPACE_BINDING = hashlib.sha256(
     json.dumps(
         ["germ", _WORKSPACE_ID, _WORKSPACE_GENERATION, str(settings.output_root.resolve())],
@@ -98,11 +103,10 @@ async def workspace_admission(request: Request, call_next):
         and _WORKSPACE_GENERATION
         and request.method.upper() not in {"GET", "HEAD", "OPTIONS"}
     ):
-        supplied = (
-            request.headers.get("x-centaur-workspace"),
-            request.headers.get("x-centaur-generation"),
-            request.headers.get("x-centaur-binding"),
-        )
+        try:
+            supplied = workspace_binding_headers(request.headers)
+        except ValueError:
+            supplied = None
         if supplied != (_WORKSPACE_ID, _WORKSPACE_GENERATION, _WORKSPACE_BINDING):
             return JSONResponse(
                 status_code=409,
@@ -124,12 +128,16 @@ def owner_identity() -> dict[str, object]:
     }
 
 
+_CORS_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("GERM_ALLOWED_ORIGINS", "").split(",")
+    if origin.strip()
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[],
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_origins=_CORS_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -224,6 +232,11 @@ def root() -> dict[str, str]:
 
 @app.get("/docs", include_in_schema=False)
 def api_docs() -> HTMLResponse:
+    if os.getenv("GERM_ENABLE_DOCS", "0").strip().lower() not in {"1", "true", "yes"}:
+        return JSONResponse(
+            status_code=404,
+            content={"detail": "Interactive Swagger docs are disabled by default (set GERM_ENABLE_DOCS=1 to enable)."},
+        )
     response = get_swagger_ui_html(
         openapi_url=app.openapi_url,
         title=f"{PRODUCT_NAME} — documentation",

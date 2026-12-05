@@ -14,14 +14,14 @@ overrides = [
 
 [[package]]
 name = "akouo-contract"
-version = "0.13.1"
-source = { path = "vendor/akouo_contract-0.13.1-py3-none-any.whl" }
+version = "0.13.2"
+source = { path = "vendor/akouo_contract-0.13.2-py3-none-any.whl" }
 dependencies = [
     { name = "jsonschema" },
     { name = "referencing" },
 ]
 wheels = [
-    { filename = "akouo_contract-0.13.1-py3-none-any.whl", hash = "sha256:5e871a53952beae7469f15fe5f0911653cbbf352aaf7683db96020dc33573c38" },
+    { filename = "akouo_contract-0.13.2-py3-none-any.whl", hash = "sha256:b1b8861abbb2a0582276f389423e2262edfa296102db9715570733a2c665b872" },
 ]
 
 [package.metadata]
@@ -32,14 +32,14 @@ requires-dist = [
 
 [[package]]
 name = "akousma"
-version = "0.11.0"
-source = { path = "vendor/akousma-0.11.0-py3-none-any.whl" }
+version = "0.11.1"
+source = { path = "vendor/akousma-0.11.1-py3-none-any.whl" }
 dependencies = [
     { name = "jsonschema" },
     { name = "referencing" },
 ]
 wheels = [
-    { filename = "akousma-0.11.0-py3-none-any.whl", hash = "sha256:3f5e086d285ac36bf80be506d85756f7934d76357cd77822e114dccf6a0e87ca" },
+    { filename = "akousma-0.11.1-py3-none-any.whl", hash = "sha256:95316708691bbde33b2a33a35cf92ce5c883f986b155c02e4f03b076dfca7174" },
 ]
 
 [package.metadata]
@@ -52,8 +52,8 @@ provides-extras = ["dev"]
 
 [[package]]
 name = "akousmata"
-version = "0.10.0"
-source = { path = "vendor/akousmata-0.10.0-py3-none-any.whl" }
+version = "0.10.2"
+source = { path = "vendor/akousmata-0.10.2-py3-none-any.whl" }
 dependencies = [
     { name = "akouo-contract" },
     { name = "akousma" },
@@ -64,13 +64,13 @@ dependencies = [
     { name = "uvicorn" },
 ]
 wheels = [
-    { filename = "akousmata-0.10.0-py3-none-any.whl", hash = "sha256:7c12297ddf7d40e4c579d40581d8c232ee4b55271c8362bdd5b5dc7f72f25508" },
+    { filename = "akousmata-0.10.2-py3-none-any.whl", hash = "sha256:9cb1cd274294199d6c400eda844f92aee0459cc93a22961cd76eac04c2c832f5" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "akouo-contract", specifier = ">=0.12.1" },
-    { name = "akousma", specifier = ">=0.11.0" },
+    { name = "akouo-contract", specifier = ">=0.13.2" },
+    { name = "akousma", specifier = ">=0.11.1" },
     { name = "fastapi", specifier = ">=0.139" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27" },
     { name = "httpx2", marker = "extra == 'dev'", specifier = ">=2.12,<3" },
@@ -437,9 +437,9 @@ spectral = [
 
 [package.metadata]
 requires-dist = [
-    { name = "akouo-contract", path = "vendor/akouo_contract-0.13.1-py3-none-any.whl" },
-    { name = "akousma", path = "vendor/akousma-0.11.0-py3-none-any.whl" },
-    { name = "akousmata", marker = "python_full_version >= '3.11' and extra == 'spectral'", path = "vendor/akousmata-0.10.0-py3-none-any.whl" },
+    { name = "akouo-contract", path = "vendor/akouo_contract-0.13.2-py3-none-any.whl" },
+    { name = "akousma", path = "vendor/akousma-0.11.1-py3-none-any.whl" },
+    { name = "akousmata", marker = "python_full_version >= '3.11' and extra == 'spectral'", path = "vendor/akousmata-0.10.2-py3-none-any.whl" },
     { name = "anyio", specifier = ">=4.16.0,<5" },
     { name = "fastapi", specifier = ">=0.164.0" },
     { name = "fsspec", marker = "extra == 'python-provider'", specifier = ">=2026.6.0" },
