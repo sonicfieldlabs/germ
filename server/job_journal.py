@@ -37,10 +37,12 @@ class JobJournal:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, request_key TEXT UNIQUE NOT NULL, digest TEXT NOT NULL, binding TEXT NOT NULL, state TEXT NOT NULL, body TEXT NOT NULL)"
             )
+        from server.workspace_compat import workspace_generation, workspace_id
+
         self.binding = json.dumps(
             [
-                os.getenv("LISTENINGSTACK_WORKSPACE_ID"),
-                os.getenv("LISTENINGSTACK_WORKSPACE_GENERATION"),
+                workspace_id(),
+                workspace_generation(),
                 str(Path(root).resolve()),
             ],
             separators=(",", ":"),

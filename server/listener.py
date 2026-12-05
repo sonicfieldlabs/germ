@@ -3,7 +3,6 @@ from __future__ import annotations
 import array
 import json
 import math
-import os
 import sys
 import wave
 from collections import deque
@@ -60,8 +59,14 @@ GESTURE_WORDS = {
 
 
 def _oida_workspace_headers() -> dict[str, str]:
-    workspace_id = os.getenv("LISTENINGSTACK_WORKSPACE_ID")
-    generation = os.getenv("LISTENINGSTACK_WORKSPACE_GENERATION")
+    from server.workspace_compat import (
+        outbound_workspace_headers,
+        workspace_generation,
+        workspace_id as resolve_workspace_id,
+    )
+
+    workspace_id = resolve_workspace_id()
+    generation = workspace_generation()
     if not workspace_id or not generation:
         return {}
     try:
@@ -80,11 +85,7 @@ def _oida_workspace_headers() -> dict[str, str]:
         or not isinstance(identity.get("binding"), str)
     ):
         raise HTTPException(409, "Oída workspace binding does not match GERM")
-    return {
-        "X-Centaur-Workspace": workspace_id,
-        "X-Centaur-Generation": generation,
-        "X-Centaur-Binding": identity["binding"],
-    }
+    return outbound_workspace_headers(workspace_id, generation, identity["binding"])
 
 
 def enhance_prompt(request: ListenerEnhanceRequest) -> ListenerEnhanceResult:

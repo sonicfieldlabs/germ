@@ -3,42 +3,33 @@
   "packages": [
     {
       "distribution": "akouo-contract",
-      "version": "0.13.1",
-      "wheel": "vendor/akouo_contract-0.13.1-py3-none-any.whl",
-      "sha256": "5e871a53952beae7469f15fe5f0911653cbbf352aaf7683db96020dc33573c38",
+      "version": "0.13.2",
+      "wheel": "vendor/akouo_contract-0.13.2-py3-none-any.whl",
+      "sha256": "b1b8861abbb2a0582276f389423e2262edfa296102db9715570733a2c665b872",
       "source_repository": "akouo",
-      "base_commit": "387c9f6decf8cc135b7df638ab7fca96a3a7353d",
+      "base_commit": "836ac98dc63147977a1d3937846a376407e2ce3e",
       "build_state": "Built from the committed source at base_commit (clean worktree); registry publication remains separate.",
-      "source_changes_sha256": "c2e8af8c29557402ec0be7e029d41c18dcba8f7dbd9939d04cb70537058c66ac",
-      "source_changes_basis": "SHA256 of compact sorted JSON mapping explicit source-distribution input paths to file SHA256; excludes generated PKG-INFO.",
-      "published": false,
-      "builder": "hatchling==1.32.4"
+      "published": false
     },
     {
       "distribution": "akousma",
-      "version": "0.11.0",
-      "wheel": "vendor/akousma-0.11.0-py3-none-any.whl",
-      "sha256": "3f5e086d285ac36bf80be506d85756f7934d76357cd77822e114dccf6a0e87ca",
+      "version": "0.11.1",
+      "wheel": "vendor/akousma-0.11.1-py3-none-any.whl",
+      "sha256": "95316708691bbde33b2a33a35cf92ce5c883f986b155c02e4f03b076dfca7174",
       "source_repository": "earworm",
-      "base_commit": "8f0b025bb766dd6e0bcb305a38731b50c817607a",
+      "base_commit": "51a7f9176f77b831b1badf34c6e5c8c6360b627c",
       "build_state": "Built from the committed source at base_commit (clean worktree); registry publication remains separate.",
-      "source_changes_sha256": "055df0948ee9e759322deffbd970567029aff5688c8a3a5d90cf3479525568e1",
-      "source_changes_basis": "SHA256 of compact sorted JSON mapping explicit source-distribution input paths to file SHA256; excludes generated PKG-INFO.",
-      "published": false,
-      "builder": "hatchling==1.32.4"
+      "published": false
     },
     {
       "distribution": "akousmata",
-      "version": "0.10.0",
-      "wheel": "vendor/akousmata-0.10.0-py3-none-any.whl",
-      "sha256": "7c12297ddf7d40e4c579d40581d8c232ee4b55271c8362bdd5b5dc7f72f25508",
+      "version": "0.10.2",
+      "wheel": "vendor/akousmata-0.10.2-py3-none-any.whl",
+      "sha256": "9cb1cd274294199d6c400eda844f92aee0459cc93a22961cd76eac04c2c832f5",
       "source_repository": "akousmata",
-      "base_commit": "432dba31bd31864856087615ca0397e2e767a380",
+      "base_commit": "ed5bf14c5fed22994479f898e7bc29b40857780a",
       "build_state": "Built from the committed source at base_commit (clean worktree); registry publication remains separate.",
-      "source_changes_sha256": "e392093a5f5f3a1eab388f385462539e7dacbb6697a984964e41f867a8d0b5af",
-      "source_changes_basis": "SHA256 of compact sorted JSON mapping explicit source-distribution input paths to file SHA256; excludes generated PKG-INFO.",
-      "published": false,
-      "builder": "hatchling==1.32.4"
+      "published": false
     }
   ]
 }

@@ -16,6 +16,11 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from server.playback import install_playback_gate
 from server.config import get_settings
 from server.identity import LEGACY_ENGINE_NAME, PRODUCT_DESCRIPTION, PRODUCT_NAME, __version__
+from server.workspace_compat import (
+    workspace_binding_headers,
+    workspace_generation,
+    workspace_id,
+)
 from server.routes import (
     akousma,
     audio_tools,
@@ -81,8 +86,8 @@ app = FastAPI(
     docs_url=None,
 )
 
-_WORKSPACE_ID = os.getenv("LISTENINGSTACK_WORKSPACE_ID")
-_WORKSPACE_GENERATION = os.getenv("LISTENINGSTACK_WORKSPACE_GENERATION")
+_WORKSPACE_ID = workspace_id()
+_WORKSPACE_GENERATION = workspace_generation()
 _WORKSPACE_BINDING = hashlib.sha256(
     json.dumps(
         ["germ", _WORKSPACE_ID, _WORKSPACE_GENERATION, str(settings.output_root.resolve())],
@@ -98,11 +103,10 @@ async def workspace_admission(request: Request, call_next):
         and _WORKSPACE_GENERATION
         and request.method.upper() not in {"GET", "HEAD", "OPTIONS"}
     ):
-        supplied = (
-            request.headers.get("x-centaur-workspace"),
-            request.headers.get("x-centaur-generation"),
-            request.headers.get("x-centaur-binding"),
-        )
+        try:
+            supplied = workspace_binding_headers(request.headers)
+        except ValueError:
+            supplied = None
         if supplied != (_WORKSPACE_ID, _WORKSPACE_GENERATION, _WORKSPACE_BINDING):
             return JSONResponse(
                 status_code=409,
