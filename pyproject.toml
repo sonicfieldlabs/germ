@@ -1,6 +1,6 @@
 [project]
 name = "germ"
-version = "0.8.1"
+version = "0.9.0"
 description = "Local-first modular laboratory for generative microsound, Stable Audio workflows, and lineage-aware cultivation."
 readme = "README.md"
 license = "MPL-2.0"
@@ -8,7 +8,7 @@ requires-python = ">=3.11"
 authors = [{ name = "Sonic Field Labs" }]
 dependencies = [
     "anyio>=4.16.0,<5",
-    "akousma>=0.11.1",
+    "akousma>=0.11.2",
     "numpy>=1.26,<3",
     "soundfile>=0.14.0,<0.15",
     "akouo-contract>=0.13.2",
@@ -27,9 +27,9 @@ override-dependencies = [
 ]
 
 [tool.uv.sources]
-akousmata = { path = "vendor/akousmata-0.10.2-py3-none-any.whl" }
+akousmata = { path = "vendor/akousmata-0.10.3-py3-none-any.whl" }
 # Reviewed wheels, with the same exact bytes in owner-separated environments.
-akousma = { path = "vendor/akousma-0.11.1-py3-none-any.whl" }
+akousma = { path = "vendor/akousma-0.11.2-py3-none-any.whl" }
 akouo-contract = { path = "vendor/akouo_contract-0.13.2-py3-none-any.whl" }
 
 [project.urls]
@@ -39,7 +39,7 @@ Issues = "https://github.com/sonicfieldlabs/germ/issues"
 
 [project.optional-dependencies]
 room = ["pyroomacoustics==0.10.1", "scipy>=1.14,<2"]
-spectral = ["akousmata>=0.10.2; python_version >= '3.11'"]
+spectral = ["akousmata>=0.10.3; python_version >= '3.11'"]
 python-provider = [
     "torchcodec==0.17.0",
     "fsspec>=2026.6.0",

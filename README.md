@@ -8,7 +8,7 @@ listened to, and traced through lineage. A listening from Oída can become a
 prompt or source in GERM; a successful render can become a descendant in
 Akousmata and return to Oída for another listening.
 
-Current release: `0.8.1` (see [CHANGELOG.md](CHANGELOG.md) for release history).
+Current release: `0.9.0` (see [CHANGELOG.md](CHANGELOG.md) for release history).
 Its generator catalogue names each model's purpose (`music`, `sfx`, or `any`),
 size, and recommended duration, so a listening loop can sound with Small Music
 after a musical ear and Small SFX otherwise.
@@ -202,8 +202,8 @@ listening, re-listening, sonic memory, and cultivation.
 | Component | Version / contract | GERM integration |
 | --- | --- | --- |
 | [OÍDA](https://github.com/sonicfieldlabs/oida) | `oida/gateway/v0.6` | Re-listen to generated sound, derive editable prompts, and retain a listening only when requested. |
-| [Earworm](https://github.com/sonicfieldlabs/earworm) | `akousma 0.11.1` (pinned) / Akousma spec 1.6 / `earworm/auditum/v2` | Preserve accountable listener types, route decisions, honest absence, disagreement, provenance, lineage, and additive revisions without treating them as equivalent. |
-| [Akousmata](https://github.com/sonicfieldlabs/akousmata) | `akousmata 0.10.2` (pinned; optional `spectral` extra) | Import remembered sound, prompt, or lineage; write successful generations back as child akousmata and retain supplied auditum blocks. |
+| [Earworm](https://github.com/sonicfieldlabs/earworm) | `akousma 0.11.2` (pinned) / Akousma spec 1.6 / `earworm/auditum/v2` | Preserve accountable listener types, route decisions, honest absence, disagreement, provenance, lineage, and additive revisions without treating them as equivalent. |
+| [Akousmata](https://github.com/sonicfieldlabs/akousmata) | `akousmata 0.10.3` (pinned; optional `spectral` extra) | Import remembered sound, prompt, or lineage; write successful generations back as child akousmata and retain supplied auditum blocks. |
 | [AKOÚŌ](https://github.com/sonicfieldlabs/akouo) | `akouo-contract 0.13.2` (pinned) / `akouo/v0.9` | Keeps embodied reports distinct from machine inference while structuring evidence permissions, apparatus, temporal passes, and covenants. |
 | [Algophony](https://github.com/sonicfieldlabs/algophony) | No version pinned | Can evaluate lineage-bearing generation batches without changing GERM's generation state. |
 | [ORAM](https://github.com/sonicfieldlabs/oram) | No version pinned | Uses the local GERM-compatible generation surface for constrained sound summoning and transformation. |
@@ -275,6 +275,10 @@ apps/macos/script/build_and_run.sh
 
 The shell embeds the same dashboard and supervises the same daemon. It does
 not maintain a second session or generation state.
+
+A browser page on another origin may call GERM only when its origin is listed in
+`GERM_ALLOWED_ORIGINS` (comma-separated, empty by default). The interactive API
+docs are off unless `GERM_ENABLE_DOCS=1`.
 
 Health and diagnostics:
 

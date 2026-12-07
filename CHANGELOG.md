@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.0 — 2026-12-07
+
+Minor, not patch: two defaults are narrower, so a browser page that relied on
+them now needs an explicit setting.
+
+- Cross-origin requests are refused unless their origin is listed in
+  `GERM_ALLOWED_ORIGINS` (comma-separated, empty by default). Before, any
+  localhost origin was accepted with credentials. CORS responses no longer
+  allow credentials and name their methods. The dashboard and the native shell
+  are served from GERM's own origin and are unaffected.
+- The interactive API docs are off unless `GERM_ENABLE_DOCS=1`.
+- The workspace binding is resolved canonically: GERM reads `KHIPU_*` and the
+  legacy names, and sends `X-Khipu-*` beside `X-Centaur-*` on its outbound calls.
+- The vendored store libraries are akousma 0.11.2 and akousmata 0.10.3 (spectral
+  extra), the cohort Oída 0.20.0 and Khipu 0.15.1 use. Dependency updates:
+  filelock and the compatible uv group.
+- Unit-tested; no model generation was run for this release.
+
 ## 0.8.1 — 2026-11-14
 
 - Use the store libraries Oída and Khipu use: akousma 0.11.0, akousmata 0.10.0
