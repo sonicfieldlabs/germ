@@ -48,6 +48,7 @@ from server.routes import (
     sessions,
     strains,
     time_render,
+    updates,
     wavetables,
     workspace,
     research,
@@ -213,6 +214,7 @@ app.include_router(research.router)
 app.include_router(listener.router)
 app.include_router(files.router)
 app.include_router(time_render.router)
+app.include_router(updates.router)
 app.include_router(wavetables.router)
 
 dashboard_dir = settings.project_root / "dashboard" / "static"
