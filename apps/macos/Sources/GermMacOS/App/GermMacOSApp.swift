@@ -40,6 +40,12 @@ struct GermMacOSApp: App {
                     Task { await store.stopManagedDaemon() }
                 }
                 .disabled(!store.managedDaemonRunning)
+
+                Divider()
+
+                Button("Check for Updates…") {
+                    Task { await GermUpdateChecker.checkInteractively() }
+                }
             }
         }
 

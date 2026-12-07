@@ -1,0 +1,84 @@
+name: macOS App Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional release tag (defaults to v<version> from pyproject.toml)
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos-app:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
+
+      - name: Build GERM.app bundle
+        run: apps/macos/script/build_and_run.sh --build-only
+
+      - name: Package zip, dmg, SHA256SUMS, and appcast.xml
+        id: pkg
+        run: |
+          VERSION="$(awk -F'"' '/^version = / {print $2; exit}' pyproject.toml)"
+          TAG="${{ inputs.tag }}"
+          if [[ -z "$TAG" && "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          TAG="${TAG:-v${VERSION}}"
+          mkdir -p dist-release
+          ZIP="dist-release/GERM-${VERSION}-macOS-arm64.app.zip"
+          DMG="dist-release/GERM-${VERSION}-macOS-arm64.dmg"
+          ditto -c -k --sequesterRsrc --keepParent apps/germ.app "$ZIP"
+          hdiutil create -volname "GERM ${VERSION}" -srcfolder apps/germ.app -ov -format UDZO "$DMG"
+          (cd dist-release && shasum -a 256 "$(basename "$ZIP")" "$(basename "$DMG")" > SHA256SUMS)
+          ZIP_SIZE="$(stat -f%z "$ZIP")"
+          PUB_DATE="$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S +0000')"
+          cat > dist-release/appcast.xml <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+            <channel>
+              <title>GERM Releases</title>
+              <item>
+                <title>GERM ${VERSION}</title>
+                <pubDate>${PUB_DATE}</pubDate>
+                <sparkle:version>${VERSION}</sparkle:version>
+                <sparkle:shortVersionString>${VERSION}</sparkle:shortVersionString>
+                <enclosure url="https://github.com/sonicfieldlabs/germ/releases/download/${TAG}/$(basename "$ZIP")" length="${ZIP_SIZE}" type="application/octet-stream" />
+              </item>
+            </channel>
+          </rss>
+          EOF
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: germ-macos-app
+          path: dist-release/
+
+      - name: Attach assets to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.pkg.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-release/* --clobber
+          else
+            gh release create "$TAG" dist-release/* --title "GERM ${{ steps.pkg.outputs.version }}" --generate-notes
+          fi
