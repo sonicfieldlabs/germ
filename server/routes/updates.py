@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
@@ -8,6 +9,7 @@ from fastapi import APIRouter
 
 from server.identity import __version__
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/updates", tags=["updates"])
 
 GITHUB_REPO = "sonicfieldlabs/germ"
@@ -42,7 +44,8 @@ async def check_for_updates() -> dict[str, Any]:
     """Compare installed GERM version against the latest GitHub Release (read-only)."""
     try:
         release = await fetch_latest_release()
-    except Exception as exc:
+    except Exception:
+        logger.warning("Failed to fetch latest GERM release from GitHub", exc_info=True)
         return {
             "status": "unavailable",
             "repo": GITHUB_REPO,
@@ -52,7 +55,7 @@ async def check_for_updates() -> dict[str, Any]:
             "update_available": False,
             "release_url": f"https://github.com/{GITHUB_REPO}/releases",
             "update_command": "sfl-update update germ",
-            "detail": str(exc),
+            "detail": "Could not reach GitHub releases.",
         }
 
     tag = str(release.get("tag_name") or "").strip()

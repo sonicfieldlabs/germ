@@ -48,3 +48,5 @@ def test_updates_check_handles_offline_gracefully() -> None:
     body = res.json()
     assert body["status"] == "unavailable"
     assert body["update_available"] is False
+    assert body["detail"] == "Could not reach GitHub releases."
+    assert "offline" not in body["detail"]
