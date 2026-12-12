@@ -53,12 +53,19 @@ export function drawEdges(svg, nodes, edges, visualSize) {
 // original bytes and filename but never navigate to a user-supplied MIME type.
 export function downloadLocalFile(file) {
   if (!(file instanceof Blob)) throw new TypeError("Local audio is unavailable.");
-  const binary = file.slice(0, file.size, "application/octet-stream");
+  const binary = new Blob([file], { type: "application/octet-stream" });
   const url = URL.createObjectURL(binary);
   try {
+    // Only the browser's opaque identifier belongs in this path. Use the
+    // dashboard origin for the rest, independent of the selected file.
+    const prefix = `blob:${location.origin}/`;
+    const id = url.slice(prefix.length);
+    if (!url.startsWith(prefix) || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id)) {
+      throw new TypeError("Invalid local backup URL.");
+    }
     const link = document.createElement("a");
     link.download = file.name || "recording.wav";
-    link.href = url;
+    link.href = prefix + encodeURIComponent(id);
     link.click();
   } finally {
     setTimeout(() => URL.revokeObjectURL(url), 30000);

@@ -50,7 +50,7 @@ function checkResponsiveAssetContracts() {
   );
   assert.match(
     html,
-    /app\.js\?v=20261212-canvas/,
+    /app\.js\?v=20261212-backup/,
     "Dashboard should request the current app script cache key",
   );
   const appSource = read("dashboard/static/app.js");

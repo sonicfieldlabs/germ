@@ -34,25 +34,56 @@ drawEdges(svg, [], [], () => assert.fail("empty graph"));
 assert.equal(svg.paths.length, 0);
 
 const file = new File([Uint8Array.of(0, 1, 2, 255)], "A & B.wav", { type: "text/html" });
-const prior = { document: globalThis.document, timer: globalThis.setTimeout };
-const link = { click() { this.clicked = true; } };
-let release;
+// Node uses blob:nodedata:UUID. Present the browser form to the dashboard
+// while keeping a real object URL for the byte, media type and cleanup checks.
+const prior = {
+  document: globalThis.document, location: globalThis.location, timer: globalThis.setTimeout,
+  create: URL.createObjectURL, revoke: URL.revokeObjectURL,
+};
+const origin = "http://localhost:5178";
+const link = { clicks: 0, click() { this.clicks++; } };
+let release, nativeUrl, browserUrl, revoked;
 try {
   globalThis.document = { createElement(tag) { assert.equal(tag, "a"); return link; } };
-  assert.throws(() => downloadLocalFile("unavailable"), TypeError);
+  globalThis.location = new URL(origin + "/dashboard");
   globalThis.setTimeout = fn => { release = fn; };
+  URL.createObjectURL = blob => {
+    nativeUrl = prior.create(blob);
+    browserUrl = "blob:" + origin + "/" + nativeUrl.split(":").at(-1);
+    return browserUrl;
+  };
+  URL.revokeObjectURL = url => {
+    revoked = url;
+    if (url === browserUrl) prior.revoke(nativeUrl);
+  };
+  assert.throws(() => downloadLocalFile("unavailable"), TypeError);
   downloadLocalFile(file);
+  assert.equal(link.clicks, 1);
+  assert.equal(link.download, file.name);
+  assert.equal(link.href, browserUrl);
+  const response = await fetch(nativeUrl);
+  assert.equal(response.headers.get("Content-Type"), "application/octet-stream");
+  assert.deepEqual(await response.arrayBuffer(), await file.arrayBuffer());
+  release();
+  assert.equal(revoked, browserUrl);
+  await assert.rejects(fetch(nativeUrl));
+
+  for (const invalid of [browserUrl.replace(":5178", ":5179"), browserUrl + "/more",
+    browserUrl + "?extra=1", browserUrl + "#fragment", "blob:" + origin + "/", origin + "/file"]) {
+    URL.createObjectURL = () => invalid;
+    release = null;
+    assert.throws(() => downloadLocalFile(file), /Invalid local backup URL/);
+    assert.equal(link.clicks, 1);
+    release();
+    assert.equal(revoked, invalid);
+  }
 } finally {
+  URL.createObjectURL = prior.create;
+  URL.revokeObjectURL = prior.revoke;
   globalThis.setTimeout = prior.timer;
-  if (prior.document === undefined) delete globalThis.document;
-  else globalThis.document = prior.document;
+  for (const key of ["document", "location"]) {
+    if (prior[key] === undefined) delete globalThis[key];
+    else globalThis[key] = prior[key];
+  }
 }
-assert.ok(link.clicked);
-assert.equal(link.download, file.name);
-assert.match(link.href, /^blob:/);
-const response = await fetch(link.href);
-assert.equal(response.headers.get("Content-Type"), "application/octet-stream");
-assert.deepEqual(await response.arrayBuffer(), await file.arrayBuffer());
-release();
-await assert.rejects(fetch(link.href));
 console.log("Time, canvas geometry and local backup checks passed");
