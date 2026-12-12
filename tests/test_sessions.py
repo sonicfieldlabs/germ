@@ -112,3 +112,61 @@ def test_sessions_do_not_follow_symlinks(tmp_path: Path) -> None:
     assert listed.status_code == 200
     assert all(item["id"] != "pytest_external_session" for item in listed.json())
     assert loaded.status_code == 404
+
+
+@pytest.fixture
+def session_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(session_routes.storage.settings, "session_dir", tmp_path)
+    return tmp_path
+
+
+def test_competing_tabs_and_delayed_reset(session_dir):
+    from concurrent.futures import ThreadPoolExecutor
+
+    current = "/sessions/current"
+    revision = client.get(current).json()["revision"]
+
+    def save(n):
+        return client.put(current, json={"graph": _sample_graph(n), "expected_revision": revision})
+
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        responses = list(threads.map(save, [1, 3]))
+    assert sorted(r.status_code for r in responses) == [200, 409]
+    saved = client.get(current).json()
+    assert saved["graph"] == _sample_graph(
+        [1, 3][next(i for i, r in enumerate(responses) if r.is_success)]
+    )
+    assert client.put(current, json={"graph": _sample_graph()}).status_code == 409
+    assert client.delete(current, params={"expected_revision": revision}).status_code == 409
+    assert client.get(current).json() == saved
+    deleted = client.delete(current, params={"expected_revision": saved["revision"]}).json()
+    assert deleted["revision"] not in {revision, saved["revision"]}
+    assert save(3).status_code == 409
+    assert client.get(current).json()["status"] == "empty"
+    assert client.get("/sessions").json() == []
+
+
+def test_legacy_session_migration_and_invalid_write(session_dir):
+    graph = _sample_graph()
+    payload = json.dumps({"type": "germ_session", "name": "current", "graph": graph})
+    (session_dir / "_current.json").write_text(payload)
+    (session_dir / "current.json").write_text(payload)
+    saved = client.get("/sessions/current").json()
+    assert saved["revision"] == client.get("/sessions/current").json()["revision"]
+    assert client.get("/sessions/named/current").json()["graph"] == graph
+    assert client.post("/sessions", json={"name": "current", "graph": graph}).status_code == 422
+    for invalid in ({"nodes": {}}, {"assets": [{"id": "a"}, {"id": "a"}]}):
+        result = client.put(
+            "/sessions/current",
+            json={
+                "expected_revision": saved["revision"],
+                "graph": invalid,
+            },
+        )
+        assert result.status_code == 422
+    assert (session_dir / "_current.json").read_text() == payload
+    assert client.post("/sessions", json={"name": "a b", "graph": graph}).is_success
+    assert client.post("/sessions", json={"name": "a_b", "graph": {}}).status_code == 409
+    assert client.get("/sessions/a_b").json()["graph"] == graph
+    assert client.delete("/sessions/named/current").is_success
+    assert client.get("/sessions/current").json() == saved

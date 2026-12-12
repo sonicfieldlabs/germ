@@ -12,6 +12,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 
 from server.identity import LEGACY_ENGINE_NAME, PRODUCT_NAME, SOUND_MATTER_CONCEPT
+from server.library_index import LibraryIndex, file_stamp
 from server.registry import settings, storage
 
 
@@ -39,10 +40,10 @@ _library_cache: dict[str, Any] = {
 }
 _library_cache_lock = Lock()
 
-# Parsed-metadata cache keyed by file path -> (mtime_ns, item). Lets a rebuild
+# Parsed metadata keyed by path and file identity. Lets a rebuild
 # reuse already-parsed metadata for files that have not changed, instead of
 # re-reading and re-parsing every JSON in the tree on every rebuild.
-_metadata_item_cache: dict[str, tuple[int, int, dict[str, Any] | None]] = {}
+_metadata_item_cache: dict[str, tuple[tuple, dict[str, Any] | None]] = {}
 
 
 def _reject_nonfinite_json(value: str) -> None:
@@ -71,7 +72,7 @@ def _dict_or_empty(value: Any) -> dict[str, Any]:
 
 
 def _library_etag(
-    signature: tuple[int, tuple[tuple[str, int, int], ...]],
+    signature: tuple[int, str],
     *,
     offset: int,
     limit: int,
@@ -100,67 +101,16 @@ def _project_item_fields(item: dict[str, Any], fields: set[str] | None) -> dict[
     return {field: item.get(field) for field in fields if field in item}
 
 
-def _output_signature() -> tuple[int, tuple[tuple[str, int, int], ...]]:
-    """Cheap output/ fingerprint.
-
-    Metadata writes explicitly increment storage.library_version. For files
-    copied into output/ outside the app, directory mtime/size changes catch new
-    archive audio without walking every audio file on every /library request.
-    Known accepted trade-off: an in-place edit to an existing file by an
-    external tool changes neither the directory stats nor library_version, so
-    it is not detected until another change busts the signature.
-    """
-    root = settings.output_root
-    directories: list[tuple[str, int, int]] = []
-    if not root.exists():
-        return (storage.library_version, tuple())
-    try:
-        top_level_dirs = [
-            item for item in root.iterdir() if not item.is_symlink() and item.is_dir()
-        ]
-    except OSError:
-        top_level_dirs = []
-    watch_dirs = [
-        root,
-        *top_level_dirs,
-        settings.wavetable_metadata_dir,
-        settings.wavetable_data_dir,
-        settings.wavetable_preview_dir,
-    ]
-    seen_dirs: set[Path] = set()
-    for path in watch_dirs:
-        if (
-            path in seen_dirs
-            or not path.exists()
-            or not storage.is_within(path, root)
-        ):
-            continue
-        seen_dirs.add(path)
-        try:
-            stat = path.stat()
-        except OSError:
-            continue
-        directories.append((storage.relative_path(path), stat.st_mtime_ns, stat.st_size))
-    for external in settings.library_audio_roots:
-        if not external.is_dir():
-            continue
-        for path in [external, *external.rglob("*")]:
-            if path.is_symlink() or not storage.is_within(path, external):
-                continue
-            try:
-                if path.is_file() or path.is_dir():
-                    stat = path.stat()
-                    directories.append((str(path), stat.st_mtime_ns, stat.st_size))
-            except OSError:
-                continue
-    return (storage.library_version, tuple(sorted(directories)))
+_inventory = LibraryIndex(AUDIO_EXTENSIONS)
+_external_audio_cache: dict[tuple[Path, Path], tuple[tuple, dict]] = {}
 
 
-def _cached_output_signature_unlocked() -> tuple[int, tuple[tuple[str, int, int], ...]]:
-    # Stats only the top-level output directories (cheap) on every request, so a
-    # file copied into output/ outside the app is noticed immediately. The costly
-    # work — parsing metadata in _build_library_items — still runs only when this
-    # signature actually changes.
+def _output_signature() -> tuple[int, str]:
+    roots = tuple(dict.fromkeys((settings.output_root, *settings.library_audio_roots)))
+    return storage.library_version, _inventory.refresh(roots, settings.scratch_dir)
+
+
+def _cached_output_signature_unlocked() -> tuple[int, str]:
     _library_cache["current_signature"] = _output_signature()
     return _library_cache["current_signature"]
 
@@ -316,6 +266,7 @@ def _metadata_item(path: Path, *, library_root: Path | None = None) -> dict[str,
         "id": path.stem,
         "asset_type": "audio",
         "app": data.get("app"),
+        "audio_excerpt": data.get("audio_excerpt"),
         "provider": data.get("provider"),
         "runtime": data.get("runtime"),
         "model": data.get("model"),
@@ -405,6 +356,8 @@ def _wavetable_item(path: Path) -> dict[str, Any] | None:
         "asset_type": "wavetable",
         "id": data.get("id") or path.stem,
         "wavetable_id": data.get("id") or path.stem,
+        "sound_id": data.get("id") or path.stem,
+        "audio_io": _dict_or_empty(data.get("audio_io")),
         "name": data.get("name") or path.stem,
         "frame_size": data.get("frame_size"),
         "frame_count": data.get("frame_count"),
@@ -440,57 +393,97 @@ def _wavetable_item(path: Path) -> dict[str, Any] | None:
     }
 
 
+def _targets_current(item: dict | None) -> bool:
+    if not item:
+        return True
+    table = item.get("asset_type") == "wavetable"
+    path = item.get("data_file" if table else "audio_file")
+    if not isinstance(path, str) or not item.get("data_exists" if table else "audio_exists"):
+        return False
+    stamp = _inventory.files[settings.output_root].get(settings.project_root / path)
+    return stamp is not None and stamp[2] == item.get("file_size")
+
+
 def _build_library_items() -> list[dict[str, Any]]:
     metadata_dir = settings.metadata_dir
     items: list[dict[str, Any]] = []
     indexed_audio: set[str] = set()
     seen: set[str] = set()
     if metadata_dir.exists():
-        entries: list[tuple[Path, int, int]] = []
-        for path in metadata_dir.glob("*.json"):
-            try:
-                stat = path.stat()
-            except OSError:
-                continue
-            if not storage.is_within(path, metadata_dir):
-                continue
-            entries.append((path, stat.st_mtime_ns, stat.st_size))
-        entries.sort(key=lambda entry: entry[1], reverse=True)
-        for path, mtime_ns, size in entries[:MAX_LIBRARY_ITEMS]:
+        directory = _inventory.directories.get(metadata_dir)
+        entries = [(path, stamp) for path, stamp in (directory.files.items() if directory else ())
+                   if path.suffix == ".json"]
+        entries.sort(key=lambda entry: entry[1][3], reverse=True)
+        for path, stamp in entries[:MAX_LIBRARY_ITEMS]:
             key = str(path)
             seen.add(key)
             cached = _metadata_item_cache.get(key)
-            if cached is not None and cached[:2] == (mtime_ns, size):
-                item = cached[2]
+            if cached and cached[0] == stamp and _targets_current(cached[1]):
+                item = cached[1]
             else:
                 item = _metadata_item(path)
-                _metadata_item_cache[key] = (mtime_ns, size, item)
+                _metadata_item_cache[key] = (stamp, item)
             if item:
                 items.append(item)
                 if item.get("audio_file"):
                     indexed_audio.add(item["audio_file"])
 
+    for group in (
+        f
+        for folder in ("processing", "performances")
+        for f in (settings.output_root / folder).glob("*/result.json")
+    ):
+        if not storage.is_within(group, settings.output_root) or group.is_symlink():
+            continue
+        receipt = _read_metadata_object(group)
+        if (
+            not receipt
+            or receipt.get("status") != "done"
+            or not isinstance(receipt.get("outputs"), list)
+        ):
+            continue
+        for output in receipt["outputs"][:6]:
+            if not isinstance(output, dict) or not isinstance(output.get("file"), str):
+                continue
+            target = group.parent / Path(output["file"]).name
+            metadata = target.with_suffix(".json")
+            if not storage.is_within(target, group.parent) or not storage.is_within(
+                metadata, group.parent
+            ):
+                continue
+            meta = _read_metadata_object(metadata)
+            if not meta or not target.is_file() or not meta.get("sound_id"):
+                continue
+            audio = storage.relative_path(target)
+            items.append(
+                {
+                    **meta,
+                    "id": meta["sound_id"],
+                    "retained_group": group.parent.parent.name,
+                    "asset_type": "audio",
+                    "audio_file": audio,
+                    "metadata_file": storage.relative_path(metadata),
+                    "audio_exists": True,
+                    "children": [],
+                }
+            )
+            indexed_audio.add(audio)
+
     wavetable_metadata_dir = settings.wavetable_metadata_dir
     if wavetable_metadata_dir.exists():
-        entries = []
-        for path in wavetable_metadata_dir.glob("*.json"):
-            try:
-                stat = path.stat()
-            except OSError:
-                continue
-            if not storage.is_within(path, wavetable_metadata_dir):
-                continue
-            entries.append((path, stat.st_mtime_ns, stat.st_size))
-        entries.sort(key=lambda entry: entry[1], reverse=True)
-        for path, mtime_ns, size in entries[:MAX_LIBRARY_ITEMS]:
+        directory = _inventory.directories.get(wavetable_metadata_dir)
+        entries = [(path, stamp) for path, stamp in (directory.files.items() if directory else ())
+                   if path.suffix == ".json"]
+        entries.sort(key=lambda entry: entry[1][3], reverse=True)
+        for path, stamp in entries[:MAX_LIBRARY_ITEMS]:
             key = str(path)
             seen.add(key)
             cached = _metadata_item_cache.get(key)
-            if cached is not None and cached[:2] == (mtime_ns, size):
-                item = cached[2]
+            if cached and cached[0] == stamp and _targets_current(cached[1]):
+                item = cached[1]
             else:
                 item = _wavetable_item(path)
-                _metadata_item_cache[key] = (mtime_ns, size, item)
+                _metadata_item_cache[key] = (stamp, item)
             if item:
                 items.append(item)
 
@@ -499,49 +492,54 @@ def _build_library_items() -> list[dict[str, Any]]:
         _metadata_item_cache.pop(stale_key, None)
 
     if settings.output_root.exists():
-        audio_paths: list[tuple[Path, float]] = []
-        for path in settings.output_root.rglob("*"):
+        for path in _inventory.files[settings.output_root]:
             if (
                 path.suffix.lower() not in AUDIO_EXTENSIONS
                 or settings.metadata_dir in path.parents
                 or settings.wavetable_dir in path.parents
-                or settings.scratch_dir in path.parents
                 or not storage.is_within(path, settings.output_root)
             ):
                 continue
-            try:
-                stat = path.stat()
-            except OSError:
-                continue
-            if path.is_file():
-                audio_paths.append((path, stat.st_mtime))
-        audio_paths.sort(key=lambda item: item[1], reverse=True)
-        for path, _ in audio_paths:
             relative = storage.relative_path(path)
             if relative in indexed_audio:
                 continue
             try:
-                items.append(_audio_item(path))
+                item = _audio_item(path)
+                if group_name := storage.retained_group(path):
+                    item["retained_group"] = group_name
+                items.append(item)
             except OSError:
                 continue
             indexed_audio.add(relative)
 
+    external_cache = {}
     for root in settings.library_audio_roots:
-        if not root.is_dir():
-            continue
-        for metadata_path in (root / "metadata").glob("*.json"):
+        files = _inventory.files[root]
+        metadata_dir = _inventory.directories.get(root / "metadata")
+        for metadata_path in (metadata_dir.files if metadata_dir else ()):
+            if metadata_path.suffix != ".json":
+                continue
             item = _metadata_item(metadata_path, library_root=root)
-            if item and item.get("audio_file"):
+            if item and item.get("audio_exists") and item.get("audio_file"):
                 absolute = str((settings.project_root / item["audio_file"]).resolve())
                 if absolute not in indexed_audio:
                     item["read_only"] = True
                     items.append(item)
                     indexed_audio.add(absolute)
-        for path in root.rglob("*"):
-            if (path.suffix.lower() not in AUDIO_EXTENSIONS or not path.is_file()
-                    or not storage.is_within(path, root) or str(path.resolve()) in indexed_audio):
+        for path, stamp in files.items():
+            if path.suffix.lower() not in AUDIO_EXTENSIONS or str(path) in indexed_audio:
+                continue
+            sidecar = path.with_suffix(path.suffix + ".json")
+            fingerprint = (stamp, files.get(sidecar))
+            cached = _external_audio_cache.get((root, path))
+            if cached and cached[0] == fingerprint:
+                external_cache[root, path] = cached
+                items.append(cached[1])
+                indexed_audio.add(str(path))
                 continue
             try:
+                if not storage.is_within(path, root):
+                    continue
                 item = _audio_item(path)
                 # External roots are read-only library entries, never writable output paths.
                 sound_id = "library_" + hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:32]
@@ -549,8 +547,7 @@ def _build_library_items() -> list[dict[str, Any]]:
                             source_type="recording" if path.parent.name == "library-captures" else "upload",
                             title=path.stem, file_size=path.stat().st_size)
                 item["lineage"].update(id=sound_id, audio_path=str(path.resolve()))
-                sidecar = path.with_suffix(path.suffix + ".json")
-                if storage.is_within(sidecar, root) and sidecar.is_file():
+                if sidecar in files and storage.is_within(sidecar, root):
                     metadata = _read_metadata_object(sidecar) or {}
                     if metadata.get("contract") == "oida/library-capture/v1":
                         item.update(title=metadata.get("label") or path.stem,
@@ -562,9 +559,12 @@ def _build_library_items() -> list[dict[str, Any]]:
                         item["lineage"]["listening_capture"] = metadata
                 item["read_only"] = True
                 items.append(item)
-                indexed_audio.add(str(path.resolve()))
+                external_cache[root, path] = (fingerprint, item)
+                indexed_audio.add(str(path))
             except OSError:
                 continue
+    _external_audio_cache.clear()
+    _external_audio_cache.update(external_cache)
     items.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
     return items[:MAX_LIBRARY_ITEMS]
 
@@ -706,7 +706,13 @@ def resolve_library_audio(key: str) -> tuple[dict, Path]:
         item = None
     if item is None or not item.get("audio_exists") or not item.get("audio_file"):
         raise HTTPException(404, "Sound is no longer available in the library")
-    path = (settings.project_root / item["audio_file"]).resolve()
+    source = settings.project_root / item["audio_file"]
+    try:
+        path = source.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise HTTPException(404, "Library audio is unavailable") from exc
+    if item.get("read_only") and source != path:
+        raise HTTPException(404, "Library audio source changed")
     roots = [settings.output_root, *settings.library_audio_roots]
     if not path.is_file() or path.suffix.lower() not in AUDIO_EXTENSIONS or not any(storage.is_within(path, root) for root in roots):
         raise HTTPException(404, "Library audio is unavailable")
@@ -750,7 +756,7 @@ def library_audio_location(key: str):
     except (OSError, RuntimeError, ValueError, ZeroDivisionError) as exc:
         raise HTTPException(422, "Cannot verify retained audio duration") from exc
     after = path.stat()
-    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+    if file_stamp(before) != file_stamp(after):
         raise HTTPException(409, "Library audio changed during resolution")
     return {"path": str(path), "sound_id": item["sound_id"], "sha256": digest.hexdigest(), "duration": duration}
 

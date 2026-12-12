@@ -1,4 +1,4 @@
-# Retained subsequent-listening decisions (G8, unreleased)
+# Retained subsequent-listening decisions
 
 `POST /akousma/generation/decision` records one explicit bounded decision using
 AKOUO A13 and Earworm E16. Supply exactly `workflow` (the negotiated

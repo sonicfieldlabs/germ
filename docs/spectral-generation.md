@@ -30,7 +30,7 @@ cycles at the declared low edge accompany the receipt; a fraction of a cycle can
 an accurate low-frequency measurement. Results are repeatable within the recorded NumPy,
 Python, engine source and serialization profile, not promised byte-identical across upgrades.
 
-The legacy sample adapter now uses finite FFT low-pass conversion when rates differ. It
+The sample adapter uses [polyphase FIR conversion](audio-interchange.md) when rates differ. It
 records input/output clocks, frame counts, its 90–100% Nyquist transition band, raised-cosine
 edge changes and peak normalization. A 40 kHz component is removed in a declared 48 kHz
 conversion; the converted file cannot claim to preserve that component.

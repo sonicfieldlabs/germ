@@ -2,17 +2,16 @@ from __future__ import annotations
 
 import json
 import math
-import wave
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import ValidationError
 
-from server.schemas import GenerateRequest, GenerationResult, validate_json_compatible
+from server.audio_format import AudioError, WaveInfo, open_wav
 from server.registry import settings, storage
+from server.schemas import GenerateRequest, GenerationResult, validate_json_compatible
 from server.storage import safe_stem
-
 
 router = APIRouter()
 MAX_IMPORT_METADATA_BYTES = 1_000_000
@@ -72,7 +71,7 @@ def _safe_float(value: Any, fallback: float) -> float:
         return fallback
 
 
-def _inspect_uploaded_audio(path: Path, suffix: str) -> tuple[float | None, int | None]:
+def _inspect_uploaded_audio(path: Path, suffix: str) -> WaveInfo | None:
     try:
         with path.open("rb") as handle:
             header = handle.read(16)
@@ -97,42 +96,12 @@ def _inspect_uploaded_audio(path: Path, suffix: str) -> tuple[float | None, int 
             detail=f"uploaded content does not match the {suffix} file type",
         )
     if suffix != ".wav":
-        return None, None
+        return None
 
-    try:
-        with wave.open(str(path), "rb") as wav:
-            if wav.getcomptype() != "NONE":
-                raise HTTPException(status_code=422, detail="compressed WAV audio is not supported")
-            channels = wav.getnchannels()
-            sample_width = wav.getsampwidth()
-            sample_rate = wav.getframerate()
-            frame_count = wav.getnframes()
-            if (
-                not 1 <= channels <= 32
-                or sample_width not in {1, 2, 3, 4}
-                or not 1 <= sample_rate <= 768_000
-                or frame_count <= 0
-            ):
-                raise HTTPException(status_code=422, detail="uploaded WAV parameters are invalid")
-            duration = frame_count / float(sample_rate)
-            if duration > 380.0:
-                raise HTTPException(status_code=422, detail="uploaded WAV exceeds 380 seconds")
-            remaining = frame_count
-            bytes_read = 0
-            while remaining:
-                chunk_frames = min(remaining, 65_536)
-                chunk = wav.readframes(chunk_frames)
-                if not chunk:
-                    break
-                bytes_read += len(chunk)
-                remaining -= len(chunk) // (channels * sample_width)
-    except HTTPException:
-        raise
-    except (EOFError, OSError, wave.Error) as exc:
-        raise HTTPException(status_code=422, detail=f"uploaded WAV is invalid: {exc}") from exc
-    if bytes_read != frame_count * channels * sample_width:
-        raise HTTPException(status_code=422, detail="uploaded WAV sample data is truncated")
-    return duration, sample_rate
+    with open_wav(path, max_bytes=settings.max_upload_bytes) as (info, blocks):
+        for _ in blocks:
+            pass
+        return info
 
 
 @router.post("/audio/import", response_model=GenerationResult)
@@ -215,12 +184,12 @@ async def import_audio(
         raise HTTPException(status_code=400, detail="uploaded audio is empty")
 
     try:
-        detected_duration, detected_sample_rate = _inspect_uploaded_audio(uploaded_path, suffix)
-    except HTTPException:
+        detected = _inspect_uploaded_audio(uploaded_path, suffix)
+    except (HTTPException, AudioError):
         uploaded_path.unlink(missing_ok=True)
         raise
-    if detected_duration is not None:
-        duration = detected_duration
+    if detected is not None:
+        duration = detected.frames / detected.sample_rate
         request = request.model_copy(update={"duration": duration})
 
     job_id = storage.new_job("audio-import", request.model_dump(exclude={"job_id"}))
@@ -231,7 +200,7 @@ async def import_audio(
         job_id=job_id,
         extension=suffix,
     )[0]
-    sample_rate = detected_sample_rate or _safe_int(data.get("sample_rate"))
+    sample_rate = detected.sample_rate if detected else _safe_int(data.get("sample_rate"))
     if sample_rate is not None and not 1 <= sample_rate <= 768_000:
         sample_rate = None
 
@@ -246,6 +215,8 @@ async def import_audio(
             else None,
             "image": data.get("image") if isinstance(data.get("image"), dict) else None,
         }
+        if detected:
+            extra["audio_io"] = {"operation": "original", "output": detected.manifest()}
         storage.write_metadata(
             metadata_path=metadata_path,
             request=request,
@@ -260,8 +231,7 @@ async def import_audio(
         )
     except Exception as exc:
         uploaded_path.unlink(missing_ok=True)
-        audio_path.unlink(missing_ok=True)
-        metadata_path.unlink(missing_ok=True)
+        storage.discard_uncommitted([(audio_path, metadata_path)])
         storage.record_result(
             GenerationResult(
                 job_id=job_id,

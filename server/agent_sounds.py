@@ -2,9 +2,11 @@
 
 import json
 import secrets
-import wave
 import zipfile
+
 from akousma.bundles import bundle_manifest_errors
+
+from server.audio_format import open_wav
 from server.generation_decisions import _hash, _read
 from server.registry import storage
 from server.storage import utc_now_iso
@@ -52,14 +54,14 @@ def package(metadata_files, recipient_requirements):
             raise ValueError("MASA representation and receipt do not bind this output")
         if audio.stat().st_size > 32 * 1024 * 1024:
             raise ValueError("Asset exceeds 32 MiB")
-        with wave.open(str(audio)) as wav:
+        with open_wav(audio, max_bytes=32 * 1024**2, digest=False) as (wav, _):
             representation = dict(
-                encoding=f"PCM{wav.getsampwidth() * 8} WAV",
-                sample_rate_hz=wav.getframerate(),
-                channels=wav.getnchannels(),
+                encoding=wav.subtype.replace("_", "") + " WAV",
+                sample_rate_hz=wav.sample_rate,
+                channels=wav.channels,
                 sampled_band_hz={
                     "status": "unknown",
-                    "nyquist_limit_hz": wav.getframerate() / 2,
+                    "nyquist_limit_hz": wav.sample_rate / 2,
                     "reason": "A sampling limit does not establish retained spectral energy",
                 },
                 human_perceptual_access="unknown",

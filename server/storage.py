@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
+from contextlib import contextmanager
 from copy import deepcopy
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -196,9 +197,10 @@ class StorageManager:
         with self._lock:
             if self._jobs_recovered:
                 return
-            for job in self.job_journal.reconcile(utc_now_iso()):
+            for job in self.job_journal.reconcile(utc_now_iso(), self._recover_pending_pair):
                 self.jobs[job["job_id"]] = job
                 self.write_job_receipt(job["job_id"])
+            self._evict_old_jobs()
             self._jobs_recovered = True
 
     def request_job_cancellation(self, job_id: str) -> bool:
@@ -289,6 +291,12 @@ class StorageManager:
             return False
         return True
 
+    def retained_group(self, path: Path) -> str | None:
+        for folder in ("processing", "performances"):
+            if self.is_within(path, self.settings.output_root / folder):
+                return folder
+        return None
+
     def resolve_existing_metadata_path(self, path: str | Path, *, label: str = "metadata") -> Path:
         resolved = self.resolve_existing_path(path, label=label)
         if not self.is_within(resolved, self.metadata_dir):
@@ -367,8 +375,81 @@ class StorageManager:
             stem = f"{base}_{short}{suffix}"
             audio_path = self.audio_dir / f"{stem}{extension}"
             metadata_path = self.metadata_dir / f"{stem}.json"
+            if any(p.exists() or p.is_symlink() for p in (audio_path, metadata_path)):
+                # A short display id can collide with an older job, including
+                # a successful render followed by a failed context recheck.
+                stem += "_" + uuid4().hex
+                audio_path = self.audio_dir / f"{stem}{extension}"
+                metadata_path = self.metadata_dir / f"{stem}.json"
             paths.append((audio_path, metadata_path))
         return paths
+
+    @contextmanager
+    def staged_audio(self, destination: Path):
+        """A partial encoder write stays outside the indexed library."""
+        scratch = self.scratch_dir / (uuid4().hex + destination.suffix)
+        try:
+            yield scratch
+            scratch.replace(destination)
+        finally:
+            scratch.unlink(missing_ok=True)
+
+    @staticmethod
+    def discard_uncommitted(paths) -> None:
+        """The atomic metadata publication commits a take, including companions."""
+        for audio, metadata in paths:
+            try:
+                metadata.lstat()
+            except FileNotFoundError:
+                audio.unlink(missing_ok=True)
+
+    @staticmethod
+    def _retain_pair(job, audio, metadata):
+        for key, path in (("audio_files", audio), ("metadata_files", metadata)):
+            if path and path not in job[key]:
+                job[key].append(path)
+
+    @staticmethod
+    def _mark_partial_batch(job):
+        requested = job["request"].get("batch_size", 1)
+        if isinstance(requested, int) and 0 < len(job["audio_files"]) < requested:
+            job["metrics"]["partial_batch"] = {
+                "requested": requested, "committed": len(job["audio_files"]),
+            }
+
+    def _recover_pending_pair(self, job):
+        pair = job.pop("pending_artifact", None)
+        if not pair:
+            return
+        audio, metadata = pair
+        path = self.resolve_path(metadata)
+        try:
+            if not self.is_within(path, self.metadata_dir) or path.stat().st_size > 10_000_000:
+                raise ValueError
+            record = json.loads(path.read_bytes())
+            if (not isinstance(record, dict) or record.get("generation_job_id") != job["job_id"]
+                    or record.get("output_audio_path") != audio
+                    or record.get("metadata_path") != metadata
+                    or (audio and not self.resolve_path(audio).is_file())):
+                raise ValueError
+        except (OSError, ValueError, RecursionError):
+            job["metrics"]["unconfirmed_artifact"] = metadata
+            return
+        self._retain_pair(job, audio, metadata)
+        self._retain_render(job, record)
+        self._mark_partial_batch(job)
+
+    @staticmethod
+    def _retain_render(job, record):
+        if record.get("status") != "done" or not record.get("rendered_audio"):
+            return
+        renders = job["metrics"].setdefault("renders", [])
+        renders.append({
+            "index": len(renders),
+            **record["rendered_audio"],
+            "controls": record.get("execution_controls", {}),
+            **{key: record[key] for key in ("effective_loras", "mlx_profile", "mlx_profiles") if key in record},
+        })
 
     def write_metadata(
         self,
@@ -571,6 +652,23 @@ class StorageManager:
         if extra:
             metadata.update(extra)
 
+        if status=="done" and output_audio_path:
+            from server.measurements import excerpt
+            try:
+                metadata["audio_excerpt"]=excerpt(self.resolve_path(output_audio_path))
+            except (OSError, RuntimeError, ValueError):
+                metadata["audio_excerpt"]={}
+            from server.generation.capabilities import effective
+            metadata["execution_controls"] = effective(provider, model, request_data, seed, metadata)
+            evidence = metadata["audio_excerpt"]
+            if evidence:
+                rendered = dict(
+                    sample_rate=evidence["sampleRate"], channels=evidence["channels"],
+                    frames=evidence["sourceFrames"], duration=evidence["sourceFrames"] / evidence["sampleRate"],
+                )
+                metadata.update(requested_duration=request_data.get("duration"), rendered_audio=rendered,
+                                duration=rendered["duration"], sample_rate=rendered["sample_rate"])
+                metadata["audio"].update(rendered)
         metadata_path = Path(metadata_path)
         initial_akousmata = self._initial_akousmata_state(request_data)
         metadata["akousmata"] = initial_akousmata
@@ -589,7 +687,24 @@ class StorageManager:
         }
         metadata["masa"] = initial_masa
         with self._lock:
+            # Journal intent first. A process exit between rename and the next
+            # job update can then be resolved by checking this exact record.
+            tracked = self.jobs.get(job.job_id) if job else None
+            if tracked and tracked["status"] == "cancelled" and status == "done":
+                # Cancellation may win while lineage/metadata is being built.
+                status = "cancelled"
+                metadata.update(status=status, error="cancelled before metadata commit")
+                metadata["generation_lifecycle"].update(job_status_at_write=status, output_status=status)
+                metadata["masa"] = initial_masa = self._initial_masa_state(
+                    status=status, output_audio_path=output_audio_path,
+                )
+            pair = (metadata["output_audio_path"], metadata["metadata_path"])
+            if tracked:
+                self.job_journal.save({**tracked, "pending_artifact": pair})
             self._write_json_atomic(metadata_path, metadata)
+            if tracked:
+                self._retain_pair(tracked, *pair)
+                self._retain_render(tracked, metadata)
             self.library_version += 1
 
         # Commit the local sound before touching shared memory. If this
@@ -1103,13 +1218,60 @@ class StorageManager:
             job["provider"] = result.provider
             job["model"] = result.model
             job["mode"] = result.mode or job.get("mode", "unknown")
-            job["audio_files"] = result.audio_files
-            job["metadata_files"] = result.metadata_files
+            for key in ("audio_files", "metadata_files"):
+                # Preserve provider order on success and earlier committed takes
+                # when an error result supplies only a diagnostic record.
+                supplied = getattr(result, key)
+                earlier = job[key]
+                paths = supplied + earlier if result.status == "done" else earlier + supplied
+                job[key] = list(dict.fromkeys(paths))
+                setattr(result, key, list(job[key]))
+            renders=job.get("metrics",{}).get("renders",[])
+            if renders and result.status=="done":
+                result.duration=renders[0]["duration"]
+                result.sample_rate=renders[0]["sample_rate"]
+            self._mark_partial_batch(job)
+            direct = job["metrics"].get("execution_state", "created") == "created"
+            if direct:
+                job["metrics"]["execution_state"] = "settled"
+            elif job["status"] == "cancelled":
+                job["metrics"]["provider_result_recorded"] = True
             if not late_result:
                 job["error"] = result.error
             job["updated_at"] = utc_now_iso()
             self.job_journal.save(job)
             self.jobs[result.job_id] = job
+            self._evict_old_jobs()
+            if direct:
+                self.write_job_receipt(result.job_id)
+
+    def relocate_job_output(self, metadata, old_audio, old_metadata, new_audio, new_metadata):
+        """Update live locators atomically, retaining the original receipt on disk."""
+        job_id = metadata.get("generation_job_id")
+        if not isinstance(job_id, str) or not job_id:
+            return
+        with self._lock:
+            job = deepcopy(self.jobs.get(job_id) or self.job_journal.get(job_id))
+            if not job:
+                return  # Legacy metadata with no journal entry.
+            original = job.setdefault("recorded_paths", {
+                key: job[key].copy() for key in ("audio_files", "metadata_files")
+            })
+            for key, old, new in (
+                ("audio_files", old_audio, new_audio), ("metadata_files", old_metadata, new_metadata)
+            ):
+                index = job[key].index(self.relative_path(old))
+                job[key][index] = self.relative_path(new)
+            sound_id = metadata.get("sound_id")
+            if sound_id:
+                job.setdefault("relocated_outputs", {})[sound_id] = [
+                    self.relative_path(new_audio), self.relative_path(new_metadata),
+                ]
+            if all(job[key] == original[key] for key in original):
+                job.pop("recorded_paths")
+            job["updated_at"] = utc_now_iso()
+            self.job_journal.save(job)
+            self.jobs[job_id] = job
             self._evict_old_jobs()
 
     def job_receipt_path(self, job_id: str) -> Path:
@@ -1132,6 +1294,15 @@ class StorageManager:
         value = json.loads(payload)
         if not isinstance(value, dict) or value.get("job_id") != job_id or value.get("contract") != "germ/job-lifecycle/v0.1":
             raise ValueError("Lifecycle receipt identity mismatch")
+        # Project a rename only if the retained evidence matches the journal.
+        # Keep the originally recorded paths and timestamp inspectable.
+        with self._lock:
+            job = self.jobs.get(job_id) or self.job_journal.get(job_id)
+            original = job and job.get("recorded_paths")
+            if original and all(value.get(key) == paths for key, paths in original.items()):
+                value["recorded_paths"] = deepcopy(original)
+                for key in original:
+                    value[key] = job[key].copy()
         return value
 
     def write_job_receipt(self, job_id: str) -> None:
@@ -1151,14 +1322,17 @@ class StorageManager:
                 "request_sha256": request_hash,
                 "memory_conditioning": {"memory_influences": [{"record_id": item.get("record_id"), "sha256": item.get("sha256")} for item in (job.request.get("generation_context") or {}).get("memory_influences", [])]},
                 "audio_files": job.audio_files, "metadata_files": job.metadata_files,
-                "metrics": {k: v for k, v in job.metrics.items() if k != "receipt_ready"}, "error": str(job.error)[:2000] if job.error else None,
+                "metrics": {k: v for k, v in job.metrics.items() if k not in {"receipt_ready", "lifecycle_receipt_error"}}, "error": str(job.error)[:2000] if job.error else None,
                 "scope": "Local runner lifecycle; artifact pointers do not certify audio or remote cancellation",
             }
             directory.mkdir(parents=True, exist_ok=True)
             self._write_json_atomic(path, receipt)
-            self.update_job(job_id, metrics={"lifecycle_receipt": self.relative_path(path)})
+            self.update_job(job_id, metrics={
+                "lifecycle_receipt": self.relative_path(path), "receipt_ready": True,
+                **({"lifecycle_receipt_error": None} if job.metrics.get("lifecycle_receipt_error") else {}),
+            })
         except (OSError, ValueError, TypeError) as exc:
-            self.update_job(job_id, metrics={"lifecycle_receipt_error": str(exc)[:1000]})
+            self.update_job(job_id, metrics={"lifecycle_receipt_error": str(exc)[:1000], "receipt_ready": False})
 
     def get_job(self, job_id: str) -> JobStatus | None:
         if not isinstance(job_id, str) or not job_id:

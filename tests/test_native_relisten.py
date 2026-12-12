@@ -98,3 +98,28 @@ def test_native_relisten_refuses_implicit_permission_and_conflicting_retention(
             )
         )
     assert error.value.status_code == 422
+
+
+def test_listening_excerpt_binds_float_frames_and_bounds(monkeypatch, tmp_path):
+    import numpy as np
+    import soundfile as sf
+    from server.listener import _listening_view
+
+    monkeypatch.setattr(storage, "metadata_dir", tmp_path)
+    source = tmp_path / "source.wav"
+    frames = np.linspace(-1.1, 1.1, 16000, dtype="float32").reshape(-1, 2)
+    sf.write(source, frames, 8000, subtype="FLOAT")
+    view, receipt = _listening_view(source, (0.125, 0.375))
+    assert receipt == dict(
+        start_seconds=0.125, end_seconds=0.375,
+        sha256=hashlib.sha256(view.read_bytes()).hexdigest(),
+    )
+    assert b"PEAK" not in view.read_bytes()[:56]
+    samples, rate = sf.read(view, dtype="float32")
+    assert rate == 8000
+    np.testing.assert_array_equal(samples, frames[1000:3000])
+    assert _listening_view(source, (0.125, 0.375)) == (view, receipt)
+    for invalid in [(-1, 0.5), (0.5, 0.5), (0.25, 1.1)]:
+        with pytest.raises(HTTPException) as error:
+            _listening_view(source, invalid)
+        assert error.value.status_code == 422

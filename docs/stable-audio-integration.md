@@ -92,8 +92,8 @@ The backend now persists the control layer behind those concepts:
 
 `POST /jobs/submit` returns immediately and schedules the same provider call used by
 the direct endpoints. `WS /jobs/{job_id}/events` streams status snapshots until
-`done` or `error`. Jobs are in-memory for now, while WAV and metadata outputs remain
-persisted on disk.
+`done`, `error` or `cancelled`. A bounded local journal retains job state across
+restarts. Recovery never resubmits interrupted work automatically.
 
 ## Control Layer
 

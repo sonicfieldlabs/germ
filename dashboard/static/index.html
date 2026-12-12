@@ -10,10 +10,10 @@
     <title>germ — generative microsound system</title>
     <link rel="icon" href="/dashboard/assets/favicon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/dashboard/assets/icons/apple-touch-icon.png" />
-    <link rel="stylesheet" href="/dashboard/assets/styles.css?v=20260730-cosmo-matter-p2" />
+    <link rel="stylesheet" href="/dashboard/assets/styles.css?v=20261211-g1" />
   </head>
   <body class="canvas-active no-left-sidebar">
-    <script src="/dashboard/assets/playback_session.js"></script>
+    <script type="module" src="/dashboard/assets/playback_session.js?v=20261212-g6"></script>
     <a class="skip-link" href="#workspace">Skip to workspace</a>
     <main class="app-shell">
 
@@ -32,6 +32,7 @@
               <div class="transport-status-strip" aria-live="polite">
                 <span id="statusTitle" class="topbar-state-pill">Idle</span>
                 <span id="elapsedTime" class="topbar-elapsed">0.0s</span>
+                <button type="button" id="sessionWarning" class="topbar-state-pill bad" hidden></button>
                 <span id="masterRecordTime" class="topbar-elapsed master-record-time" hidden>REC 0.0s</span>
               </div>
               <div class="transport-shell">
@@ -57,6 +58,9 @@
                 <span class="transport-separator"></span>
                 <button id="canvasGlobalPlayBtn" class="transport-icon-button" type="button" aria-label="Play all sound modules" title="Play" data-help="Play / stop all sound modules.">
                   <svg class="button-icon" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><polygon points="6,4 20,12 6,20"/></svg>
+                </button>
+                <button id="canvasPanicBtn" class="transport-icon-button" type="button" aria-label="Stop all playback" title="Panic · stop all voices" data-help="Stop playback, previews, pads, Dish voices and pending starts. Recording continues.">
+                  <svg class="button-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="1"/></svg>
                 </button>
                 <button id="canvasMasterRecordBtn" class="transport-icon-button" type="button" aria-label="Record master output" title="Record master" data-help="Record the current master output as an organism.">
                   <svg class="button-icon" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><circle cx="12" cy="12" r="8"/></svg>
@@ -160,7 +164,7 @@
                 <span class="canvas-tools-label">Repair</span>
                 <button type="button" role="menuitem" data-action="canvas-audio-tool" data-tool="seam_healer" title="Repair clip boundaries">Seams</button>
                 <button type="button" role="menuitem" data-action="canvas-audio-tool" data-tool="loop_doctor" title="Repair cyclic boundaries">Loop</button>
-                <button type="button" role="menuitem" data-action="canvas-audio-tool" data-tool="loudness_match" title="Match loudness for comparison">Loudness</button>
+                <button type="button" role="menuitem" data-action="canvas-audio-tool" data-tool="loudness_match" title="Match to −18 dBFS RMS with a peak limit">RMS Match</button>
                 <button type="button" role="menuitem" data-action="canvas-audio-tool" data-tool="phase_mono_check" title="Check phase and mono compatibility">Phase</button>
               </div>
               <div class="canvas-tools-group">
@@ -174,6 +178,7 @@
                 <span class="canvas-tools-label">Regions</span>
                 <button type="button" role="menuitem" data-action="canvas-audio-tool" data-tool="tail_extender" title="Extend the selected decay">Tail</button>
                 <button type="button" role="menuitem" data-action="canvas-audio-tool" data-tool="spectral_freeze" title="Freeze the selected spectrum">Freeze</button>
+                <button type="button" role="menuitem" data-action="canvas-audio-tool" data-tool="region_hold" title="Repeat the selected waveform">Hold</button>
                 <button type="button" role="menuitem" data-action="canvas-audio-tool" data-tool="onset_splitter" title="Split audio at onsets">Onsets</button>
                 <button type="button" role="menuitem" data-action="canvas-audio-tool" data-tool="region_quantizer" title="Align the selected region">Quantize</button>
               </div>
@@ -246,6 +251,7 @@
                       <svg id="themeIconSun" viewBox="0 0 24 24" style="display:none"><circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
                       <span id="themeToggleLabel">Dark mode</span>
                     </button>
+                    <a class="topbar-nav-entry" href="/dashboard/assets/instruments.html">Instruments</a>
                     <a class="topbar-nav-entry" href="/docs" target="_blank" rel="noreferrer" aria-label="Open documentation" title="Documentation" data-help="Open the germ API and system documentation.">
                       <svg viewBox="0 0 24 24"><path d="M4 5.5A2.5 2.5 0 016.5 3H11v16H6.5A2.5 2.5 0 004 21.5z"/><path d="M20 5.5A2.5 2.5 0 0017.5 3H13v16h4.5a2.5 2.5 0 012.5 2.5z"/></svg>
                       Documentation
@@ -1557,14 +1563,30 @@
             </button>
           </span>
         </div>
+        <div id="sessionSyncNotice" hidden role="status">
+          <span id="sessionSyncMessage"></span>
+          <button type="button" data-action="session-reload">Load shared version</button>
+        </div>
         <div id="sessionLibraryList" class="snapshot-library-list"></div>
         <div class="snapshot-library-section-head">
           <span>Local Snapshots</span>
         </div>
         <div id="snapshotLibraryList" class="snapshot-library-list"></div>
+        <div class="snapshot-library-section-head">
+          <span>Local audio · this browser only</span>
+        </div>
+        <label>Recording format
+          <select id="captureFormat" title="Master, hardware and Dish WAV format">
+            <option value="16">16-bit PCM</option>
+            <option value="24">24-bit PCM</option>
+            <option value="float32">32-bit float</option>
+          </select>
+        </label>
+        <p>Long WAV takes save here in numbered parts of up to one minute. The final part opens as a source. Compressed fallback stops after five minutes or 80 MiB.</p>
+        <div id="localAudioList" class="snapshot-library-list"></div>
       </div>
     </div>
 
-    <script type="module" src="/dashboard/assets/app.js?v=20260731-audit-p1"></script>
+    <script type="module" src="/dashboard/assets/app.js?v=20261212-media"></script>
   </body>
 </html>

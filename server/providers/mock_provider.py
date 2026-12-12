@@ -73,6 +73,7 @@ class MockProvider(AudioGenerationProvider):
         job_id = request.job_id or self.storage.new_job(
             mode, request.model_dump(exclude={"job_id"})
         )
+        request = request.model_copy(update={"job_id": job_id})
         seed = request.seed if request.seed >= 0 else self.storage.random_seed()
         count = request.batch_size if mode == "text-to-audio" else 1
         paths = self.storage.reserve_paths(request=request, mode=mode, job_id=job_id, count=count)
@@ -85,7 +86,7 @@ class MockProvider(AudioGenerationProvider):
         try:
             for index, (audio_path, metadata_path) in enumerate(paths):
                 if self.is_job_cancelled(job_id):
-                    self._cleanup_paths(paths)
+                    self.storage.discard_uncommitted(paths)
                     result = GenerationResult(
                         job_id=job_id,
                         status="cancelled",
@@ -100,23 +101,24 @@ class MockProvider(AudioGenerationProvider):
                     self.storage.record_result(result)
                     return result
                 actual_seed = seed + index
-                if request.model == "mock-silence":
-                    write_silence_wav(
-                        audio_path,
-                        duration=request.duration,
-                        sample_rate=self.sample_rate,
-                        channels=2,
-                    )
-                else:
-                    frequency = 180.0 + ((actual_seed * 37) % 540)
-                    write_sine_wav(
-                        audio_path,
-                        duration=request.duration,
-                        sample_rate=self.sample_rate,
-                        frequency=frequency,
-                        amplitude=0.10,
-                        channels=2,
-                    )
+                with self.storage.staged_audio(audio_path) as scratch:
+                    if request.model == "mock-silence":
+                        write_silence_wav(
+                            scratch,
+                            duration=request.duration,
+                            sample_rate=self.sample_rate,
+                            channels=2,
+                        )
+                    else:
+                        frequency = 180.0 + ((actual_seed * 37) % 540)
+                        write_sine_wav(
+                            scratch,
+                            duration=request.duration,
+                            sample_rate=self.sample_rate,
+                            frequency=frequency,
+                            amplitude=0.10,
+                            channels=2,
+                        )
 
                 self.storage.write_metadata(
                     metadata_path=metadata_path,
@@ -141,7 +143,7 @@ class MockProvider(AudioGenerationProvider):
                 audio_files.append(self.storage.relative_path(audio_path))
                 metadata_files.append(self.storage.relative_path(metadata_path))
         except Exception:
-            self._cleanup_paths(paths)
+            self.storage.discard_uncommitted(paths)
             raise
 
         result = GenerationResult(
@@ -158,15 +160,6 @@ class MockProvider(AudioGenerationProvider):
         )
         self.storage.record_result(result)
         return result
-
-    @staticmethod
-    def _cleanup_paths(paths) -> None:
-        for audio_path, metadata_path in paths:
-            for path in (audio_path, metadata_path):
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    continue
 
     def _require_input_audio(self, path: str) -> None:
         self.storage.resolve_existing_input_audio_path(path, label="input audio")

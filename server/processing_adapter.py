@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from server.audio_format import AudioError, read_wav
 from server.identity import __version__
 from server.storage import utc_now_iso
 
@@ -99,7 +100,7 @@ def engine_parameters(request):
         type(v) not in (int, float) or not math.isfinite(v) for v in size.values()
     ):
         raise Refused("invalid grain duration")
-    for key, maximum in (("amplitudeScatter", 0), ("pitchScatterCents", 700), ("panScatter", 1)):
+    for key, maximum in (("amplitudeScatter", 1), ("pitchScatterCents", 700), ("panScatter", 1)):
         value = grain.get(key, 0)
         if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= maximum:
             raise Refused("unsupported grain scatter")
@@ -107,10 +108,8 @@ def engine_parameters(request):
         raise Refused("grain duration must be fixed between 8 and 400 ms")
     if grain["envelope"] not in {"gaussian", "triangular"}:
         raise Refused("supported request envelopes are gaussian and triangular")
-    if grain.get("amplitudeScatter", 0) != 0 or grain.get("pitchScatterCents", 0) > 700:
-        raise Refused("amplitude scatter is unsupported; pitch scatter is at most 700 cents")
     if set(emission) != {"mode", "grainsPerSecond"} or emission["mode"] != "synchronous":
-        raise Refused("only synchronous block-quantized emission without totalGrains is supported")
+        raise Refused("only synchronous emission without totalGrains is supported")
     rate = emission["grainsPerSecond"]
     if (
         type(rate) not in (int, float)
@@ -139,6 +138,12 @@ def engine_parameters(request):
         sizeMs=size["min"],
         density=(rate - 4) / 116,
         jitter=0.35,
+        position=0.06,
+        amplitude=grain.get("amplitudeScatter", 0),
+        mix=1,
+        voices=48,
+        version=2,
+        preroll="last three seconds or full source if shorter",
         scatter=grain.get("pitchScatterCents", 0) / 700,
         spray=grain.get("panScatter", 0),
         envelope=grain["envelope"],
@@ -269,6 +274,9 @@ def execute(
                     dspSha256=file_digest(
                         ENGINE.parent.parent / "dashboard/static/audio_engine.js"
                     ),
+                    microDspSha256=file_digest(
+                        ENGINE.parent.parent / "dashboard/static/micro_dsp.js"
+                    ),
                     nodeVersion=subprocess.check_output(["node", "--version"], text=True).strip(),
                 )
             },
@@ -277,6 +285,7 @@ def execute(
             extension = receipt["extensions"]["germ:processing"]
             extension["engineSha256"] = file_digest(Path(__file__).with_name("room_engine.py"))
             extension.pop("dspSha256", None)
+            extension.pop("microDspSha256", None)
             extension.pop("nodeVersion", None)
         # Validate the supplied policy shape before using it, including refusal paths.
         validate("receipt", receipt, validator, temp)
@@ -327,27 +336,25 @@ def execute(
             before = file_digest(source_path)
             if before != authority.get("sourceSha256"):
                 raise Refused("source bytes do not match host authorization")
-            with wave.open(str(source_path), "rb") as wav:
-                channels, rate, frames = wav.getnchannels(), wav.getframerate(), wav.getnframes()
-                if (
-                    wav.getsampwidth() != 2
-                    or wav.getcomptype() != "NONE"
-                    or channels not in {1, 2}
-                    or not 8000 <= rate <= 96000
-                    or not 0 < frames <= rate * MAX_SECONDS
-                ):
-                    raise Refused("input must be bounded mono/stereo 16-bit PCM WAV at 8–96 kHz")
-                if room and (channels != 1 or rate not in {16000, 44100, 48000, 96000}):
-                    raise Refused("Room source must be mono PCM16 at 16, 44.1, 48 or 96 kHz")
-                if not room and frames / rate < params["sizeMs"] / 1000 + 0.05:
-                    raise Refused("source is too short to fill the granulator history")
-                raw = wav.readframes(frames)
-                if len(raw) != frames * channels * 2:
-                    raise Refused("truncated source PCM")
-            (temp / "input.pcm").write_bytes(raw)
+            try:
+                source_audio = read_wav(source_path, max_bytes=MAX_BYTES,
+                                        max_seconds=MAX_SECONDS, max_channels=2)
+            except AudioError as exc:
+                raise Refused(str(exc)) from exc
+            channels, rate = source_audio.channels, source_audio.sample_rate
+            frames = source_audio.frame_count
+            if source_audio.source.sha256 != before:
+                raise Refused("source changed before decoding")
+            if not 8000 <= rate <= 96000:
+                raise Refused("input must be bounded mono/stereo WAV at 8–96 kHz")
+            if room and (channels != 1 or rate not in {16000, 44100, 48000, 96000}):
+                raise Refused("Room source must be mono at 16, 44.1, 48 or 96 kHz")
+            if not room and frames / rate < params["sizeMs"] / 1000 + 0.05:
+                raise Refused("source is too short to fill the granulator history")
+            source_audio.frames.astype("<f4").tofile(temp / "input.f32")
             (render_room if room else render)(
                 dict(
-                    input=str(temp / "input.pcm"),
+                    input=str(temp / "input.f32"),
                     output=str(temp / "output.wav"),
                     sampleRate=rate,
                     channels=channels,
@@ -448,6 +455,9 @@ def execute(
             )
             receipt["extensions"]["germ:processing"].update(
                 sourceSha256=before,
+                sourceFormat=source_audio.source.manifest(),
+                processingInput="interleaved float32 LE",
+                outputSubtype="PCM_16",
                 soundId=sound_id,
                 outputSha256=descendant["integrity"]["value"]["digest"],
                 sampleRate=rate,
@@ -459,7 +469,7 @@ def execute(
             )
             if room:
                 extension = receipt["extensions"]["germ:processing"]
-                for key in ("dspSha256", "nodeVersion", "renderQuantum"):
+                for key in ("dspSha256", "microDspSha256", "nodeVersion", "renderQuantum"):
                     extension.pop(key, None)
                 extension.update(
                     engineSha256=file_digest(Path(__file__).with_name("room_engine.py")),

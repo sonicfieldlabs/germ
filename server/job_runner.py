@@ -119,8 +119,6 @@ class JobRunner:
                 self.storage.update_job(job_id, status="error", error="worker exited without a terminal result")
             self.storage.update_job(job_id, metrics={"execution_state": "settled"})
             self.storage.write_job_receipt(job_id)
-            settled = self.storage.get_job(job_id)
-            self.storage.update_job(job_id, metrics={"receipt_ready": bool(settled and not settled.metrics.get("lifecycle_receipt_error"))})
         except Exception:
             # A failed disk write must not leak capacity. Durable state remains unknown
             # and restart reconciliation exposes that uncertainty without replay.

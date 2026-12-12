@@ -5,6 +5,10 @@ import hashlib
 import json
 import os
 from contextlib import asynccontextmanager
+# Hub clients resolve offline policy at import time. Provisioning runs separately.
+os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.docs import get_swagger_ui_html
@@ -13,7 +17,9 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from server.audio_format import AudioError
 from server.playback import install_playback_gate
+from server.strains import StrainRegistryError
 from server.config import get_settings
 from server.identity import LEGACY_ENGINE_NAME, PRODUCT_DESCRIPTION, PRODUCT_NAME, __version__
 from server.workspace_compat import (
@@ -55,8 +61,10 @@ from server.routes import (
     spectral,
     simulated,
 )
+from server import instruments
+from server.harvest import router as processing_router
 from server.performance import PerformanceMiddleware
-from server.security import LocalOriginAndHeadersMiddleware
+from server.security import BindAuthorization, LocalOriginAndHeadersMiddleware
 
 
 settings = get_settings()
@@ -65,12 +73,15 @@ settings = get_settings()
 @asynccontextmanager
 async def lifespan(_app):
     from server.registry import job_runner
+    from server.post_rank import cancel_all
 
     job_runner.startup()
     try:
         yield
     finally:
+        await asyncio.to_thread(instruments.shutdown)
         job_runner.shutdown(wait=False)
+        cancel_all()
         _app.state.shutdown_settled = await asyncio.to_thread(
             job_runner.wait_for_settlement, settings.worker_shutdown_seconds
         )
@@ -99,16 +110,16 @@ _WORKSPACE_BINDING = hashlib.sha256(
 
 @app.middleware("http")
 async def workspace_admission(request: Request, call_next):
-    if (
-        _WORKSPACE_ID
-        and _WORKSPACE_GENERATION
-        and request.method.upper() not in {"GET", "HEAD", "OPTIONS"}
-    ):
+    if request.method.upper() not in {"GET", "HEAD", "OPTIONS"}:
         try:
             supplied = workspace_binding_headers(request.headers)
         except ValueError:
             supplied = None
-        if supplied != (_WORKSPACE_ID, _WORKSPACE_GENERATION, _WORKSPACE_BINDING):
+        expected = (
+            (_WORKSPACE_ID, _WORKSPACE_GENERATION, _WORKSPACE_BINDING)
+            if _WORKSPACE_ID and _WORKSPACE_GENERATION else (None, None, None)
+        )
+        if supplied != expected:
             return JSONResponse(
                 status_code=409,
                 content={"detail": "GERM refused a stale or mismatched workspace binding"},
@@ -125,6 +136,10 @@ def owner_identity() -> dict[str, object]:
         "workspace_id": _WORKSPACE_ID,
         "generation": _WORKSPACE_GENERATION,
         "binding": _WORKSPACE_BINDING,
+        # Local takes survive generation changes within the same workspace/root.
+        "audio_scope": hashlib.sha256(json.dumps(
+            ["germ-audio", _WORKSPACE_ID, str(settings.output_root.resolve())]
+        ).encode()).hexdigest(),
         "pid": os.getpid(),
     }
 
@@ -149,7 +164,18 @@ app.add_middleware(
     LocalOriginAndHeadersMiddleware,
     allowed_hosts=settings.allowed_hosts,
 )
+app.add_middleware(BindAuthorization, host=settings.host, allowed_hosts=settings.allowed_hosts)
 app.add_middleware(PerformanceMiddleware)
+
+
+@app.exception_handler(AudioError)
+async def audio_format_error(_request: Request, exc: AudioError) -> JSONResponse:
+    return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
+
+
+@app.exception_handler(StrainRegistryError)
+async def strain_registry_error(_request: Request, exc: StrainRegistryError) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
 
 
 @app.exception_handler(RequestValidationError)
@@ -184,6 +210,8 @@ async def request_validation_error_handler(
 
 install_playback_gate(app)
 
+app.include_router(instruments.router)
+app.include_router(processing_router)
 app.include_router(health.router)
 app.include_router(diagnostics.router)
 app.include_router(earworm.router)

@@ -76,7 +76,7 @@ def compute(config):
     np.random.seed(p["seed"])
     pra.constants.set("c", 343.0)
     pra.constants.set("frac_delay_length", 81)
-    samples = np.fromfile(config["input"], dtype="<i2").astype(np.float64) / 32768
+    samples = np.fromfile(config["input"], dtype="<f4").astype(np.float64)
     room = pra.ShoeBox(
         p["dimensions_m"],
         fs=rate,

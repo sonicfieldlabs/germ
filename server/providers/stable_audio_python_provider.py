@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import importlib.util
+from hashlib import file_digest
 from threading import RLock
+from akousma.residency import ResidentPool
 from typing import Any
 
 from server.providers.base import AudioGenerationProvider, admission_checkpoint
@@ -26,6 +28,35 @@ class StableAudioPythonProvider(AudioGenerationProvider):
         # Serialize every transition and render so parallel jobs cannot swap
         # models or adapter strengths underneath one another.
         self._model_lock = RLock()
+        self._adapter_hashes = []
+        self._resident_pool = ResidentPool("germ")
+
+    def _resident(self, model_id, checkpoint=None):
+        if model_id not in self.list_models():
+            raise ValueError("unknown Stable Audio Python model")
+
+        def unload():
+            with self._model_lock:
+                if self.loaded_model_id == model_id:
+                    self.model = None
+                    self.loaded_model_id = None
+                    self.loaded_loras = []
+                    import gc
+
+                    gc.collect()
+                    import torch
+
+                    if torch.backends.mps.is_available():
+                        torch.mps.empty_cache()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+
+        return self._resident_pool.use(
+            model_id,
+            20480 if model_id.startswith("medium") else 8192,
+            unload=unload,
+            checkpoint=checkpoint,
+        )
 
     def is_available(self) -> bool:
         available = importlib.util.find_spec("stable_audio_3") is not None
@@ -49,7 +80,7 @@ class StableAudioPythonProvider(AudioGenerationProvider):
 
     @admitted("germ", checkpoint=admission_checkpoint)
     def load_model(self, model_id: str, device: str = "auto") -> dict:
-        with self._model_lock:
+        with self._resident(model_id), self._model_lock:
             return self._load_model_locked(model_id, device)
 
     def _load_model_locked(self, model_id: str, device: str = "auto") -> dict:
@@ -78,6 +109,7 @@ class StableAudioPythonProvider(AudioGenerationProvider):
         self.loaded_model_id = model_id
         self.current_device = resolved_device
         self.loaded_loras = []
+        self._adapter_hashes = []
         self.last_error = None
         return {
             "provider": self.provider_id,
@@ -122,10 +154,39 @@ class StableAudioPythonProvider(AudioGenerationProvider):
         if not hasattr(self.model, "load_lora"):
             raise RuntimeError("Installed stable_audio_3 model does not expose load_lora().")
 
-        loaded = self.model.load_lora(resolved_paths)
+        if len(set(resolved_paths)) != len(resolved_paths):
+            raise ValueError("Duplicate LoRA checkpoints are ambiguous")
+        hashes = []
         for path in resolved_paths:
-            if path not in self.loaded_loras:
-                self.loaded_loras.append(path)
+            with open(path, "rb") as stream:
+                hashes.append(file_digest(stream, "sha256").hexdigest())
+        loaded = None
+        if resolved_paths != self.loaded_loras or hashes != self._adapter_hashes:
+            try:
+                if self.loaded_loras:
+                    # The pinned loader starts slot numbering at zero on each call.
+                    # Remove only its parametrizations, preserving the base weights.
+                    from stable_audio_3.models.lora.model import remove_lora_by_index
+
+                    root = self.model.model
+                    for index in reversed(range(len(self.loaded_loras))):
+                        remove_lora_by_index(root, index)
+                    root.use_lora = False
+                    root.lora_names = []
+                if resolved_paths:
+                    loaded = self.model.load_lora(resolved_paths)
+                    for path, expected in zip(resolved_paths, hashes, strict=True):
+                        with open(path, "rb") as stream:
+                            if file_digest(stream, "sha256").hexdigest() != expected:
+                                raise ValueError("LoRA changed during loading")
+                self.loaded_loras = resolved_paths
+                self._adapter_hashes = hashes
+            except Exception:
+                # Partial registration can no longer be trusted.
+                self.model = self.loaded_model_id = None
+                self.loaded_loras = []
+                self._adapter_hashes = []
+                raise
         return {
             "status": "loaded",
             "provider": self.provider_id,
@@ -138,9 +199,7 @@ class StableAudioPythonProvider(AudioGenerationProvider):
         with self._model_lock:
             return self._set_lora_strength_locked(strength, lora_index)
 
-    def _set_lora_strength_locked(
-        self, strength: float, lora_index: int | None = None
-    ) -> dict:
+    def _set_lora_strength_locked(self, strength: float, lora_index: int | None = None) -> dict:
         if self.model is None:
             raise RuntimeError("load a Stable Audio model before setting LoRA strength")
         if not hasattr(self.model, "set_lora_strength"):
@@ -159,19 +218,23 @@ class StableAudioPythonProvider(AudioGenerationProvider):
 
     @admitted("germ", checkpoint=admission_checkpoint)
     def _generate_with_model(self, request, mode: str) -> GenerationResult:
-        with self._model_lock:
+        with (
+            self._resident(request.model, lambda: admission_checkpoint(self, request)),
+            self._model_lock,
+        ):
             return self._generate_with_model_locked(request, mode)
 
     def _generate_with_model_locked(self, request, mode: str) -> GenerationResult:
         job_id = request.job_id or self.storage.new_job(
             mode, request.model_dump(exclude={"job_id"})
         )
+        request = request.model_copy(update={"job_id": job_id})
         if self.is_job_cancelled(job_id):
             return self._cancelled_result(request, mode, job_id)
 
         if self.model is None or self.loaded_model_id != request.model:
             device = self.current_device if self.current_device != "unknown" else "auto"
-            self.load_model(request.model, device)
+            self._load_model_locked(request.model, device)
 
         if self.is_job_cancelled(job_id):
             return self._cancelled_result(request, mode, job_id)
@@ -181,7 +244,7 @@ class StableAudioPythonProvider(AudioGenerationProvider):
         if mode != "text-to-audio" and request.batch_size != 1:
             raise ValueError("Stable Audio Python editing modes currently require batch_size=1")
 
-        self._apply_request_loras(request)
+        adapters = self._apply_request_loras(request)
 
         import torchaudio
 
@@ -215,7 +278,7 @@ class StableAudioPythonProvider(AudioGenerationProvider):
         try:
             audio = self.model.generate(**kwargs)
             if self.is_job_cancelled(job_id):
-                self._cleanup_paths(paths)
+                self.storage.discard_uncommitted(paths)
                 return self._cancelled_result(
                     request,
                     mode,
@@ -226,7 +289,7 @@ class StableAudioPythonProvider(AudioGenerationProvider):
 
             for index, (audio_path, metadata_path) in enumerate(paths):
                 if self.is_job_cancelled(job_id):
-                    self._cleanup_paths(paths)
+                    self.storage.discard_uncommitted(paths)
                     return self._cancelled_result(
                         request,
                         mode,
@@ -239,7 +302,8 @@ class StableAudioPythonProvider(AudioGenerationProvider):
                     index,
                     max_frames=sample_rate * 380,
                 )
-                torchaudio.save(str(audio_path), waveform, sample_rate)
+                with self.storage.staged_audio(audio_path) as scratch:
+                    torchaudio.save(str(scratch), waveform, sample_rate)
                 self.storage.write_metadata(
                     metadata_path=metadata_path,
                     request=request,
@@ -250,12 +314,16 @@ class StableAudioPythonProvider(AudioGenerationProvider):
                     output_audio_path=audio_path,
                     sample_rate=sample_rate,
                     status="done",
-                    extra={"batch_index": index, "device": self.current_device},
+                    extra={
+                        "batch_index": index,
+                        "device": self.current_device,
+                        "effective_loras": adapters,
+                    },
                 )
                 audio_files.append(self.storage.relative_path(audio_path))
                 metadata_files.append(self.storage.relative_path(metadata_path))
         except Exception:
-            self._cleanup_paths(paths)
+            self.storage.discard_uncommitted(paths)
             raise
 
         result = GenerationResult(
@@ -272,15 +340,6 @@ class StableAudioPythonProvider(AudioGenerationProvider):
         )
         self.storage.record_result(result)
         return result
-
-    @staticmethod
-    def _cleanup_paths(paths) -> None:
-        for audio_path, metadata_path in paths:
-            for path in (audio_path, metadata_path):
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    continue
 
     def _cancelled_result(
         self,
@@ -309,27 +368,19 @@ class StableAudioPythonProvider(AudioGenerationProvider):
         self.storage.record_result(result)
         return result
 
-    def _apply_request_loras(self, request: Any) -> None:
-        # StableAudioModel retains adapters and strengths across calls. Reset
-        # every loaded slot so removing a strain from a later request cannot
-        # silently leak its influence into that render.
-        for index in range(len(self.loaded_loras)):
-            self.set_lora_strength(0.0, lora_index=index)
-
-        for lora in request.lora:
-            if not lora.enabled:
-                continue
-            if lora.step_range:
-                raise ValueError("step-gated LoRA ranges are supported by the MLX provider only")
-            resolved_lora = str(
-                self.storage.resolve_existing_model_file_path(lora.path, label="LoRA checkpoint")
-            )
-            if resolved_lora not in self.loaded_loras:
-                self.load_lora([resolved_lora])
-            self.set_lora_strength(
-                1.0 if lora.strength is None else lora.strength,
-                lora_index=self.loaded_loras.index(resolved_lora),
-            )
+    def _apply_request_loras(self, request: Any) -> list[dict]:
+        active = [item for item in request.lora if item.enabled]
+        if any(item.step_range for item in active):
+            raise ValueError("step-gated LoRA ranges are supported by the MLX provider only")
+        if not active and not self.loaded_loras:
+            return []
+        self._load_lora_locked([item.path for item in active])
+        slots = []
+        for index, item in enumerate(active):
+            strength = 1.0 if item.strength is None else item.strength
+            self._set_lora_strength_locked(strength, index)
+            slots.append(dict(index=index, sha256=self._adapter_hashes[index], strength=strength))
+        return slots
 
     @staticmethod
     def _resolve_device(device: str) -> str:
@@ -375,18 +426,20 @@ class StableAudioPythonProvider(AudioGenerationProvider):
     def _select_batch(audio, index: int, *, max_frames: int):
         import torch
 
-        if isinstance(audio, (list, tuple)):
+        sequence = isinstance(audio, (list, tuple))
+        if sequence:
             if index >= len(audio):
                 raise ValueError("model returned fewer audio batches than requested")
             audio = audio[index]
-        if hasattr(audio, "detach"):
-            audio = audio.detach().cpu()
+            index = 0
         if not isinstance(audio, torch.Tensor):
             audio = torch.as_tensor(audio)
         if audio.ndim == 3:
             if index >= audio.shape[0]:
                 raise ValueError("model returned fewer audio batches than requested")
             audio = audio[index]
+        elif index:
+            raise ValueError("model returned fewer audio batches than requested")
         if audio.ndim not in {1, 2} or audio.numel() == 0:
             raise ValueError("model returned an empty or unsupported audio tensor")
         if audio.ndim == 1:
@@ -397,7 +450,7 @@ class StableAudioPythonProvider(AudioGenerationProvider):
             audio = audio.repeat(2, 1)
         if audio.shape[-1] > max_frames:
             raise ValueError("model returned audio longer than 380 seconds")
-        audio = audio.float().contiguous()
+        audio = audio.detach().cpu().float().contiguous()
         if not bool(torch.isfinite(audio).all().item()):
             raise ValueError("model returned non-finite audio samples")
         return audio

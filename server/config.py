@@ -98,6 +98,9 @@ def _int_from_env(
 
 
 def provider_default_model(provider: str) -> str:
+    from server.generation.deployment import MODELS
+    if provider in MODELS:
+        return MODELS[provider]
     return {"stable_audio_mlx": "sm-sfx", "stable_audio_python": "small-sfx"}.get(provider, "mock-sine")
 
 

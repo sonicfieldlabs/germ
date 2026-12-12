@@ -19,7 +19,101 @@ Returns server status, active provider, device, loaded models, and output direct
 
 ## GET /models
 
-Returns provider availability and model lists.
+Returns provider availability and model lists. Check `ready_models` and
+`operations` for the chosen model before submitting a job. A catalog entry
+alone does not establish that the model is installed or resident.
+
+### Optional local generation profiles
+
+Point `GERM_GENERATORS_CONFIG` at a private JSON object keyed by
+`ace_music_flash`, `yue2`, `moss_sfx`, `kokoro` or `piper`. Install and evaluate
+each runtime separately. Keep the default mock provider until qualified.
+The exact identifiers and artifact checks live in
+[deployment.py](../server/generation/deployment.py) and
+[deployment_validation.py](../server/deployment_validation.py).
+
+Each profile binds its model, revision, interpreter, environment lock,
+checkpoint, adapter, validators and worker with SHA-256 hashes in `files`.
+Record the license, gating, backend and measured resource requirements.
+Include the evaluation file in `files` and bind its digest in `evaluation_sha256`.
+A passing report must name the model and revision and match the checkpoint,
+worker and environment digests. Never reuse a report after changing a runtime.
+Use `general` only for eligible profiles. YuE2 and noncommercial deployments
+require both the `noncommercial_research` profile and the explicit
+`GERM_RESEARCH_PROFILE=noncommercial_research` opt-in.
+
+A profile admits one job at a time with a 60-second output limit, a 900-second
+job budget and offline operation. Flash also requires a separately provisioned
+loopback service and port. Piper and Kokoro need their configuration files.
+Kokoro also requires a local voice. Discovery never installs weights.
+
+## Isolate, split and enhance
+
+`GET /process/models` reports processing deployments by operation. The default `mock` produces deterministic test files. It makes no listening claims. Submit one interval of up to 60 seconds to `POST /process/harvest`, `POST /process/stems` or `POST /process/enhance`. For example, replace the example digest with the SHA-256 of the complete allowed input file before posting to `/process/harvest`.
+
+```json
+{
+  "request_id": "rain_01",
+  "source": "uploads/field.wav",
+  "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "grant": "derive-and-retain",
+  "start": 1,
+  "seconds": 5,
+  "prompt": "rain",
+  "anchors": [["+", 1, 2]]
+}
+```
+
+Choose exactly one of `source` under an allowed root or `wav_base64` with the digest of the decoded bytes. Anchor times are in seconds relative to the selected interval. Harvest keeps both target and residual. For an aligned visual mask, supply `visual` as the digest of the corresponding `<digest>.npz` in the upload directory and set `visual_grant` to `aligned-mask`. Visual prompting, `predict_spans`, `judge` and up to four `candidates` require qualified support. For stems, set `count` to 2, 4 or 6 to match the selected deployment.
+
+Use `GET /process/results/{request_id}` to recover the group and `POST /process/results/{request_id}/cancel` to stop an active request. Identical completed requests return the existing group. Changing inputs or options requires another ID. Each published file carries its parent, interval and output hash.
+
+The group and each output record include `quality`. `GET /process/results/{request_id}/audio/{role}` checks the saved digest before serving a comparison track. In Instruments, open **Harvest this take**, choose the processor and grant permission to derive and keep its outputs. Switch between Original and each result at the current playhead. Mock processors exercise file handling and measurement only.
+
+Quality covers per-channel peaks and RMS, near-full-scale samples (within 1/32768 of full scale), unexpected silence below 0.000001 RMS, channel and frame mismatches, pairwise cosine similarity and estimated offset. Similarity above 0.98 in magnitude flags overlap. Shared material can cause the same result as leakage. The lag estimate searches up to ±50 ms on the highest-energy reference block of at most 65,536 frames. Positive lag means a later output. Silence, weak correlation or competing peaks can make alignment ambiguous.
+
+For separation, reconstruction compares the unshifted output sum with the source over their common duration. A residual above 1% of reference energy is flagged. Single-output enhancement reports the change instead. The reference is converted to the output rate and channel count when necessary. Zero residual or zero reference energy gives a null relative dB value. These observations neither reject creative changes nor establish perceptual quality.
+
+For local deployments point `GERM_PROCESSING_CONFIG` at a JSON object keyed by model name. Each entry binds the executable, environment lock, adapter, worker, checkpoint, optional judge and passing evaluation to SHA-256 values in `files`. Supply the output labels, revision, license, access grant where required, commercial status, runtime and RAM bounds. The evaluation must match the artifacts and report peak usage below 24 GiB. Restricted weights require `GERM_RESEARCH_PROFILE=noncommercial_research`. Large models also require `GERM_HIGH_MEMORY=1`. The worker runs offline. Provision artifacts separately.
+
+## Instruments and retained performances
+
+Open **Instruments** from the dashboard or use `GET /performance/models`. The default is a deterministic fixture. Spectral and Haar are bundled reversible transforms. Other deployments need a verified local profile. No model downloads occur on discovery.
+
+`POST /performance/start` accepts a unique `request_id`, `task` (stream, accompany, voice or deriva), `model`, `prompt`, `duration` in seconds up to 60, `capture`, `offline` and `controls`. Submit the following to record a short test signal.
+
+```json
+{"request_id":"music_01","task":"stream","model":"mock","duration":8,"controls":{"style":"sparse metallic pulses"}}
+```
+
+- Use `GET /performance/{request_id}` for status or append `?after=0` to pull up to five base64 PCM packets after a sequence number. Advance only after scheduling each packet. Continue until the last sequence is reached, including after publication.
+- The dashboard uses `GET /performance/{request_id}/pcm?after=0` with an active playback session. A little-endian uint32 gives the UTF-8 JSON header length in bytes. Its `packets` list describes consecutive stereo PCM16LE payloads in the same order, four bytes per frame, 48 kHz, up to 1,920 frames per packet. `frame` is stream-relative. `capture_frame` is null for preview, then counts from zero. Preview has a 25-packet history. `missed` counts expired packets. Captured packets remain available through the take, including after process restart.
+- `POST /performance/{request_id}` accepts `action` of `update` with a partial controls object, `record` to start capture after preview, `keep` to finish early or `cancel` to discard an active take. Keep during initialization retains at least the first complete block unless cancelled. Inspect `live_controls` and `initial_controls` per model. Gain and balance ramp across the first 5 ms of a change. Music style and accompaniment role and source mix may change during performance. Model temperature and guidance are initialization settings. Voice runs to speech completion. Offline runs use the saved file for playback.
+- `GET /performance/{request_id}/automation` returns the checked control history. Music stores changes with packet and frame numbers, including any preview needed to reconstruct state. Set `offline` and `capture` true, supply a fresh request ID and pass the original ID as `replay` with the same task, model and authorized source. Voice replay is excluded. Inspect `replay.frames_match` and `replay.pcm_match` for measured agreement. A stochastic deployment may differ.
+- The dashboard compares scheduled capture bytes against the saved PCM hash and reports missed packets, underruns and inserted gap time separately. An identical hash can coexist with a playback gap. Physical output and device conversion require separate checks.
+- `POST /performance/{request_id}/micro` computes a Micro matter profile and module suggestions for a retained non-voice take. Saving a take alone triggers no analysis request or listening claim.
+- Accompaniment uses the same authorized excerpt fields as harvest and a `role` of bass, drums or other. The source loops. Voice requires a separate `authorized-voice` grant, `purpose`, reference audio, its digest and text to speak. Supply `reference_text` for CosyVoice and Fish. Only IndexTTS-2 admits `emotion`.
+- Flash runs via ordinary `/jobs/submit` with provider `ace_music_flash`. Use `POST /jobs/{job_id}/keep` to finish early and `GET /jobs/{job_id}/score` for available ABC notation. Cancel declines local retention. It never shuts down the service. If creation is ambiguous, inspect the native service before retrying.
+
+### Deriva
+
+`POST /deriva/session` accepts a single WAV by allowed `source` or `wav_base64`, `sha256`, `grant` set to `derive-and-retain`, `start`, `seconds`, `request_id` and `model`. Choose `spectral` or `haar` for a local transform. Set `slicing` to fixed or onset. `window_ms` ranges from 85 to 1370 and `hop_ms` from 1 to 1370. For preview, capture starts on `POST /deriva/record/start` with the request ID. Finish with `/deriva/record/stop` or discard with `/deriva/close`. Sessions have a three-minute live ceiling.
+
+Use `GET /deriva/session/{request_id}` to recover the map while active. WebSocket `/deriva/ws?request_id=…` takes replacement controls and sends meter and grain updates at up to 30 Hz. Workspace connections require the active binding. Controls include four signed normalized coordinates in `coords`, orbit (manual, circle, lissajous, walk or externally sampled cosmoaudition), speed, radius, gain, jitter and interpolation (pca, lerp, slerp, bilinear or barycentric). PCA blends local residuals. Bilinear uses a fixed XY grid. Barycentric uses irregular XY triangles and projects outside points to the hull. Both XY modes ignore higher axes. Inertia from 0 to 0.99 retains that fraction of the previous position per step. Jitter and walks use the recorded seed. Grain color shows RMS or the spectral centroid of a centered window up to 4,096 frames.
+
+A gesture records controls at 25 Hz, resolved positions, active grain, frame offsets and exact final length. Download `GET /deriva/modulation/{request_id}?axis=x` for signed points usable directly with `POST /control/render-cv`. Axes are x, y, z and depth. There is no automatic hardware output. Legacy v0.1 gestures lack resolved cursor positions and PCM evidence. Only full-block transfer to a different codec is supported for those gestures. The dashboard can arm MIDI CC 16–19. To explicitly open a loopback OSC port post the ID and `armed` true to `/deriva/osc`. Send float messages to `/deriva/cursor` (four axes), `/deriva/orbit` (radius and speed) or `/deriva/jitter` (amount). Set `armed` false to disarm.
+
+Fetch `GET /deriva/trajectory/{request_id}`. For `POST /deriva/rerender`, submit a new ID, `replay` with the old ID, the same authorized source and its hash, and the desired model. The original control times are preserved across codecs. `POST /deriva/index/{request_id}` with `consent` true explicitly retains a portable audio object and generation record in Akousmata. Listening requires a separate request.
+
+### Provisioning
+
+The optional stdio client `clients/instruments_mcp.py` uses a separate Python environment with mcp and httpx. Set `GERM_URL` to a loopback origin. Its tools are `germ_stream_realtime`, `germ_synthesize_voice` and `deriva_explore_sound`. The client returns receipt IDs and status.
+
+Set `GERM_GENERATORS_CONFIG` to a local JSON file. Use `scripts/generator_profile.py install ace_music_flash --entry reviewed.json` only after provisioning the external host, reviewing the [weight terms](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/5d871e92f030e22ff9f2f8b1c61c78ffc7de6549/LICENSE) and documenting intended use. The `inspect` and `remove` actions verify or unlink the profile without deleting weights. A Flash profile binds LM, DiT and decoder files, the reviewed runtime, a preconfigured loopback port and externally managed compute. Review the upstream license before any service use.
+
+Changes to the performance owner, codec, worker or processing owner invalidate previous external evaluations. Requalify each affected local deployment with matching hashes before use.
+
+For isolated instruments, `GERM_PERFORMANCE_CONFIG` points to a local mapping keyed by model. Each profile binds the interpreter, owner, worker, environment lock, model components, evaluation, runtime, RAM, license and access review. The Fish adapter requires a reviewed local entry point exposing `synthesize`. On an existing Apple Silicon Stable Audio installation, `GERM_RESEARCH_PROFILE=noncommercial_research .venv/bin/python scripts/qualify_same_mlx.py /path/to/new-directory` measures the installed SAME-S pair and writes a separate research profile. Opt in with the resulting `profiles.json` and the same research environment variable. This is a synthetic encode/decode and replay check. Test actual monitoring and memory under load separately.
 
 ## GET /diagnostics
 
@@ -28,8 +122,10 @@ paths, missing pieces for real local models, and install commands.
 
 ## GET /performance
 
-Returns recent request timings recorded by the in-process performance middleware
-(per-route durations, status codes, and a summary).
+Retains the last 300 requests in memory. The response includes 50 recent
+timings and a summary per HTTP method and route template. `p50_ms`, `p95_ms`
+and `p99_ms` use nearest ranks. Paths omit actual filenames and identifiers.
+Timings end at response headers and exclude streaming the body.
 
 ## POST /earworm/export
 
@@ -217,14 +313,49 @@ by `GERM_MAX_UPLOAD_MB` (`GERMINATOR_MAX_UPLOAD_MB` remains a legacy fallback).
 
 ## POST /audio/process
 
-Time-stretch / pitch-shift an existing output file through the Rubber Band CLI
-(`audio-time-pitch` job). Requires a `rubberband` binary on PATH; returns 422/504 when
-processing fails or times out.
+Render an existing output WAV with independent `pitch_semitones` and
+`stretch_ratio` or `target_duration_sec`. Supply only one duration control.
+`engine` defaults to `rubberband` for existing clients. It requires either
+`rubberband-r3` or `rubberband` on PATH. The dashboard sends `auto`, which
+uses the installed CLI if present and otherwise uses the local phase vocoder.
+`builtin` explicitly selects the vocoder and writes float32. Both support
+`quality` values `fast` and `fine`. The receipt records the engine used.
+CLI errors and timeouts remain visible. The built-in renderer checks the
+size of the stretched intermediate before allocating it, so long upward
+transpositions can exceed the buffer limit even for a short final output.
 
 ## POST /audio-tools/operate
 
-Region operations over existing output audio (for example extracting a region into a
-new library item). Results carry lineage back to the source sound.
+Edits existing output WAVs and returns new library items with lineage. The default
+preserves channel count, rate and encoding. Use `output_subtype` on a processing
+operation for a different export encoding. The `convert` operation also accepts
+`output_sample_rate` (8,000–384,000 Hz) and `output_channels` (1 or 2).
+
+```json
+{
+  "input_audio_path": "output/audio/take.wav",
+  "operation": "convert",
+  "output_sample_rate": 48000,
+  "output_channels": 2,
+  "output_subtype": "PCM_24"
+}
+```
+
+For `seam_healer` and `loop_doctor`, optionally supply both `start_sec` and
+`end_sec` to limit editing to a region. Seam Healer preserves its length.
+Loop Doctor defaults to `loop_mode` of `loop_points` and may trim both ends.
+`seam` keeps the boundaries. `variation` uses `variation_strength` in [0, 1]
+to select another ranked join. The receipt includes source frame offsets,
+with the end exclusive. Both operations honor `crossfade_sec` and apply
+outer fades only when explicitly supplied. Neither generates new material.
+
+`region_hold` repeats the selected waveform. `spectral_freeze` sustains
+its central spectrum. Both accept `freeze_duration_sec`. `loudness_match`
+targets `target_rms_db` (default −18 dBFS) with a 0.98 peak ceiling. This
+is an RMS measurement without perceptual weighting or LUFS gating.
+
+See [WAV interchange](audio-interchange.md) for accepted formats, channel
+mapping, processing limits and the `audio_io` receipt.
 
 ## POST /image-to-audio/analyze
 
@@ -237,7 +368,12 @@ used only when `GERM_ENABLE_CLOUD_VISION=1` and a `GEMINI_API_KEY` or
 
 Offline timeline mixdown: mixes WAV sources placed on a PPQ tick clock into one stereo
 WAV, with per-event gain, pan, reverse, and pitch shift (Rubber Band when available,
-resample fallback otherwise). Returns the rendered file plus metadata with event lineage.
+band-limited varispeed fallback otherwise). Set `pitch_fallback` to `builtin`
+as the dashboard does to preserve duration when the CLI is absent. The default
+`varispeed` maintains legacy timing. Mono and stereo inputs are converted to
+the 44.1 kHz clock automatically. Export defaults to `PCM_16`. Set `output_subtype`
+to `PCM_24`, `PCM_32`, `FLOAT` or `DOUBLE` for a higher precision export.
+Returns the rendered file plus metadata with event lineage and source conversions.
 
 ## POST /lora/load
 
@@ -286,6 +422,15 @@ Returns persisted strain cards from `output/strains/strains.json`.
 Saves or updates a strain card. The registry can track metadata before an adapter
 file is available; provider loading still validates real model paths where required.
 
+## POST /strains/recover
+
+An invalid, oversized or partially unreadable registry pauses edits with HTTP 409.
+A missing primary with a retained backup also pauses edits. After checking the
+backup, use the Strains recovery button or this explicit POST. Recovery validates
+`strains.previous.json`, keeps the damaged file as `strains.damaged.<id>.json`
+and restores the previous valid set. The latest edit may be absent. A healthy
+registry, invalid backup or symlink is refused. Recovery never loads an adapter.
+
 ## POST /strains/load
 
 ```json
@@ -305,11 +450,19 @@ Returns one strain card.
 
 Removes a strain card from the registry.
 
+## GET /jobs/status
+
+Reports runner availability and outstanding work. The separate `journal`
+object gives `rows`, `max_rows`, `bytes`, `max_bytes` and `near_capacity`.
+At 90% of either limit the warning turns on. Admissions stop at the limit.
+Preserve the journal and receipts together. Automatic pruning would lose the
+record of previously accepted requests.
+
 ## GET /jobs/{job_id}
 
-Returns in-memory job status, request parameters, output files, metadata files, and
-errors. Job state is not yet persisted across server restarts; metadata files are
-persisted.
+Returns job status, request parameters, output files, metadata files and errors.
+A bounded local journal retains state across restarts. Interrupted work is never
+resubmitted automatically. Check retained artifacts before retrying a job.
 
 ## POST /jobs/submit
 
@@ -345,8 +498,7 @@ Response:
 
 ## WS /jobs/{job_id}/events
 
-Streams JSON snapshots of the in-memory job status until the job reaches `done` or
-`error`. This is intended for germ/macOS/plugin progress UI while renders are
+Streams JSON snapshots until the job reaches `done`, `error` or `cancelled`. This is intended for germ/macOS/plugin progress UI while renders are
 running outside the realtime audio path.
 
 ## POST /jobs/{job_id}/cancel
@@ -552,7 +704,7 @@ the Micro palette.
 }
 ```
 
-Analyzes a mono or stereo 16-bit PCM WAV already inside GERM's output root.
+Analyzes a mono or stereo [PCM or floating-point WAV](audio-interchange.md) inside GERM's output root.
 The bounded result separates amplitude, temporal, spectral, spatial,
 loopability, and morphology sections. Each section reports `measured`,
 `inferred`, `unavailable`, or `not_applicable` instead of inventing values for
@@ -700,22 +852,44 @@ Saves (or updates, by name) a named session:
 }
 ```
 
-Graphs are capped at 4 MB and 128 named sessions.
+Graphs are capped at 4 MB and 128 named sessions. A different name which
+normalizes to an existing filename returns HTTP 409. The name `current` is
+reserved. Use `/sessions/named/{session_id}` to open or delete a legacy named
+session that collides with the reserved route.
+
+A local recording or upload carries an opaque `localId`. Its bytes live in
+IndexedDB in the originating browser profile and workspace. Other clients
+retain the module and connections with a missing-source indicator. Use
+**Sessions & Snapshots → Local audio** to download, add or explicitly remove
+a local take. Clearing browser data can remove every local take. A snapshot
+or shared session JSON file alone cannot recover them.
 
 ## GET /sessions/current
 
-Returns the autosaved live graph (`status: "empty"` when none exists). The
-dashboard pushes the current graph here on a debounce so any surface can
-restore exactly where the last one left off.
+Returns an opaque `revision`, even for an empty graph. A fresh store starts
+at `"0"`. Read the current value before editing. Loading a stored graph
+resolves renamed generated assets from their retained job and sound IDs.
+The on-disk session and its revision stay unchanged during a read.
 
 ## PUT /sessions/current
 
-Replaces the autosaved live graph. Accepts an optional `client_id` marking
-which surface wrote last.
+Send the last observed revision with a graph containing `nodes` and `assets`.
+The server returns the next revision on success.
+
+```json
+{"expected_revision":"0","client_id":"studio","graph":{"nodes":[],"assets":[]}}
+```
+
+A stale edit returns HTTP 409. Keep the local edits as a named copy or load
+the shared version explicitly. The dashboard serializes writes and suspends
+sync on conflict. An older client may omit the revision only until a
+revision-aware client first updates or clears the shared graph.
 
 ## DELETE /sessions/current
 
-Clears the autosaved live graph (the dashboard calls this on graph reset).
+Supply `expected_revision` as a query parameter. Reset writes an empty state
+with a new revision, so an older delayed write cannot resurrect the graph.
+Generated files and local takes are retained.
 
 ## GET /sessions/{session_id}
 
@@ -803,8 +977,25 @@ Exports a wavetable as `gwt`, `wav-stack`, `single-cycle`, or `metadata` using t
 
 ## GET /library
 
-Scans persisted metadata files and returns a compact browser/index for generated
-sounds:
+The editable list covers local output. Use `offset` and `limit` to page,
+`fields` to select columns and `If-None-Match` to revalidate the response.
+
+`GET /workspace/library` also includes read-only external audio. It accepts
+`offset` and `limit` and returns `count`, `total_count` and `items`. The default
+returns the full permitted index up to 5,000 entries. Links to children on
+other pages remain available. Requests recheck listening permissions.
+
+The in-memory inventory refreshes changed directories on access and checks
+for in-place file edits in the background at most once every five seconds
+while in use. The next request after that check sees the changes. Explicit
+audio resolution verifies the source independently. No migration is required.
+
+For automatic Petri previews, `GET /files/{path}?preview_rate=48000` checks
+the source and decoded size at the requested playback rate. Unverifiable
+sizes, clips over 120 seconds and files over 32 MiB encoded or decoded
+return 413. Ordinary playback can still request the original file by range.
+
+Sample local Library response
 
 ```json
 {
@@ -895,6 +1086,17 @@ companion write rolls the rename back. Sounds remembered in Akousmata, or with
 an unresolved requested memory write, are refused because moving their audio
 could break the shared record's immutable file locator.
 
+For journaled generations, the job and receipt API follow a successful
+rename. The lifecycle file retains its original bytes. The returned
+`recorded_paths` lists those original paths when the current locations differ.
+A failed journal update rolls back the rename and companions. Edits wait
+until the job has settled.
+
+Processing and Performance outputs with `retained_group` belong to a retained
+render. Renames, direct metadata changes and deletes for these paths return
+HTTP 409 even when the caller omits the metadata. Create an independent
+copy to edit. Mixed bulk deletes are checked before any file is removed.
+
 ## POST /files/delete
 
 ```json
@@ -923,3 +1125,37 @@ sidecar evidence are preserved.
 `GET /workspace/spectral/sources` lists currently retained observation series and authorized complex STFT views. `POST /workspace/spectral/audify` and `POST /workspace/spectral/frame` accept `{selection, sample_rate, duration, gain, seed}` and submit existing generation jobs. Selection descriptors come from the sources route and are revalidated before rendering and publication. Missing series values are refused. Direct audification requires multiple points and uniform timestamps or explicit linear resampling; filtered point-count reduction is not admitted.
 
 CPU `additive`, `chirp`, `band-noise`, `fm`, and `pulse` accept `source.synthesis.sample_rate` in 44100, 48000, 96000, 192000 Hz. Other providers retain their native clock. See `docs/spectral-generation.md` for bounds, recipes and evidence limitations.
+
+
+### Optional generation scores
+
+Set `post_rank` to true on a generation request to send each saved take’s first
+ten seconds and up to 500 prompt characters to the configured local Oída judge.
+The returned `candidate_scores` and job metrics identify the take by index and
+hash. Scores do not change recording order or human selection. Missing judges
+leave the take available. Mock renders request synthetic scores.
+
+Synchronous generation waits for optional scores after releasing the render
+worker. For queued generation, audio completion and ranking completion are
+separate. Read `GET /jobs/{job_id}/ranking` for ordered `candidate_scores`
+and status. Active states are `pending`, `queued` and `running`. Terminal
+states are `complete`, `partial`, `unavailable`, `cancelled`, `busy` or
+`interrupted`. A job without a ranking request reports `not_scheduled`.
+One local worker admits up to eight outstanding score batches. A restart
+marks unfinished ranking interrupted and preserves the generation.
+
+Use `POST /jobs/{job_id}/ranking/cancel` to signal an admitted score batch.
+The returned `accepted` flag acknowledges the signal. The worker checks
+cancellation between takes and asks the judge to stop an active operation.
+Check the final ranking status separately. No generation files are removed.
+
+### Render receipts
+
+`GET /models` lists execution controls by model and distinguishes provider
+availability from ready checkpoints. Saved metadata keeps `requested_duration`
+and records the WAV's frame count, channels, sample rate and actual length in
+`rendered_audio` when measurable. `execution_controls` describes the settings
+passed to the provider and marks fixed, unused or remotely determined controls.
+An absent remote seed header leaves the execution seed unknown.
+`metrics.renders` on the job receipt lists measured takes in order. Top-level
+result duration and sample rate describe the first measured take.

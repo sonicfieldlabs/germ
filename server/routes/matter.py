@@ -17,7 +17,7 @@ from server.masa_bridge import (
 )
 from server.matter_analysis import analyze_sound_matter
 from server.registry import settings, storage
-from server.routes.control import _read_pcm16_wav, _resolve_output_wav
+from server.routes.control import _read_analysis_wav, _resolve_output_wav
 from server.schemas import (
     MatterAnalysisRequest,
     MatterAnalysisResult,
@@ -110,7 +110,9 @@ def create_processing_request(request: MicroProcessingRequest) -> dict[str, Any]
 @router.post("/micro/matter-analysis", response_model=MatterAnalysisResult)
 def analyze_matter(request: MatterAnalysisRequest) -> MatterAnalysisResult:
     source_path = _resolve_output_wav(request.input_audio_path)
-    samples, channels, sample_rate, frame_count = _read_pcm16_wav(source_path)
+    audio = _read_analysis_wav(source_path)
+    samples, channels = audio.frames, audio.channels
+    sample_rate, frame_count = audio.sample_rate, audio.frame_count
     duration = frame_count / float(sample_rate)
     analysis = analyze_sound_matter(
         samples=samples,
@@ -119,6 +121,7 @@ def analyze_matter(request: MatterAnalysisRequest) -> MatterAnalysisResult:
         frame_count=frame_count,
         fft_size=request.fft_size,
         max_frames=request.max_frames,
+        digest=audio.source.sha256,
     )
     validate_json_compatible(analysis, label="Matter Analysis result")
     analysis_id = f"matter_{uuid4().hex[:12]}"
@@ -144,6 +147,7 @@ def analyze_matter(request: MatterAnalysisRequest) -> MatterAnalysisResult:
         "module": "matter_analysis",
         "id": analysis_id,
         "created_at": utc_now_iso(),
+        "audio_io": {"source": audio.source.manifest()},
         "input_audio_path": input_audio_path,
         "metadata_path": request.metadata_path,
         "source_id": request.source_id,

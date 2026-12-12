@@ -10,6 +10,9 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import numpy as np
+
+from server.audio_format import channel_map, read_wav
 from server.registry import storage
 from server.schemas import (
     GenerateRequest,
@@ -19,7 +22,6 @@ from server.schemas import (
     validate_json_compatible,
 )
 from server.storage import safe_stem, utc_now_iso
-
 
 SUPPORTED_FRAME_SIZES = {512, 1024, 2048, 4096}
 WAVETABLE_SAMPLE_RATE = 44100
@@ -56,9 +58,9 @@ def convert_audio_to_wavetable(request: WavetableConvertRequest) -> dict[str, An
         label="input audio",
     )
     if source_path.suffix.lower() != ".wav":
-        raise ValueError("wavetable conversion currently requires PCM WAV input")
+        raise ValueError("wavetable conversion currently requires WAV input")
     source_metadata = _read_source_metadata(request.metadata_path)
-    samples, sample_rate = _read_mono_pcm_wav(source_path)
+    samples, sample_rate, audio_io = _read_mono_wav(source_path)
     frames, descriptors = _extract_simple_frames(
         samples=samples,
         frame_count=request.frame_count,
@@ -89,6 +91,7 @@ def convert_audio_to_wavetable(request: WavetableConvertRequest) -> dict[str, An
             "parents": _lineage_parents(request.lineage, source_metadata),
         },
     )
+    metadata["audio_io"] = audio_io
     metadata["descriptors"] = descriptors
     return write_wavetable(frames, metadata)
 
@@ -101,13 +104,12 @@ def import_wav_stack(request: WavetableImportRequest) -> dict[str, Any]:
         label="input audio",
     )
     if source_path.suffix.lower() != ".wav":
-        raise ValueError("wavetable import currently requires PCM WAV input")
-    samples, sample_rate = _read_mono_pcm_wav(source_path)
-    samples = _remove_dc(samples)
-    samples = _normalize(samples)
+        raise ValueError("wavetable import currently requires WAV input")
+    samples, sample_rate, audio_io = _read_mono_wav(source_path)
     frame_count = max(1, math.ceil(len(samples) / request.frame_size))
     if frame_count > 512:
         raise ValueError("wavetable stacks support at most 512 frames")
+    samples = _normalize(_remove_dc(samples.tolist()))
     frames: list[float] = []
     frame_rows: list[list[float]] = []
     for index in range(frame_count):
@@ -138,8 +140,33 @@ def import_wav_stack(request: WavetableImportRequest) -> dict[str, Any]:
         },
         lineage=request.lineage,
     )
+    metadata["audio_io"] = audio_io
     metadata["descriptors"] = _compute_descriptors(frame_rows)
     return write_wavetable(frames, metadata)
+
+
+def render_bank(table, frequency, rate, count, start, end, gain):
+    """Phase-coherent, DC-free bank with the same partial ceiling as Web Audio."""
+    meta = table["metadata"]
+    size = meta["frame_size"]
+    frames = np.asarray(table["frames"]).reshape(meta["frame_count"], size)
+    limit = min(64, (size-1)//2, max(0,math.ceil(rate/(2*frequency))-1))
+    if not limit:
+        return np.zeros(count)
+    harmonics = np.arange(1,limit+1)
+    bank = np.fft.rfft(frames,axis=1)[:,1:limit+1]*(2/size)
+    output = np.empty(count)
+    for first in range(0,count,4096):
+        i = np.arange(first,min(count, first+4096))
+        positions = (start+(end-start)*i/max(1,count-1))*(len(frames)-1)
+        low = np.floor(positions).astype(int)
+        high = np.minimum(low+1,len(frames)-1)
+        coef = bank[low]+(bank[high]-bank[low])*(positions-low)[:,None]
+        phase = (i*frequency/rate%1)[:,None]*(2*np.pi*harmonics)
+        signal = (coef.real*np.cos(phase)-coef.imag*np.sin(phase)).sum(axis=1)
+        envelope = np.minimum(1,np.minimum(i/(rate*.006),(count-1-i)/(rate*.045)))
+        output[i] = gain*signal*envelope
+    return output
 
 
 def render_wavetable_to_wav(
@@ -157,9 +184,6 @@ def render_wavetable_to_wav(
 ) -> tuple[Path, Path, dict[str, Any]]:
     table = load_wavetable(wavetable_id)
     metadata = table["metadata"]
-    frames = table["frames"]
-    frame_count = int(metadata["frame_count"])
-    frame_size = int(metadata["frame_size"])
     frequency = note_to_frequency(note)
     root = root_note or metadata.get("root_note") or "C3"
     note_to_frequency(root)
@@ -168,24 +192,8 @@ def render_wavetable_to_wav(
     scan_start = max(0.0, min(1.0, scan_start))
     scan_end = max(0.0, min(1.0, scan_end))
     gain = max(0.0, min(2.0, gain))
-    pcm = array.array("h")
-    phase = 0.0
-    for sample_index in range(total_frames):
-        t = sample_index / max(1, total_frames - 1)
-        table_pos = scan_start + ((scan_end - scan_start) * t)
-        frame_pos = max(0.0, min(frame_count - 1, table_pos * (frame_count - 1)))
-        lo = int(math.floor(frame_pos))
-        hi = min(frame_count - 1, lo + 1)
-        mix = frame_pos - lo
-        sample_lo = _sample_frame(frames, lo, phase, frame_size)
-        sample_hi = _sample_frame(frames, hi, phase, frame_size)
-        value = ((sample_lo * (1.0 - mix)) + (sample_hi * mix)) * gain
-        pcm_value = _clip_pcm16(value)
-        pcm.append(pcm_value)
-        pcm.append(pcm_value)
-        phase = (phase + (frequency / sample_rate)) % 1.0
-    if sys.byteorder != "little":
-        pcm.byteswap()
+    values = render_bank(table,frequency,sample_rate,total_frames,scan_start,scan_end,gain)
+    pcm = np.repeat(np.rint(np.clip(values,-1,1)*32767).astype("<i2"),2)
 
     request = GenerateRequest(
         provider="mock",
@@ -259,8 +267,7 @@ def render_wavetable_to_wav(
             },
         )
     except Exception as exc:
-        audio_path.unlink(missing_ok=True)
-        metadata_path.unlink(missing_ok=True)
+        storage.discard_uncommitted([(audio_path, metadata_path)])
         storage.record_result(
             GenerationResult(
                 job_id=job_id,
@@ -543,62 +550,36 @@ def _read_source_metadata(path: str | None) -> dict[str, Any]:
     return data
 
 
-def _read_mono_pcm_wav(path: Path) -> tuple[list[float], int]:
-    try:
-        file_size = path.stat().st_size
-    except OSError as exc:
-        raise ValueError(f"cannot inspect WAV file: {exc}") from exc
-    if file_size > storage.settings.max_upload_bytes:
-        raise ValueError("WAV file exceeds the configured size limit")
-    try:
-        with wave.open(str(path), "rb") as wav:
-            if wav.getcomptype() != "NONE":
-                raise ValueError("compressed WAV files are not supported")
-            channels = wav.getnchannels()
-            sample_width = wav.getsampwidth()
-            sample_rate = wav.getframerate()
-            frame_count = wav.getnframes()
-            raw = wav.readframes(frame_count)
-    except (EOFError, wave.Error) as exc:
-        raise ValueError(f"invalid WAV file: {exc}") from exc
-    if channels <= 0 or sample_rate <= 0 or frame_count <= 0:
-        raise ValueError("invalid WAV parameters")
-    if sample_width != 2:
-        raise ValueError("wavetable conversion currently supports 16-bit PCM WAV files")
-    if frame_count > sample_rate * 380:
-        raise ValueError("wavetable conversion supports at most 380 seconds")
-    expected_bytes = frame_count * channels * sample_width
-    if len(raw) != expected_bytes:
-        raise ValueError("WAV sample data is truncated")
-    ints = array.array("h")
-    ints.frombytes(raw)
-    if sys.byteorder != "little":
-        ints.byteswap()
-    samples: list[float] = []
-    for frame_index in range(frame_count):
-        offset = frame_index * channels
-        total = 0.0
-        for channel in range(channels):
-            total += ints[offset + channel] / 32768.0
-        samples.append(total / channels)
-    return samples, sample_rate
+def _read_mono_wav(path: Path) -> tuple[np.ndarray, int, dict]:
+    audio = read_wav(path, max_bytes=storage.settings.max_upload_bytes)
+    provenance = {"source": audio.source.manifest(),
+                  "channel_map": "mean" if audio.channels > 1 else "preserve"}
+    return channel_map(audio.frames, 1)[:, 0], audio.sample_rate, provenance
 
 
 def _extract_simple_frames(
     *,
-    samples: list[float],
+    samples: np.ndarray,
     frame_count: int,
     frame_size: int,
 ) -> tuple[list[float], dict[str, Any]]:
-    signal = _normalize(_trim_silence(_remove_dc(samples)))
-    if not signal:
-        signal = [0.0] * frame_size
+    signal = samples - samples.mean()
+    peak = max(abs(signal.min()), abs(signal.max()))
+    if peak > 1e-9:
+        active = np.abs(signal) >= max(1e-4, peak * 0.01)
+        if active.any():
+            signal = signal[active.argmax():len(signal)-active[::-1].argmax()]
+            signal /= max(abs(signal.min()), abs(signal.max()))
+        else:
+            signal = np.zeros(frame_size)
+    else:
+        signal = np.zeros(frame_size)
     source_window = max(16, min(len(signal), frame_size))
     frames: list[list[float]] = []
     max_start = max(0, len(signal) - source_window)
     for index in range(frame_count):
         start = int(round((index / max(1, frame_count - 1)) * max_start))
-        window = signal[start : start + source_window]
+        window = signal[start : start + source_window].tolist()
         frame = _resample_linear(window, frame_size)
         frame = _normalize(_remove_dc(frame))
         if frames and _dot(frames[-1], frame) < 0:
@@ -689,22 +670,6 @@ def _remove_dc(samples: list[float]) -> list[float]:
         return []
     mean = sum(samples) / len(samples)
     return [sample - mean for sample in samples]
-
-
-def _trim_silence(samples: list[float]) -> list[float]:
-    if not samples:
-        return []
-    peak = max(abs(sample) for sample in samples)
-    if peak <= 1e-9:
-        return samples
-    threshold = max(1e-4, peak * 0.01)
-    start = 0
-    while start < len(samples) and abs(samples[start]) < threshold:
-        start += 1
-    end = len(samples) - 1
-    while end > start and abs(samples[end]) < threshold:
-        end -= 1
-    return samples[start : end + 1]
 
 
 def _normalize(samples: list[float]) -> list[float]:

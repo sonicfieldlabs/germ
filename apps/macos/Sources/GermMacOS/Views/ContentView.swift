@@ -17,6 +17,7 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             DashboardWebView(
+                online: store.daemonOnline,
                 urlString: store.dashboardURL,
                 reloadToken: store.reloadToken,
                 holder: web,
@@ -74,6 +75,7 @@ struct ContentView: View {
 }
 
 struct DashboardWebView: NSViewRepresentable {
+    let online: Bool
     let urlString: String
     let reloadToken: Int
     let holder: WebViewHolder
@@ -98,7 +100,7 @@ struct DashboardWebView: NSViewRepresentable {
         controller.add(context.coordinator, name: "germShell")
         configuration.userContentController = controller
 
-        let webView = WKWebView(frame: .zero, configuration: configuration)
+        let webView = ProtectedDashboardView(frame: .zero, configuration: configuration)
         webView.setValue(false, forKey: "drawsBackground")
         webView.uiDelegate = context.coordinator
         webView.navigationDelegate = context.coordinator
@@ -107,9 +109,7 @@ struct DashboardWebView: NSViewRepresentable {
         context.coordinator.onAppearanceChange = onAppearanceChange
         context.coordinator.lastAppearance = appearance
         context.coordinator.pendingAppearance = appearance
-        if let url = URL(string: urlString) {
-            webView.load(URLRequest(url: url))
-        }
+        DashboardProtection.views.add(webView)
         context.coordinator.lastReloadToken = reloadToken
         return webView
     }
@@ -118,7 +118,10 @@ struct DashboardWebView: NSViewRepresentable {
         holder.webView = webView
         context.coordinator.onAppearanceChange = onAppearanceChange
         context.coordinator.pushAppearance(appearance, to: webView)
-        if context.coordinator.lastReloadToken != reloadToken {
+        // Only bootstrap an empty view. A transient health failure must never
+        // replace a live audio graph when the daemon becomes reachable again.
+        let initial = online && !webView.isLoading && webView.url == nil
+        if initial || context.coordinator.lastReloadToken != reloadToken {
             context.coordinator.lastReloadToken = reloadToken
             if let url = URL(string: urlString) {
                 webView.load(URLRequest(url: url))
@@ -127,6 +130,7 @@ struct DashboardWebView: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
+        DashboardProtection.views.remove(webView)
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "germShell")
     }
 

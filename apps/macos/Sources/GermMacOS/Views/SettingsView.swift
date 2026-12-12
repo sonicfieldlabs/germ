@@ -71,7 +71,9 @@ struct SettingsView: View {
 
                 settingsSection("Daemon") {
                     LabeledContent("Base URL") {
-                        TextField("http://127.0.0.1:5178", text: $store.daemonBaseURL)
+                        TextField("http://127.0.0.1:5178", text: $store.daemonAddress)
+                            .onAppear { store.daemonAddress = store.daemonBaseURL }
+                            .onSubmit { Task { await store.setDaemonURL(store.daemonAddress) } }
                             .textFieldStyle(.plain)
                             .padding(.horizontal, 9)
                             .frame(width: 250, height: 30)
@@ -87,8 +89,8 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer()
-                        Button("Refresh") {
-                            Task { await store.refresh() }
+                        Button(store.daemonAddress == store.daemonBaseURL ? "Refresh" : "Apply") {
+                            Task { await store.setDaemonURL(store.daemonAddress) }
                         }
                         .buttonStyle(.borderless)
                     }

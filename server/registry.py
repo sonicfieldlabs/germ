@@ -3,10 +3,12 @@ from __future__ import annotations
 import time
 from akousma.deployments import DeploymentRegistry
 
+from server.generation.capabilities import controls
 from server.config import Settings, get_settings
 from server.control import ControlRegistry
 from server.providers.research_provider import ResearchProvider
 from server.providers.ace_step_provider import ACEStepProvider
+from server.providers.local_generation import LocalGenerationProvider, MODELS
 from server.providers.base import AudioGenerationProvider
 from server.providers.mock_provider import MockProvider
 from server.providers.synthesis_provider import SynthesisProvider
@@ -28,6 +30,7 @@ class ProviderRegistry:
         self.settings = settings
         self.storage = storage
         self.providers: dict[str, AudioGenerationProvider] = {
+            **{key: LocalGenerationProvider(storage, key) for key in MODELS},
             "mock": MockProvider(storage),
             "research": ResearchProvider(storage),
             "ace_step": ACEStepProvider(storage),
@@ -68,11 +71,36 @@ class ProviderRegistry:
                 available = False
                 detail = str(exc)
                 models = []
+            model_controls = {model: controls(provider.provider_id, model) for model in models}
+            ready = models if available else []
+            operations = {}
+            if isinstance(provider, StableAudioMLXProvider):
+                lora = provider.supports_lora()
+                for spec in model_controls.values():
+                    spec["lora"] = lora
+                ready = [model for model in ready if provider._bundle_ready(model)]
+                for model in ready:
+                    operations[model] = ["text-to-audio"]
+                    if provider._bundle_ready(model, encoder=True):
+                        operations[model] = ["text-to-audio", "audio-to-audio", "inpainting"]
+            if isinstance(provider, ACEStepProvider):
+                operations = {model: ["text-to-audio", "audio-to-audio", "inpainting"] for model in ready}
+            if isinstance(provider, StableAudioPythonProvider):
+                ready = [model for model in ready if provider.loaded_model_id == model]
+                for spec in model_controls.values():
+                    spec["lora"] = True
+            if isinstance(provider, (SynthesisProvider, LocalGenerationProvider)):
+                operations = {model: ["text-to-audio"] for model in ready}
+            if isinstance(provider, StableAudioMLXProvider) and not ready and available:
+                detail = provider.status_detail()
             statuses.append(
                 ProviderStatus(
                     id=provider.provider_id,
                     available=available,
                     models=models,
+                    ready_models=ready,
+                    controls=model_controls,
+                    operations=operations,
                     loaded_model=provider.loaded_model_id,
                     device=provider.current_device,
                     detail=detail,

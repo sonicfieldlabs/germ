@@ -23,6 +23,7 @@ enum DaemonSupervisorError: LocalizedError {
 /// an orphan would die on its next log write even if the shell crashed.
 final class DaemonSupervisor {
     private var process: Process?
+    private(set) var stopping = false
     private var outputPipe: Pipe?
     private var errorPipe: Pipe?
 
@@ -34,7 +35,7 @@ final class DaemonSupervisor {
     }
 
     func start(host: String = "127.0.0.1", port: Int = 5178) throws {
-        guard process?.isRunning != true else {
+        guard process == nil else {
             throw DaemonSupervisorError.alreadyRunning
         }
         guard let root = findGermRepositoryRoot() else {
@@ -92,8 +93,8 @@ final class DaemonSupervisor {
         proc.terminationHandler = { [weak self] terminatedProcess in
             DispatchQueue.main.async {
                 guard self?.process === terminatedProcess else { return }
-                self?.onExit?(terminatedProcess.terminationStatus)
                 self?.cleanup(expected: terminatedProcess)
+                self?.onExit?(terminatedProcess.terminationStatus)
             }
         }
 
@@ -110,11 +111,12 @@ final class DaemonSupervisor {
     }
 
     func stop() {
-        guard let managedProcess = process else { return }
-        managedProcess.terminationHandler = nil
+        guard let managedProcess = process, managedProcess.isRunning, !stopping else { return }
+        // Keep draining both pipes and retain ownership until the helper has
+        // actually reaped uvicorn. A second start cannot race the drain.
+        stopping = true
         managedProcess.terminate()
-        cleanup(expected: managedProcess)
-        onLogLine?("Stopped managed daemon")
+        onLogLine?("Stopping managed daemon…")
     }
 
     private func cleanup(expected: Process? = nil) {
@@ -124,6 +126,7 @@ final class DaemonSupervisor {
         outputPipe = nil
         errorPipe = nil
         process = nil
+        stopping = false
     }
 
     private func emitLines(from data: Data) {

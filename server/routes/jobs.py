@@ -28,7 +28,7 @@ def validate_retained_context(context, metrics):
 
 @router.get("/jobs/status")
 def runner_status():
-    return job_runner.status()
+    return {**job_runner.status(), "journal": storage.job_journal.capacity()}
 
 
 @router.get("/jobs/requests/{request_id}")
@@ -86,7 +86,7 @@ def submit_job(request: JobSubmitRequest) -> JobSubmitResponse:
         validate_retained_context(retained.request.get("generation_context") or {}, retained.metrics)
         return JobSubmitResponse(job_id=job_id, status=retained.status, mode=request.mode, provider=retained.provider, model=retained.model, status_url=f"/jobs/{job_id}", events_url=f"/jobs/{job_id}/events")
     try:
-        job_runner.submit(
+        future = job_runner.submit(
             job_id,
             run_provider_method_with_existing_job,
             request_model,
@@ -94,6 +94,9 @@ def submit_job(request: JobSubmitRequest) -> JobSubmitResponse:
             mode=request.mode,
             method_name=method_name,
         )
+        if getattr(request_model, "post_rank", False):
+            from server.post_rank import schedule
+            future.add_done_callback(lambda done: schedule(storage, request_model, done))
     except JobQueueFullError as exc:
         storage.update_job(job_id, status="error", error=str(exc), metrics={"execution_state": "not_admitted"})
         storage.write_job_receipt(job_id)
@@ -122,6 +125,21 @@ def get_job(job_id: str) -> JobStatus:
     return job
 
 
+@router.get("/jobs/{job_id}/ranking")
+def ranking(job_id: str):
+    job = get_job(job_id)
+    return {"status": job.metrics.get("ranking", "not_scheduled"),
+            "candidate_scores": job.metrics.get("candidate_scores", [])}
+
+
+@router.post("/jobs/{job_id}/ranking/cancel")
+def cancel_ranking(job_id: str):
+    from server.post_rank import cancel
+
+    get_job(job_id)
+    return {"accepted": cancel(job_id)}
+
+
 @router.get("/jobs/{job_id}/receipt")
 def job_receipt(job_id: str):
     try:
@@ -132,6 +150,33 @@ def job_receipt(job_id: str):
         raise HTTPException(404, "No retained lifecycle receipt") from exc
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+
+
+@router.get("/jobs/{job_id}/score")
+def score(job_id: str):
+    import json
+
+    job = get_job(job_id)
+    if (
+        job.status != "done"
+        or job.provider not in ("ace_music_flash", "yue2")
+        or not job.metadata_files
+    ):
+        raise HTTPException(404, "Score unavailable")
+    data = json.loads(storage.resolve_existing_metadata_path(job.metadata_files[0]).read_text())
+    abc = data.get("generator", {}).get("abc")
+    if not abc:
+        raise HTTPException(404, "Score unavailable")
+    return dict(abc=abc)
+
+
+@router.post("/jobs/{job_id}/keep")
+def keep_partial(job_id: str):
+    job = get_job(job_id)
+    if job.provider != "ace_music_flash" or job.status not in ("running", "queued"):
+        raise HTTPException(409, "Choose an active Flash job")
+    storage.update_job(job_id, metrics={"keep_partial": True})
+    return {"job_id": job_id, "status": "stopping"}
 
 
 @router.post("/jobs/{job_id}/cancel")

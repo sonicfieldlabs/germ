@@ -1,4 +1,4 @@
-# Cosmo generation and agent assets (D5, unreleased)
+# Cosmo generation and agent assets
 
 `POST /cosmoaudition/generate` reuses the configured loopback Cosmo bridge and
 existing generation runner. Supply `mode` (fixture/live), a normal generation

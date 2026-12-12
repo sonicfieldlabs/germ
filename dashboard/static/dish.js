@@ -9,6 +9,8 @@
    renderer, physics, and scope camera — it does NOT touch canvasNodes.
    =================================================================== */
 
+import { encodeWavBlob } from "./audio_engine.js?v=20261212-g6";
+import { bufferPlayer, nextFrame } from "./realtime.js?v=20261212-g6";
 import { createMicroRenderer, GERM_FORMS, MODULE_FORMS } from "./micro_render.js?v=20260602-unicode-p1";
 import { germRenderParams, moduleVesselParams, hydrateMicroIcons, MODULE_FRAMES } from "./micro_forms.js?v=20260602-unicode-p1";
 import { unicodeFrame } from "./micro_unicode.js?v=20260602-unicode-p1";
@@ -127,6 +129,10 @@ let cameraTarget = { ...camera };
 let microMode = "world"; // scope | world
 let dpr = 1;
 let running = false;
+const pendingVoices = new WeakMap();
+const silenced = new WeakSet();
+let microphoneRequest = 0;
+let stopMicrophone = null;
 let rafHandle = null;
 let lastFrame = 0;
 let hudElapsed = 0;
@@ -362,17 +368,19 @@ function assetAudioUrl(asset) {
 }
 
 function disposeGermAudio(germ) {
+  pendingVoices.delete(germ);
+  if (germ?.audioGraph) harvestRec?.sends.delete(germ.audioGraph.panner || germ.audioGraph.gain);
   if (!germ) return;
   try { germ.audio?.pause(); } catch {}
   disconnectAudioGraph(germ.audioGraph);
   germ.audioGraph = null;
   if (germ.audio) {
-    germ.audio.src = "";
+    if (!germ.audio.output) germ.audio.removeAttribute("src");
     germ.audio = null;
   }
 }
 
-function ensureGermAudio(germ) {
+function ensureGermAudio(germ, decoded) {
   if (!E || !germ?.assetId) return null;
   const context = E.playbackContext();
   const asset = E.assetById(germ.assetId);
@@ -380,27 +388,46 @@ function ensureGermAudio(germ) {
   if (!context || !sourceUrl) return null;
   E.ensureMasterBus();
   if (germ.audioGraph?.context && germ.audioGraph.context !== context) disposeGermAudio(germ);
-  if (germ.audio && germ.audio.dataset.sourceUrl !== sourceUrl) disposeGermAudio(germ);
+  if (germ.audio && germ._sourceUrl !== sourceUrl) disposeGermAudio(germ);
   if (!germ.audio) {
-    germ.audio = new Audio(sourceUrl);
-    germ.audio.dataset.sourceUrl = sourceUrl;
-    germ.audio.addEventListener("ended", () => {
-      if (germ.loop && germ.state === "living") {
-        germ.audio.currentTime = 0;
-        attemptGermPlay(germ);
+    // Decode only short, audible voices. A changing field must not retain
+    // decoded buffers for the entire population.
+    const seconds = Number(asset.durationSec || asset.metadata?.duration);
+    if (decoded === undefined && seconds > 0 && seconds <= 15 && !asset.localOnly) {
+      if (!pendingVoices.has(germ)) {
+        const request = {};
+        pendingVoices.set(germ, request);
+        E.fetchAudioBuffer(asset).then(buffer => {
+          if (pendingVoices.get(germ) !== request) return;
+          pendingVoices.delete(germ);
+          if (!running || !germ._audible || germ.state !== "living" || germ.assetId !== asset.id || !germs.includes(germ)) return;
+          ensureGermAudio(germ, buffer);
+        });
       }
-    });
+      return null;
+    }
+    germ._sourceUrl = sourceUrl;
+    const ended = () => {
+      if (!germ.loop) setGermLiving(germ, false);
+    };
+    if (decoded && decoded.duration <= 15) {
+      germ.audio = bufferPlayer(context, decoded, () => ({ start: 0, end: decoded.duration, loop: !!germ.loop }), ended);
+    } else {
+      germ.audio = new Audio(sourceUrl);
+      germ.audio.addEventListener("ended", ended);
+    }
   }
   germ.audio.loop = Boolean(germ.loop);
   germ.audio.playbackRate = Number(germ.playbackRate) || 1;
   if (!germ.audioGraph) {
     try {
-      const source = context.createMediaElementSource(germ.audio);
+      const source = germ.audio.output || context.createMediaElementSource(germ.audio);
       const dry = context.createGain();
       const wet = context.createGain();
       const filter = context.createBiquadFilter();
       const gain = context.createGain();
       const panner = context.createStereoPanner ? context.createStereoPanner() : null;
+      gain.gain.value = 0;
       filter.type = "bandpass";
       filter.frequency.value = 1200;
       filter.Q.value = 0.9;
@@ -428,6 +455,7 @@ function ensureGermAudio(germ) {
         panner,
         nodes: [source, dry, wet, filter, gain, panner].filter(Boolean),
       };
+      connectHarvest(germ);
       germ.audio.volume = 1;
     } catch {
       germ.audioGraph = null;
@@ -446,8 +474,7 @@ function applyGermFilter(germ, membrane) {
     else param.value = value;
   };
   const amount = membrane?.amount || 0;
-  smooth(graph.wet.gain, amount);
-  smooth(graph.dry.gain, 1 - amount * 0.7);
+  E.setWetDry(graph.context, graph.dry, graph.wet, amount, 0.045);
   if (amount <= 0) return;
   const brightness = Math.max(0, Math.min(1, Number(germ.genome?.traits?.brightness ?? 0.5)));
   const density = Math.max(0, Math.min(1, Number(germ.genome?.traits?.density ?? 0.35)));
@@ -459,11 +486,11 @@ function applyGermFilter(germ, membrane) {
 
 function attemptGermPlay(germ) {
   const audio = germ?.audio;
-  if (!audio) return;
+  if (!audio || !running || germ.state !== "living") return;
   const now = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
   if (germ._playRetryAt && now < germ._playRetryAt) return;
   try {
-    const play = audio.play();
+    const play = audio.output ? audio.play(nextFrame(germ.audioGraph.context, 0.005)) : audio.play();
     if (play?.catch) {
       play.catch(() => {
         germ._playRetryAt = now + 1500;
@@ -483,17 +510,12 @@ async function setGermLiving(germ, living) {
     if (context?.state === "suspended") {
       try { context.resume()?.catch?.(() => {}); } catch { /* gesture needed */ }
     }
-    germ.loop = true; // Automatically loop when activated
-    ensureGermAudio(germ);
-    if (germ.audio) {
-      germ.audio.loop = Boolean(germ.loop);
-      if (germ.loop && (germ.audio.ended || germ.audio.currentTime >= germ.audio.duration - 0.05)) {
-        germ.audio.currentTime = 0;
-      }
-      attemptGermPlay(germ);
-    }
+    germ.loop = true;
+    // The spatial pass starts only the nearest voices within the budget.
   } else {
-    if (germ.audio) { try { germ.audio.pause(); } catch {} }
+    pendingVoices.delete(germ);
+    if (germ.audio?.output) disposeGermAudio(germ);
+    else germ.audio?.pause();
     germ.state = "dormant";
   }
 }
@@ -535,8 +557,7 @@ function updateSpatialAudio(dt = 0.016) {
     const dist = Math.hypot(dx, dy);
     const falloff = Math.max(0, 1 - dist / audibleRadius);
     const focus = Math.max(1, 1 + Number(g._lensFocus || 0) * 0.6);
-    const scopeGain = harvestAllowsGerm(g) ? 1 : 0;
-    return { g, dx, falloff, gain: g.volume * falloff * falloff * focus * scopeGain };
+    return { g, dx, falloff, gain: g.volume * falloff * falloff * focus };
   });
   scored.sort((a, b) => b.gain - a.gain);
   const halfWorldW = (v.w / 2) / camera.zoom;
@@ -558,7 +579,7 @@ function updateSpatialAudio(dt = 0.016) {
     if (audible) {
       ensureGermAudio(g);
       if (g.audio) {
-        if (g.loop && (g.audio.ended || g.audio.currentTime >= g.audio.duration - 0.05)) {
+        if (g.loop && g.audio.ended) {
           g.audio.currentTime = 0;
         }
         if (g.audio.paused) attemptGermPlay(g);
@@ -582,6 +603,7 @@ function updateSpatialAudio(dt = 0.016) {
       // Cull: pause out-of-field voices to save CPU, but keep state "living".
       if (g._mixGain < 0.003) {
         if (g.audio && !g.audio.paused) { try { g.audio.pause(); } catch {} }
+        if (g.audio?.output) disposeGermAudio(g);
         g._audible = false;
       }
     }
@@ -921,8 +943,7 @@ async function breedGerms(a, b, child, epoch = generationEpoch) {
   child.label = "hybrid";
   child.genome.traits = await profileTraits(audioPath, result.metadata_files?.[0]);
   if (!isActiveGenerationChild(child, epoch)) return;
-  await setGermLiving(child, true);
-  child.state = "living";
+  if (!silenced.has(child)) await setGermLiving(child, true);
   E.finishWork("Bred", "ok", prompt);
 }
 
@@ -1013,8 +1034,7 @@ async function transformGermWithModule(germ, mod, child, epoch = generationEpoch
   child.label = child.label || MODULE_DEFS[mod.type]?.label || "module child";
   child.genome.traits = await profileTraits(audioPath, result.metadata_files?.[0]);
   if (!isActiveGenerationChild(child, epoch)) return;
-  await setGermLiving(child, true);
-  child.state = "living";
+  if (!silenced.has(child)) await setGermLiving(child, true);
   E.finishWork(MODULE_DEFS[mod.type]?.label || "Module", "ok", prompt);
 }
 
@@ -1047,34 +1067,9 @@ async function mixAssetsToWav(assets) {
     g.connect(offline.destination);
     src.start(0);
   }
-  return encodeWav(await offline.startRendering());
-}
-
-function encodeWav(audioBuffer) {
-  const numCh = 2;
-  const sr = audioBuffer.sampleRate;
-  const frames = audioBuffer.length;
-  const chans = [];
-  for (let c = 0; c < numCh; c++) chans.push(audioBuffer.getChannelData(Math.min(c, audioBuffer.numberOfChannels - 1)));
-  const blockAlign = numCh * 2;
-  const dataSize = frames * blockAlign;
-  const buffer = new ArrayBuffer(44 + dataSize);
-  const view = new DataView(buffer);
-  const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
-  writeStr(0, "RIFF"); view.setUint32(4, 36 + dataSize, true); writeStr(8, "WAVE");
-  writeStr(12, "fmt "); view.setUint32(16, 16, true); view.setUint16(20, 1, true);
-  view.setUint16(22, numCh, true); view.setUint32(24, sr, true);
-  view.setUint32(28, sr * blockAlign, true); view.setUint16(32, blockAlign, true); view.setUint16(34, 16, true);
-  writeStr(36, "data"); view.setUint32(40, dataSize, true);
-  let off = 44;
-  for (let i = 0; i < frames; i++) {
-    for (let c = 0; c < numCh; c++) {
-      const s = Math.max(-1, Math.min(1, chans[c][i]));
-      view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-      off += 2;
-    }
-  }
-  return new Blob([view], { type: "audio/wav" });
+  const rendered = await offline.startRendering();
+  const channels = [rendered.getChannelData(0), rendered.getChannelData(rendered.numberOfChannels > 1 ? 1 : 0)];
+  return encodeWavBlob(channels, rendered.sampleRate);
 }
 
 // ---- Rendering -----------------------------------------------------------
@@ -2043,7 +2038,7 @@ function openCustomPromptDialog(worldPoint) {
       spore.assetId = asset.id;
       spore.genome.traits = await profileTraits(audioPath, metadataPath);
       spore.state = "dormant";
-      await setGermLiving(spore, true);
+      if (!silenced.has(spore)) await setGermLiving(spore, true);
       pushEffect("spawn", spore.x, spore.y, { radius: spore.radius * 3, ttl: 0.9 });
       saveDish();
       E.finishWork("Germinated", "ok", prompt);
@@ -2147,7 +2142,9 @@ async function startHardwareRecordingForGerm(worldPoint) {
   const host = dom.cards;
   if (!host) return;
   
-  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+  if (stopMicrophone) return;
+  const request = ++microphoneRequest;
+  if (!navigator.mediaDevices?.getUserMedia) {
     E.finishWork("Recording Error", "bad", "Browser recording is not available.");
     return;
   }
@@ -2163,6 +2160,8 @@ async function startHardwareRecordingForGerm(worldPoint) {
     return;
   }
 
+  const release = () => stream.getTracks().forEach(track => track.stop());
+  if (!running || request !== microphoneRequest) return release();
   host.hidden = false;
   host.innerHTML = `
     <div class="dish-cards-inner">
@@ -2174,15 +2173,8 @@ async function startHardwareRecordingForGerm(worldPoint) {
       </div>
     </div>`;
 
-  const recChunks = [];
-  const recorder = new MediaRecorder(stream);
-  recorder.addEventListener("dataavailable", (ev) => {
-    if (ev.data?.size) recChunks.push(ev.data);
-  });
-
-  recorder.addEventListener("stop", async () => {
-    stream.getTracks().forEach((track) => track.stop());
-    const blob = new Blob(recChunks, { type: recorder.mimeType || "audio/webm" });
+  const commit = async (blob, capture) => {
+    release();
     if (!blob.size) {
       E.finishWork("Recording Empty", "bad", "No audio data was captured.");
       return;
@@ -2190,9 +2182,10 @@ async function startHardwareRecordingForGerm(worldPoint) {
     
     E.finishWork("Importing Recording", "ok", "Saving to disk...");
     try {
-      const filename = `recording_${Date.now()}.webm`;
+      const filename = `recording_${Date.now()}.${capture ? "wav" : "webm"}`;
       const metadata = {
         prompt: "Microphone recording from Microcosmos",
+        source: { capture },
         created_at: new Date().toISOString(),
         operation: "recording",
         source_type: "recording",
@@ -2229,16 +2222,46 @@ async function startHardwareRecordingForGerm(worldPoint) {
       updateHud();
       E.finishWork("Recording Spawned", "ok", "mic_record");
     } catch (err) {
+      await E.keepFailedCapture(blob, "mic_" + Date.now() + (capture ? ".wav" : ".webm"), "hardware");
       E.finishWork("Import Error", "bad", err.message);
     }
-  });
+  };
 
-  document.getElementById("dishStopRecordBtn").addEventListener("click", () => {
-    recorder.stop();
+  let wav, compressed;
+  const fail = error => {
+    release();
+    stopMicrophone = null;
     host.hidden = true;
-  });
-
-  recorder.start();
+    E.finishWork("Recording Error", "bad", error.message);
+  };
+  function stop() {
+    if (stopMicrophone !== stop) return;
+    stopMicrophone = null;
+    ++microphoneRequest;
+    host.hidden = true;
+    if (wav) wav.stop().then(({ blob, info }) => commit(blob, info)).catch(fail);
+    else if (compressed?.state === "recording") compressed.stop();
+    else release();
+  }
+  stopMicrophone = stop;
+  document.getElementById("dishStopRecordBtn").addEventListener("click", stop);
+  try {
+    const context = E.playbackContext();
+    if (context?.state === "suspended") await context.resume();
+    if (request !== microphoneRequest) return release();
+    if (context) wav = await E.createWavRecorder(context, context.createMediaStreamSource(stream), "hardware", stop);
+    if (request !== microphoneRequest) {
+      wav?.stop().catch(() => {});
+      return release();
+    }
+    if (wav) wav.start();
+    else {
+      compressed = new MediaRecorder(stream);
+      const chunks = [];
+      compressed.addEventListener("stop", () => commit(new Blob(chunks, { type: compressed.mimeType || "audio/webm" })));
+      E.boundedMediaRecorder(compressed, chunks, stop, E.sessionNotice);
+    }
+  } catch (error) { fail(error); }
 }
 
 function openCardFlow(worldPoint) {
@@ -2645,12 +2668,7 @@ async function runGermAudioTool(germ, tool) {
     });
 
     germ.assetId = newAsset.id;
-    if (germ.audio) {
-      const playing = !germ.audio.paused;
-      germ.audio.src = E.outputUrl(audioPath);
-      germ.audio.load();
-      if (playing) attemptGermPlay(germ);
-    }
+    disposeGermAudio(germ);
 
     E.finishWork("Processed", "ok", tool);
 
@@ -2674,8 +2692,9 @@ async function runGermTimePitch(germ) {
 
   const payload = {
     input_audio_path: asset.audioPath,
-    metadata_path: asset.metadataPath || asset.metadata?.metadata_path || "",
+    metadata_path: asset.metadataPath || asset.metadata?.metadata_path || null,
     output_name: `germ_warp_${germ.label || "sound"}`,
+    engine: "auto",
     pitch_semitones: Number(pitchValue) || 0,
     stretch_ratio: Math.max(0.05, Number(stretchValue) || 1),
     quality: "fine",
@@ -2700,12 +2719,7 @@ async function runGermTimePitch(germ) {
     });
 
     germ.assetId = newAsset.id;
-    if (germ.audio) {
-      const playing = !germ.audio.paused;
-      germ.audio.src = E.outputUrl(audioPath);
-      germ.audio.load();
-      if (playing) attemptGermPlay(germ);
-    }
+    disposeGermAudio(germ);
 
     E.finishWork("Processed", "ok", "Warp/Pitch");
 
@@ -2922,8 +2936,7 @@ async function finishCardFlow() {
     spore.genome.traits = await profileTraits(audioPath, metadataPath);
     spore.state = "dormant";
     spore.label = words.join(" ");
-    await setGermLiving(spore, true);
-    spore.state = "living";
+    if (!silenced.has(spore)) await setGermLiving(spore, true);
     pushEffect("spawn", spore.x, spore.y, { radius: spore.radius * 3, ttl: 0.9 });
     saveDish();
     E.finishWork("Germinated", "ok", prompt);
@@ -3367,8 +3380,17 @@ function expandDishToCanvas({ activate = true, requireConfirm = false } = {}) {
   );
 }
 
-// ---- Harvest: record Microcosmos (via master bus) into a new source ------
+// Isolate selected post-pan voices from Chamber, triggers and preview audio.
 let harvestRec = null;
+let harvestRequest = 0;
+function connectHarvest(germ) {
+  const graph = germ.audioGraph;
+  if (!harvestRec || !graph || !harvestAllowsGerm(germ)) return;
+  const send = graph.panner || graph.gain;
+  if (harvestRec.sends.has(send)) return;
+  send.connect(harvestRec.bus);
+  harvestRec.sends.add(send);
+}
 function livingGermSummaries(scope = null) {
   return germs
     .filter((g) => g.state === "living" && (!scope?.scoped || scope.germIds.has(g.id)))
@@ -3388,19 +3410,18 @@ function currentHarvestScope() {
   const v = viewSize();
   const radius = Math.max(180, (Math.hypot(v.w, v.h) / 2) / camera.zoom * 0.62);
   const center = selected || camera;
-  let scoped = germs.filter((g) => g.state === "living" && Math.hypot(g.x - center.x, g.y - center.y) <= radius);
-  if (!scoped.length && selected) scoped = [selected];
-  if (!scoped.length) scoped = germs.filter((g) => g.state === "living");
+  const scoped = germs.filter((g) => g.state === "living" && Math.hypot(g.x - center.x, g.y - center.y) <= radius);
   return { scoped: true, radius, center: { x: center.x, y: center.y }, germIds: new Set(scoped.map((g) => g.id)) };
 }
 
 function recordCameraPathPoint() {
   if (!harvestRec?.cameraPath) return;
-  const now = performance.now();
-  if (now - (harvestRec.lastCameraAt || 0) < 180) return;
+  const now = harvestRec.bus.context.currentTime;
+  if (harvestRec.lastCameraAt != null && now - harvestRec.lastCameraAt < 0.18) return;
+  if (harvestRec.cameraPath.length >= 20000) return;
   harvestRec.lastCameraAt = now;
   harvestRec.cameraPath.push({
-    t: Math.max(0, (now - harvestRec.startedAt) / 1000),
+    t: Math.max(0, now - harvestRec.startedAt),
     x: Math.round(camera.x),
     y: Math.round(camera.y),
     zoom: Number(camera.zoom.toFixed(3)),
@@ -3409,14 +3430,20 @@ function recordCameraPathPoint() {
 
 async function toggleHarvest() {
   if (harvestRec) { stopHarvest(); return; }
+  const request = ++harvestRequest;
   const context = E.playbackContext();
   if (!context) { E.finishWork("Harvest Error", "bad", "Recording unavailable."); return; }
-  if (context.state === "suspended") { try { await context.resume(); } catch {} }
-  const bus = E.ensureMasterBus();
+  if (context.state === "suspended") await context.resume();
+  if (request !== harvestRequest) return;
   const scope = currentHarvestScope();
-  const recordingState = { scope, cameraPath: [], startedAt: performance.now(), lastCameraAt: 0 };
+  if (scope.scoped && !scope.germIds.size) {
+    E.finishWork("Empty Scope", "muted", "Move the scope to a living germ to record.");
+    return;
+  }
+  const bus = context.createGain();
+  const recordingState = { bus, sends: new Set(), scope, cameraPath: [], participants: livingGermSummaries(scope) };
 
-  const commitHarvest = async (blob, extension) => {
+  const commitHarvest = async (blob, extension, capture) => {
     if (!blob?.size) { E.finishWork("Harvest Empty", "bad", "No audio captured."); return; }
     try {
       const meta = {
@@ -3424,35 +3451,38 @@ async function toggleHarvest() {
         operation: "microcosmos_harvest",
         source_type: "microcosmos",
         germinator_mode: "harvest",
-        recording_format: extension === "wav" ? "wav-pcm16" : "webm-opus",
+        recording_format: capture ? (capture.bitDepth === "float32" ? "wav-float32" : "wav-pcm" + capture.bitDepth) : "webm-opus",
         harvest_type: scope.scoped ? "visible_scope" : "whole_world",
-        germs: livingGermSummaries(scope),
+        germs: recordingState.participants,
         modules: modules.map((m) => ({ id: m.id, type: m.type, x: Math.round(m.x), y: Math.round(m.y), radius: m.radius })),
         harvest_scope: {
           scoped: scope.scoped,
           radius: scope.radius || null,
           center: scope.center || null,
         },
-        camera_path: recordingState.cameraPath || [],
-        lineage: { operation: "microcosmos_harvest", source_type: "microcosmos", mode: "microcosmos", parents: livingGermSummaries(scope).map((g) => g.assetId).filter(Boolean) },
+        source: { capture, harvest_type: scope.scoped ? "visible_scope" : "whole_world",
+          camera_path: recordingState.cameraPath, germ_ids: [...scope.germIds] },
+        lineage: { operation: "microcosmos_harvest", source_type: "microcosmos", mode: "microcosmos", parents: recordingState.participants.map((g) => g.assetId).filter(Boolean) },
       };
       const result = await E.importAudioBlob(blob, meta, `microcosmos_harvest_${Date.now()}.${extension}`);
       const audioPath = result?.audio_files?.[0];
-      if (audioPath) {
-        const asset = E.createAsset({ audioPath, metadataPath: result.metadata_files?.[0], metadata: meta, origin: "microcosmos" });
-        const center = camera;
-        germs.push(makeGerm({ assetId: asset.id, x: center.x + 60, y: center.y, label: "harvest", genome: { words: ["harvest"], traits: { energy: 0.6 } } }));
-        saveDish();
-      }
+      if (!audioPath) throw new Error("No harvest file returned.");
+      const asset = E.createAsset({ audioPath, metadataPath: result.metadata_files?.[0], metadata: meta, origin: "microcosmos" });
+      const center = camera;
+      germs.push(makeGerm({ assetId: asset.id, x: center.x + 60, y: center.y, label: "harvest", genome: { words: ["harvest"], traits: { energy: 0.6 } } }));
+      saveDish();
       E.finishWork("Harvested", "ok", "Microcosmos rendered into a new source.");
     } catch (error) {
+      await E.keepFailedCapture(blob, "harvest_" + Date.now() + "." + extension, "microcosmos");
       E.finishWork("Harvest Error", "bad", error.message);
     }
   };
 
-  // Lossless-first: PCM tap on the master output → WAV. MediaRecorder
-  // webm/opus remains the fallback when worklets are unavailable.
-  const wavRecorder = E.createMasterWavRecorder ? await E.createMasterWavRecorder().catch(() => null) : null;
+  const wavRecorder = await E.createWavRecorder(context, bus, "microcosmos", stopHarvest);
+  if (request !== harvestRequest) {
+    wavRecorder?.stop().catch(() => {});
+    return;
+  }
   if (wavRecorder) {
     recordingState.kind = "wav";
     recordingState.wavRecorder = wavRecorder;
@@ -3460,16 +3490,15 @@ async function toggleHarvest() {
     wavRecorder.start();
   } else if (typeof MediaRecorder !== "undefined") {
     const dest = context.createMediaStreamDestination();
-    (bus.output || bus.gain).connect(dest);
+    bus.connect(dest);
     const mime = MediaRecorder.isTypeSupported?.("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "audio/webm";
     const recorder = new MediaRecorder(dest.stream, { mimeType: mime });
     const chunks = [];
-    recorder.ondataavailable = (e) => { if (e.data?.size) chunks.push(e.data); };
     recorder.onstop = async () => {
-      try { (bus.output || bus.gain).disconnect(dest); } catch {}
+      try { bus.disconnect(dest); } catch {}
       await commitHarvest(new Blob(chunks, { type: mime }), "webm");
     };
-    recorder.start(250);
+    E.boundedMediaRecorder(recorder, chunks, stopHarvest, E.sessionNotice);
     recordingState.kind = "webm";
     recordingState.recorder = recorder;
     recordingState.dest = dest;
@@ -3478,18 +3507,23 @@ async function toggleHarvest() {
     return;
   }
   harvestRec = recordingState;
+  harvestRec.startedAt = context.currentTime;
+  germs.forEach(connectHarvest);
   dom.harvestBtn?.classList.add("is-active");
   recordCameraPathPoint();
   E.finishWork("Recording Microcosmos", "ok", scope.scoped ? "Scoped cluster capture active." : "Move the scope to perform. Click harvest again to stop.");
 }
 function stopHarvest() {
+  ++harvestRequest;
   if (!harvestRec) return;
   const rec = harvestRec;
   harvestRec = null;
+  for (const send of rec.sends) { try { send.disconnect(rec.bus); } catch {} }
+  rec.sends.clear();
   dom.harvestBtn?.classList.remove("is-active");
   if (rec.kind === "wav" && rec.wavRecorder) {
     rec.wavRecorder.stop()
-      .then((captured) => rec.commit(captured?.blob, "wav"))
+      .then((captured) => rec.commit(captured.blob, "wav", captured.info))
       .catch((error) => E.finishWork("Harvest Error", "bad", error.message));
     return;
   }
@@ -3912,6 +3946,8 @@ function enter() {
 }
 function exit() {
   running = false;
+  ++microphoneRequest;
+  stopMicrophone?.();
   if (rafHandle) cancelAnimationFrame(rafHandle);
   rafHandle = null;
   stopHarvest();
@@ -3964,7 +4000,7 @@ export function initOneBitDish(engine) {
   dom.addBtn?.addEventListener("click", () => openLeftClickMenu({ x: cameraTarget.x, y: cameraTarget.y }));
   dom.libraryBtn?.addEventListener("click", () => openLibraryPicker({ x: cameraTarget.x + 40, y: cameraTarget.y }));
   dom.moduleBtn?.addEventListener("click", () => openModulePalette({ x: cameraTarget.x - 40, y: cameraTarget.y }));
-  dom.harvestBtn?.addEventListener("click", () => toggleHarvest());
+  dom.harvestBtn?.addEventListener("click", () => toggleHarvest().catch(error => E.finishWork("Harvest Error", "bad", error.message)));
   dom.expandBtn?.addEventListener("click", () => toggleMicroMode());
   dom.pipeBtn?.addEventListener("click", () => pipeSelectedToCanvas());
   dom.biomeBtn?.addEventListener("click", () => openBiomeLibrary().catch((error) => E.finishWork?.("Biome Error", "bad", error.message)));
@@ -3996,6 +4032,7 @@ export function initOneBitDish(engine) {
   dom.viscosityInput?.addEventListener("input", () => { viscosity = Math.max(0.94, Math.min(0.998, Number(dom.viscosityInput.value) || FRICTION)); saveDish(); });
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      stopMicrophone?.();
       if (dom.cards && !dom.cards.hidden) { dom.cards.hidden = true; cardFlow = null; modulePalettePoint = null; }
       toggleHelp(false);
     }
@@ -4025,5 +4062,21 @@ export function initOneBitDish(engine) {
   window.openGermContextMenu = openGermContextMenu;
   window.openGermAdvancedEditor = openGermAdvancedEditor;
 
-  return { enter, exit };
+  return {
+    enter, exit,
+    get capturing() { return Boolean(harvestRec || stopMicrophone); },
+    stopCapture() {
+      ++microphoneRequest;
+      stopMicrophone?.();
+      stopHarvest();
+    },
+    stopVoices() {
+      for (const germ of germs) {
+        silenced.add(germ);
+        pendingVoices.delete(germ);
+        if (germ.state === "living") setGermLiving(germ, false);
+        else germ.audio?.pause();
+      }
+    },
+  };
 }

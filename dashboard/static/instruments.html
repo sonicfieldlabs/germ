@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>germ · Instruments</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      background: #161918;
+      color: #faf9ef;
+      font: 15px system-ui;
+    }
+    main {
+      margin: 6vh auto;
+      padding: 0 20px;
+      max-width: 680px;
+    }
+    a,
+    output {
+      color: #bde7ae;
+    }
+    h1 {
+      font-weight: 450;
+      letter-spacing: -0.04em;
+    }
+    label {
+      display: grid;
+      gap: 6px;
+      color: #bec5c2;
+      margin: 14px 0;
+    }
+    input,
+    select,
+    button,
+    textarea {
+      font: inherit;
+      padding: 10px;
+      background: #232826;
+      border: 1px solid #47534d;
+      border-radius: 6px;
+      color: inherit;
+      min-width: 0;
+    }
+    button {
+      cursor: pointer;
+    }
+    button:first-child {
+      background: #bde7ae;
+      color: #161918;
+    }
+    button:disabled {
+      opacity: 0.5;
+      cursor: auto;
+    }
+    section {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 16px 0;
+    }
+    output {
+      display: block;
+      overflow-wrap: anywhere;
+      margin: 10px 0;
+    }
+    #params, #mix {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      gap: 10px 20px;
+    }
+    #params label, #mix label { margin: 0; font-size: 13px; }
+    input[type="range"] { width: 100%; padding: 0; margin: 0; accent-color: #bde7ae; }
+    small { color: #bec5c2; }
+    section a { align-self: center; }
+    #quality { white-space: pre-line; }
+    audio,
+    canvas {
+      width: 100%;
+    }
+    [hidden], #mix[hidden] {
+      display: none;
+    }
+    canvas {
+      background: #0d1110;
+      touch-action: none;
+    }
+  </style>
+  <main>
+    <a href="/dashboard">← germ</a>
+    <h1>Instruments</h1>
+    <label>Instrument<select id="instrument"></select></label>
+    <label id="words">Style or words<textarea id="prompt" rows="2"></textarea></label>
+    <label>Seconds<input type="number" id="seconds" value="15" min="1" max="60" step="0.001" /></label>
+    <section id="mix"></section>
+    <small id="capabilities"></small>
+    <label id="part"
+      >Accompaniment<select id="role">
+        <option>other</option>
+        <option>bass</option>
+        <option>drums</option>
+      </select></label
+    >
+    <label id="ref"
+      >Source WAV · first 10 seconds or less<input id="source" type="file" accept=".wav"
+    /></label>
+    <div id="voice">
+      <label>Authorized use<input id="purpose" /></label
+      ><label>Reference transcript<input id="transcript" /></label>
+    </div>
+    <div id="music">
+      <label>Optional lyrics<textarea id="lyrics"></textarea></label>
+    </div>
+    <label id="permission"
+      ><span
+        ><input type="checkbox" id="grant" /> I have permission to use this source and its voice, if
+        present, and keep the result</span
+      ></label
+    >
+    <div id="deriva" hidden>
+      <canvas id="cloud" width="680" height="280" aria-label="Terrain"></canvas>
+      <section>
+        <select id="orbit" aria-label="Orbit">
+          <option>circle</option>
+          <option>lissajous</option>
+          <option>walk</option>
+          <option>manual</option>
+        </select>
+        <select id="interpolation" aria-label="Interpolation">
+          <option>pca</option>
+          <option>lerp</option>
+          <option>slerp</option>
+          <option>barycentric</option>
+          <option>bilinear</option>
+        </select>
+        <select id="slicing" aria-label="Slicing">
+          <option>fixed</option>
+          <option>onset</option>
+        </select>
+        <button id="midi">Arm MIDI</button>
+      </section>
+      <section id="params"></section>
+      <label>Terrain color<select id="color">
+        <option value="centroid">Spectral centroid</option>
+        <option value="rms">RMS level</option>
+      </select></label>
+      <small id="grain"></small>
+      <label>Seed<input id="seed" type="number" min="0" max="2147483647" value="42" /></label>
+      <label><span><input type="checkbox" id="preview" /> Explore before recording</span></label>
+    </div>
+      <label id="replayLabel"
+        >Replay take ID · select the original source if required<input
+          id="replay"
+          autocomplete="off"
+      /></label>
+    <label id="offlineLabel"><span><input type="checkbox" id="offline" /> Render offline, then play the saved file</span></label>
+    <section>
+      <button id="record" hidden>Begin capture</button>
+      <button id="start">Record take</button><button id="update">Update live</button
+      ><button id="keep">Stop and keep</button><button id="cancel">Cancel</button>
+    </section>
+    <section>
+      <button id="reuse" hidden>Reuse controls</button>
+      <button id="profile" hidden>Analyze in Micro</button>
+      <select id="axis" aria-label="Modulation axis" hidden>
+        <option>x</option><option>y</option><option>z</option><option>depth</option>
+      </select>
+      <a id="modulation" hidden download="modulation.json">Control points</a>
+      <a id="gesture" hidden download="automation.json">Save automation</a
+      ><button hidden id="index">Save to Akousmata</button>
+    </section>
+    <output id="status" aria-live="polite"></output><audio id="player" controls></audio>
+    <output id="quality"></output>
+    <details id="harvest" hidden>
+      <summary>Harvest this take</summary>
+      <label>Process<select id="process"></select></label>
+      <label id="targetLabel">Sound to isolate<input id="target" maxlength="256" /></label>
+      <label id="countLabel" hidden>Stems<select id="stems"><option>2</option><option>4</option><option>6</option></select></label>
+      <small id="processNote"></small>
+      <label><span><input type="checkbox" id="allowProcess" /> I can derive and keep these outputs</span></label>
+      <section><button id="applyProcess">Process</button><button id="cancelProcess" disabled>Cancel processing</button></section>
+      <output id="assessment"></output>
+      <section id="compare"></section>
+    </details>
+    <p>Mock instruments make test signals. They do not synthesize speech or run trained models.</p>
+  </main>
+  <script type="module" src="/dashboard/assets/instruments.js?v=20261212-g8"></script>
+</html>

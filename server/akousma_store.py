@@ -441,14 +441,15 @@ def record_generation(
     session_id: str | None = None,
     germ_lineage: dict[str, Any] | None = None,
     designed: bool = False,
+    retain_audio: bool = False,
     covenant: dict[str, Any] | None = None,
     store=None,
 ) -> dict[str, Any]:
     """Write a germ generation into the shared store as a new akousma
     (Akousma spec 1.6).
 
-    The audio stays where germ wrote it (referenced by ``file://`` uri +
-    content hash); ``lineage.parent_akousma_ids`` points at the source
+    Explicit retention uses a portable store object. Otherwise audio stays in place.
+    ``lineage.parent_akousma_ids`` points at the source
     akousmata; the Stable Audio cultivation detail goes ONCE into
     ``extensions["germ.lineage"]`` (see ``organism_lineage_extension``);
     ``session_id`` links the record to the earworm event chain germ emits for
@@ -488,7 +489,7 @@ def record_generation(
             audio={
                 "asset_id": path.stem,
                 "type": "generation",
-                "uri": path.as_uri(),
+                "uri": store.put_audio(path.read_bytes(), ext=path.suffix[1:].lower()) if retain_audio else path.as_uri(),
                 "content_hash": f"sha256:{digest.hexdigest()}",
             },
             originating_app="germ",

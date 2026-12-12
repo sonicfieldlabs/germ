@@ -115,11 +115,10 @@ def restore_strain_and_micro_state(request: pytest.FixtureRequest):
     masa_dir.mkdir(parents=True, exist_ok=True)
     audio_dir = settings.audio_dir
     audio_dir.mkdir(parents=True, exist_ok=True)
-    strain_content = (
-        strain_registry.registry_path.read_text(encoding="utf-8")
-        if strain_registry.registry_path.exists()
-        else None
-    )
+    strain_content = {
+        path: path.read_bytes() if path.exists() else None
+        for path in (strain_registry.registry_path, strain_registry.backup_path)
+    }
     existing_micro_files = set(micro_dir.iterdir())
     existing_masa_files = set(masa_dir.iterdir())
     existing_audio_files = set(audio_dir.iterdir())
@@ -138,11 +137,11 @@ def restore_strain_and_micro_state(request: pytest.FixtureRequest):
             if path in existing_files or not path.name.startswith("pytest_"):
                 continue
             path.unlink()
-    if strain_content is None:
-        if strain_registry.registry_path.exists():
-            strain_registry.registry_path.unlink()
-    else:
-        strain_registry.registry_path.write_text(strain_content, encoding="utf-8")
+    for path, content in strain_content.items():
+        if content is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_bytes(content)
 
 
 def poll_job(status_url: str, timeout: float = 5.0) -> dict:
@@ -957,7 +956,7 @@ def test_cosmoaudition_bridge_errors_do_not_expose_backend_details(
 ) -> None:
     class FailingBridge:
         def status(self) -> dict:
-            raise ValueError("private backend path: /Users/listener/secret")
+            raise ValueError("private backend path: <private>/secret")
 
     monkeypatch.setattr(cosmoaudition_routes, "_bridge", lambda: FailingBridge())
     response = client.get("/cosmoaudition/status")
@@ -1053,7 +1052,7 @@ def test_cosmoaudition_status_logs_but_does_not_return_backend_details(
     )
 
     def fail(_path: str) -> dict:
-        raise CosmoauditionBridgeError("private backend path: /Users/listener/secret")
+        raise CosmoauditionBridgeError("private backend path: <private>/secret")
 
     monkeypatch.setattr(bridge, "get_json", fail)
     with caplog.at_level("WARNING"):
@@ -2714,7 +2713,7 @@ def test_time_render_rejects_non_wav_source() -> None:
     assert "WAV" in response.json()["detail"]
 
 
-def test_time_render_rejects_mismatched_sample_rate() -> None:
+def test_time_render_converts_mismatched_sample_rate() -> None:
     source_path = settings.output_root / "audio" / "pytest_time_wrong_rate.wav"
     write_sine_wav(source_path, duration=0.25, sample_rate=22050)
     response = client.post(
@@ -2727,8 +2726,13 @@ def test_time_render_rejects_mismatched_sample_rate() -> None:
             "events": [{"tick": 0, "source_id": "pad_1"}],
         },
     )
-    assert response.status_code == 422
-    assert "sample rate" in response.json()["detail"]
+    assert response.status_code == 200, response.text
+    metadata = json.loads(Path(response.json()["metadata_files"][0]).read_text())
+    source = metadata["time_render"]["sources"][0]
+    assert source["original"]["sample_rate"] == 22050
+    assert source["sample_rate"] == 44100
+    assert source["frames"] == 2 * source["original"]["frames"]
+    assert source["resampler"]
 
 
 def test_time_render_rejects_empty_events() -> None:
@@ -4122,12 +4126,31 @@ def test_stability_api_multi_range_rejects_short_intermediate_before_submission(
     assert "duration >= 6 seconds" in (result.error or "")
 
 
-def test_mlx_multi_range_inpaint_runs_sequentially(monkeypatch) -> None:
+@pytest.fixture
+def mlx_inpaint_provider(monkeypatch, tmp_path):
+    # Exercise real bundle admission without depending on the operator's models.
+    root = tmp_path / "models" / "mlx"
+    root.mkdir(parents=True)
+    for name in ("t5gemma_f16", "dit_sm-sfx_f16", "same_s_decoder_f32", "same_s_encoder_f32"):
+        (root / f"{name}.npz").touch()
+    provider = StableAudioMLXProvider(storage, settings)
+    monkeypatch.setattr(provider, "is_available", lambda: True)
+    monkeypatch.setattr(provider, "mlx_dir", lambda: tmp_path)
+    return provider
+
+
+def test_mlx_edit_bundle_requires_encoder(mlx_inpaint_provider):
+    provider = mlx_inpaint_provider
+    (provider.mlx_dir() / "models/mlx/same_s_encoder_f32.npz").unlink()
+    assert provider._bundle_ready("sm-sfx")
+    assert not provider._bundle_ready("sm-sfx", encoder=True)
+
+
+def test_mlx_multi_range_inpaint_runs_sequentially(monkeypatch, mlx_inpaint_provider) -> None:
     input_path = settings.upload_dir / "pytest_mlx_multi_input.wav"
     write_sine_wav(input_path, duration=0.5)
 
-    provider = StableAudioMLXProvider(storage, settings)
-    monkeypatch.setattr(provider, "is_available", lambda: True)
+    provider = mlx_inpaint_provider
     calls: list[list[str]] = []
 
     def fake_run_process(command: list[str], *, job_id: str | None = None) -> dict:
@@ -4163,12 +4186,11 @@ def test_mlx_multi_range_inpaint_runs_sequentially(monkeypatch) -> None:
     assert len(metadata["commands"]) == 2
 
 
-def test_mlx_multi_range_inpaint_cleans_intermediate_on_failure(monkeypatch) -> None:
+def test_mlx_multi_range_inpaint_cleans_intermediate_on_failure(monkeypatch, mlx_inpaint_provider) -> None:
     input_path = settings.upload_dir / "pytest_mlx_multi_fail_input.wav"
     write_sine_wav(input_path, duration=0.5)
 
-    provider = StableAudioMLXProvider(storage, settings)
-    monkeypatch.setattr(provider, "is_available", lambda: True)
+    provider = mlx_inpaint_provider
     calls: list[list[str]] = []
 
     def fake_run_process(command: list[str], *, job_id: str | None = None) -> dict:
@@ -4240,9 +4262,15 @@ def test_python_lora_uses_stable_audio_model_methods() -> None:
     assert dummy.strengths == [(0.5, 0)]
 
 
-def test_python_generation_lora_request_disables_stale_adapters() -> None:
+def test_python_generation_lora_request_disables_stale_adapters(monkeypatch) -> None:
+    import sys
+    from types import SimpleNamespace
+    removed=[]
+    monkeypatch.setitem(sys.modules,"stable_audio_3.models.lora.model",
+        SimpleNamespace(remove_lora_by_index=lambda root,index: removed.append(index)))
     class DummyModel:
         def __init__(self) -> None:
+            self.model=SimpleNamespace()
             self.strengths: list[tuple[float, int | None]] = []
 
         def load_lora(self, paths: list[str]) -> None:  # noqa: ARG002
@@ -4274,10 +4302,12 @@ def test_python_generation_lora_request_disables_stale_adapters() -> None:
 
     provider._apply_request_loras(request)
 
-    assert dummy.strengths == [(0.0, 0), (0.0, 1), (0.7, 1)]
+    assert removed == [1,0]
+    assert dummy.strengths == [(0.7, 0)]
     dummy.strengths.clear()
     provider._apply_request_loras(request.model_copy(update={"lora": []}))
-    assert dummy.strengths == [(0.0, 0), (0.0, 1)]
+    assert removed == [1,0,0]
+    assert not provider.loaded_loras and not dummy.strengths
 
 
 def test_python_lora_rejects_checkpoint_outside_allowed_roots(tmp_path: Path) -> None:
@@ -5537,3 +5567,53 @@ def test_frame_route_resolves_a_fixture_and_withholds_stale_control(monkeypatch:
     assert len(modulation["routes"]) == 1
     assert any(r["consumerFreshness"]["status"] == "stale" for r in modulation["withheld"])
     assert modulation["attribution"] == [{"sourceId": "swpc", "text": "NOAA SWPC"}]
+
+
+def test_opt_in_candidate_receipts_preserve_order_when_one_judge_fails(monkeypatch):
+    from server import post_rank
+    from server.registry import storage
+    from akousma.resource_admission import admission_status
+
+    seen = []
+    def score(path, prompt, mock, cancelled):
+        assert mock and not admission_status()["busy"]
+        seen.append(path.name)
+        if len(seen) == 2:
+            raise ValueError("judge unavailable")
+        return dict(status="complete", mock=True, scores={"CE": 1, "CU": 2, "PC": 3, "PQ": 4, "prompt_cosine": 0.25})
+
+    monkeypatch.setattr(post_rank, "_score", score)
+    request = dict(provider="mock", model="mock-sine", prompt="test", duration=0.25, batch_size=3,
+                   seed=235, output_name="pytest_scoring")
+    off = client.post("/generate", json=request).json()
+    assert not seen and not off["candidate_scores"]
+    request.update(post_rank=True, output_name="pytest_scoring_enabled")
+    result = client.post("/generate", json=request).json()
+    assert result["status"] == "done"
+    rows = result["candidate_scores"]
+    assert [row["candidate"] for row in rows] == [0, 1, 2]
+    assert [row["status"] for row in rows] == ["complete", "unavailable", "complete"]
+    assert seen == [Path(name).name for name in result["audio_files"]]
+    assert [json.loads(Path(name).read_text())["seed"] for name in result["metadata_files"]] == [235,236,237]
+    assert all(not row["authoritative"] for row in rows)
+    assert storage.get_job(result["job_id"]).metrics["candidate_scores"] == rows
+    assert str(Path.cwd()) not in json.dumps(rows)
+
+
+def test_bind_authorization_is_fail_closed_on_external_http_and_websockets(monkeypatch):
+    from fastapi import FastAPI
+    from server.security import BindAuthorization
+    from starlette.websockets import WebSocketDisconnect
+
+    api = FastAPI()
+    api.add_middleware(BindAuthorization, host="0.0.0.0", allowed_hosts=["testserver"])
+    api.get("/status")(lambda: {"ok": True})
+    local = TestClient(api)
+    monkeypatch.delenv("GERM_AUTH_TOKEN", raising=False)
+    assert local.get("/status").status_code == 401
+    with pytest.raises(WebSocketDisconnect):
+        with local.websocket_connect("/ws"):
+            pass
+    monkeypatch.setenv("GERM_AUTH_TOKEN","local-test")
+    assert local.get("/status",headers={"Authorization":"Bearer wrong"}).status_code == 401
+    assert local.get("/status",headers={"Authorization":"Bearer local-test"}).status_code == 200

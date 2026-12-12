@@ -16,9 +16,9 @@ def admit(model, parameters, duration):
         raise ValueError("Unknown spectral oscillator")
     common = {"sample_rate", "frequency", "gain", "gaps", "clock_ppm", "envelope_seconds"}
     specific = {
-        "additive": {"partials", "frequencies"},
-        "chirp": {"end_frequency"},
-        "band-noise": {"low_frequency", "high_frequency", "components"},
+        "additive": {"partials", "frequencies","end_partials"},
+        "chirp": {"end_frequency","trajectory"},
+        "band-noise": {"low_frequency", "high_frequency", "components","distribution"},
         "fm": {"mod_frequency", "mod_index", "sidebands"},
         "pulse": {"harmonics", "duty"},
     }
@@ -88,11 +88,19 @@ def admit(model, parameters, duration):
             )
         ):
             raise ValueError("Partial frequencies must match amplitudes and lie in 0.1–90000 Hz")
+        end_values=p.get("end_partials",amplitudes)
+        if not isinstance(end_values,list) or len(end_values)!=len(amplitudes) or any(
+            type(a) not in (int,float) or not 0<=a<=1 for a in end_values):
+            raise ValueError("End partials must match the initial amplitudes")
         bounds = min(frequencies), max(frequencies)
     elif model == "chirp":
+        if p.get("trajectory","linear") not in ("linear","log"):
+            raise ValueError("Choose linear or log chirp")
         end = number("end_frequency", 440, 0.1, 90000)
         bounds = min(f, end), max(f, end)
     elif model == "band-noise":
+        if p.get("distribution","uniform") not in ("uniform","log"):
+            raise ValueError("Choose uniform or log component spacing")
         low = number("low_frequency", 100, 0.1, 90000)
         high = number("high_frequency", 1000, 0.1, 90000)
         number("components", 64, 2, 256, True)
@@ -135,9 +143,12 @@ def render(model, parameters, duration, seed, cancelled):
         frequencies, amplitudes = p["frequencies"], p["partials"]
     elif model == "band-noise":
         frequencies = rng.uniform(p["low_frequency"], p["high_frequency"], p["components"])
+        if p.get("distribution")=="log":
+            frequencies = np.exp(rng.uniform(np.log(p["low_frequency"]),np.log(p["high_frequency"]),p["components"]))
         amplitudes = np.ones(p["components"])
         phases = rng.uniform(0, 2 * math.pi, p["components"])
     elif model == "pulse":
+        phases = np.full(p["harmonics"], np.pi/2)
         frequencies = [f * h for h in range(1, p["harmonics"] + 1)]
         amplitudes = [
             2 * math.sin(math.pi * h * p["duty"]) / (math.pi * h)
@@ -157,7 +168,10 @@ def render(model, parameters, duration, seed, cancelled):
             raise TimeoutError("Spectral synthesis exceeded 30 seconds")
         indices = np.arange(start, min(start + 8192, total))
         t = indices / rate * (1 + p["clock_ppm"] / 1e6)
-        if model == "chirp":
+        if model=="chirp" and p.get("trajectory")=="log":
+            slope=math.log(p["end_frequency"]/f)/(duration*(1+p["clock_ppm"]/1e6))
+            value=np.sin(2*np.pi*f*(np.expm1(slope*t)/slope if slope else t))
+        elif model == "chirp":
             value = np.sin(
                 2
                 * math.pi
@@ -173,10 +187,12 @@ def render(model, parameters, duration, seed, cancelled):
         else:
             value = np.zeros(len(t))
             for j, (frequency, amplitude) in enumerate(zip(frequencies, amplitudes)):
+                if "end_partials" in p:
+                    amplitude=amplitude+(p["end_partials"][j]-amplitude)*indices/max(1,total-1)
                 value += amplitude * np.sin(
                     2 * math.pi * frequency * t + (phases[j] if phases is not None else 0)
                 )
-            value /= max(1, sum(abs(a) for a in amplitudes))
+            value /= max(1, sum(abs(a) for a in amplitudes),sum(p.get("end_partials",[])))
         attack, release = p["envelope_seconds"]
         ramp = np.ones(len(indices))
         if attack:
@@ -192,6 +208,7 @@ def render(model, parameters, duration, seed, cancelled):
         contract="germ/spectral-synthesis/v1",
         sample_rate_hz=rate,
         intended_band_hz=list(bounds),
+        nyquist_margin_hz=rate/2-bounds[1],
         measured=measured,
         scope="beyond_reference" if bounds[0] < 20 or bounds[1] > 20000 else "human_reference",
         render_cycles_at_declared_low_edge=duration * bounds[0],

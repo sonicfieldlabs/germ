@@ -6,8 +6,8 @@ APP_NAME="germ"
 EXECUTABLE_NAME="germ-macos"
 BUNDLE_ID="org.sonicfield.germ"
 MIN_SYSTEM_VERSION="13.0"
-MARKETING_VERSION="0.9.0"
-BUNDLE_VERSION="10"
+MARKETING_VERSION="0.10.0"
+BUNDLE_VERSION="11"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Keep the runnable bundle where repository users expect to find apps. The
@@ -26,19 +26,20 @@ cd "$ROOT_DIR"
 export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-$ROOT_DIR/.build/clang-module-cache}"
 mkdir -p "$CLANG_MODULE_CACHE_PATH"
 
-pkill -x "$EXECUTABLE_NAME" >/dev/null 2>&1 || true
-for _ in {1..20}; do
-  pgrep -x "$EXECUTABLE_NAME" >/dev/null || break
-  sleep 0.1
-done
+# Never signal an existing session. A build can run during a recording.
+CONFIGURATION="${GERM_BUILD_CONFIGURATION:-debug}"
+case "$CONFIGURATION" in
+  debug|release) ;;
+  *) echo "Expected debug or release" >&2; exit 2 ;;
+esac
 
 if [ ! -f "$ICON_SRC" ]; then
   echo "Generating AppIcon.icns…"
   python3 "$ROOT_DIR/script/make_icon.py"
 fi
 
-swift build
-BUILD_BINARY="$(swift build --show-bin-path)/$EXECUTABLE_NAME"
+swift build -c "$CONFIGURATION"
+BUILD_BINARY="$(swift build -c "$CONFIGURATION" --show-bin-path)/$EXECUTABLE_NAME"
 
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_MACOS" "$APP_RESOURCES"
@@ -90,7 +91,7 @@ PLIST
 /usr/bin/codesign --force --deep --sign - "$APP_BUNDLE"
 
 open_app() {
-  /usr/bin/open -n "$APP_BUNDLE"
+  /usr/bin/open "$APP_BUNDLE"
 }
 
 case "$MODE" in
@@ -112,20 +113,24 @@ case "$MODE" in
     /usr/bin/log stream --info --style compact --predicate "subsystem == \"$BUNDLE_ID\" OR process == \"$EXECUTABLE_NAME\""
     ;;
   --verify|verify)
-    open_app
+    # Launch this executable and follow its PID. An older process with the
+    # same name may be serving a live session and must be left alone.
+    "$APP_BINARY" &
+    verify_pid=$!
     for _ in {1..90}; do
-      if ! pgrep -x "$EXECUTABLE_NAME" >/dev/null; then
+      sleep 0.5
+      if ! kill -0 "$verify_pid" 2>/dev/null; then
         echo "$APP_NAME exited before the dashboard became ready" >&2
         exit 1
       fi
       if curl --fail --silent --show-error --max-time 2 \
         "http://127.0.0.1:5178/health" >/dev/null 2>&1 && \
         curl --fail --silent --show-error --max-time 2 \
-        "http://127.0.0.1:5178/dashboard" >/dev/null 2>&1; then
+        "http://127.0.0.1:5178/dashboard" >/dev/null 2>&1 &&
+        kill -0 "$verify_pid" 2>/dev/null; then
         echo "Verified $APP_BUNDLE and http://127.0.0.1:5178/dashboard"
         exit 0
       fi
-      sleep 0.5
     done
     echo "$APP_NAME is running, but its dashboard did not become ready within 45 seconds" >&2
     exit 1

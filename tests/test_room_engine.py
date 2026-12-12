@@ -50,7 +50,7 @@ def test_real_room_receipt_reproduction(room_inputs):
     ).read_bytes()
     assert source.read_bytes() == before
     assert recipe["frames"] > recipe["source_frames"]
-    assert recipe["version"] == "0.10.0"
+    assert recipe["version"] == "0.10.1"
     assert receipt["determinism"]["state"] == "deterministic"
     assert first["record"]["relations"][-1]["predicate"] == "masa:derived-from"
     assert first["record"]["representations"][-1]["audio"]["levelContext"]["state"] == "unknown"

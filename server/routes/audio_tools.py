@@ -1,19 +1,33 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import shutil
 import subprocess
-import sys
-import wave
-from array import array
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 
+import numpy as np
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
+from server.measurements import levels
+from server.audio_effects import repair_loop, spectral_freeze, time_pitch
+from server.audio_format import (
+    BLOCK,
+    AudioBuffer,
+    ExportSubtype,
+    channel_map,
+    check_size,
+    peak_level,
+    read_wav,
+    reducing_depth,
+    write_wav,
+)
 from server.identity import LEGACY_ENGINE_NAME, PRODUCT_NAME, SOUND_MATTER_CONCEPT
+from server.rate_conversion import RESAMPLER, resample
 from server.registry import settings, storage
 from server.schemas import (
     GenerateRequest,
@@ -23,11 +37,11 @@ from server.schemas import (
 )
 from server.storage import safe_stem, utc_now_iso
 
-
 router = APIRouter()
 MAX_AUDIO_TOOL_METADATA_BYTES = 10_000_000
 
 AudioToolOperation = Literal[
+    "convert",
     "extract_region",
     "normalize",
     "seam_healer",
@@ -36,6 +50,7 @@ AudioToolOperation = Literal[
     "texture_flatten",
     "silence_cleaner",
     "spectral_freeze",
+    "region_hold",
     "onset_splitter",
     "loudness_match",
     "phase_mono_check",
@@ -49,6 +64,7 @@ AudioToolOperation = Literal[
 ]
 
 LINEAGE_OPERATION_NAMES = {
+    "convert": "convert",
     "extract_region": "slice",
     "normalize": "normalize",
     "seam_healer": "seam_healer",
@@ -57,6 +73,7 @@ LINEAGE_OPERATION_NAMES = {
     "texture_flatten": "texture_flatten",
     "silence_cleaner": "silence_cleaner",
     "spectral_freeze": "spectral_freeze",
+    "region_hold": "region_hold",
     "onset_splitter": "onset_splitter",
     "loudness_match": "loudness_match",
     "phase_mono_check": "phase_mono_check",
@@ -94,6 +111,9 @@ class AudioToolRegion(BaseModel):
 class AudioToolRequest(JSONRequestModel):
     input_audio_path: str = Field(min_length=1, max_length=4096)
     operation: AudioToolOperation
+    output_subtype: ExportSubtype | None = None
+    output_sample_rate: int | None = Field(default=None, ge=8000, le=384000)
+    output_channels: Literal[1, 2] | None = None
     metadata_path: str | None = Field(default=None, max_length=4096)
     output_name: str | None = Field(default=None, max_length=120)
     duration: float | None = Field(default=None, gt=0.0, le=380.0)
@@ -113,6 +133,9 @@ class AudioToolRequest(JSONRequestModel):
     fade_out_sec: float = Field(default=0.04, ge=0, le=30)
     crossfade_sec: float = Field(default=0.08, ge=0.001, le=30)
     tail_extension_sec: float = Field(default=2.0, ge=0.05, le=60)
+    loop_mode: Literal["seam", "loop_points", "variation"] = "loop_points"
+    variation_strength: float = Field(default=0.4, ge=0, le=1)
+    target_rms_db: float = Field(default=-18, ge=-60, le=0)
     freeze_duration_sec: float = Field(default=8.0, ge=0.1, le=120)
     silence_threshold: float = Field(default=0.012, ge=0.0, le=1.0)
     onset_threshold: float = Field(default=0.32, ge=0.01, le=1.0)
@@ -146,6 +169,7 @@ class AudioProcessRequest(JSONRequestModel):
     pitch_semitones: float = Field(default=0.0, ge=-48.0, le=48.0)
     stretch_ratio: float | None = Field(default=None, ge=0.05, le=20.0)
     target_duration_sec: float | None = Field(default=None, ge=0.01, le=380.0)
+    engine: Literal["auto", "rubberband", "builtin"] = "rubberband"
     quality: Literal["fast", "fine"] = "fine"
     culture_id: str | None = Field(default=None, max_length=120)
     tags: list[str] = Field(default_factory=list, max_length=128)
@@ -159,22 +183,6 @@ class AudioProcessRequest(JSONRequestModel):
         if target_duration_sec is not None and stretch_ratio is not None:
             raise ValueError("Use either stretch_ratio or target_duration_sec, not both")
         return target_duration_sec
-
-
-class WavPayload(BaseModel):
-    channels: int
-    sample_width: int
-    sample_rate: int
-    frame_count: int
-    frames: bytes
-
-    @property
-    def frame_width(self) -> int:
-        return self.channels * self.sample_width
-
-    @property
-    def duration(self) -> float:
-        return self.frame_count / float(self.sample_rate)
 
 
 def _resolve_output_audio(path: str) -> Path:
@@ -217,246 +225,112 @@ def _read_metadata(path: str | None) -> dict[str, Any]:
         return {}
 
 
-def _read_wav(path: Path) -> WavPayload:
-    try:
-        file_size = path.stat().st_size
-    except OSError as exc:
-        raise HTTPException(status_code=422, detail=f"Cannot inspect WAV file: {exc}") from exc
-    if file_size > settings.max_upload_bytes:
-        raise HTTPException(status_code=413, detail="WAV file exceeds the configured size limit")
-    try:
-        with wave.open(str(path), "rb") as wav:
-            if wav.getcomptype() != "NONE":
-                raise HTTPException(status_code=422, detail="Compressed WAV files are not supported by local audio tools.")
-            channels = wav.getnchannels()
-            sample_width = wav.getsampwidth()
-            sample_rate = wav.getframerate()
-            frame_count = wav.getnframes()
-            frames = wav.readframes(frame_count)
-    except (EOFError, OSError, wave.Error) as exc:
-        raise HTTPException(status_code=422, detail=f"Invalid WAV file: {exc}") from exc
-    if channels <= 0 or sample_rate <= 0 or sample_width <= 0 or frame_count <= 0:
-        raise HTTPException(status_code=422, detail="Invalid WAV parameters.")
-    if channels > 32 or sample_rate > 768_000 or sample_width > 4:
-        raise HTTPException(status_code=422, detail="Unsupported WAV channel, rate, or width.")
-    if frame_count > sample_rate * 380:
-        raise HTTPException(status_code=422, detail="Audio tools support at most 380 seconds.")
-    expected_bytes = frame_count * channels * sample_width
-    if len(frames) != expected_bytes:
-        raise HTTPException(status_code=422, detail="WAV sample data is truncated.")
-    return WavPayload(
-        channels=channels,
-        sample_width=sample_width,
-        sample_rate=sample_rate,
-        frame_count=frame_count,
-        frames=frames,
-    )
+def _read_wav(path: Path) -> AudioBuffer:
+    return read_wav(path, max_bytes=settings.max_upload_bytes)
 
 
-def _write_wav(path: Path, payload: WavPayload, frames: bytes) -> int:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if len(frames) % payload.frame_width:
-        raise ValueError("audio frame data is not aligned to the WAV frame width")
-    frame_count = len(frames) // payload.frame_width
-    with wave.open(str(path), "wb") as wav:
-        wav.setnchannels(payload.channels)
-        wav.setsampwidth(payload.sample_width)
-        wav.setframerate(payload.sample_rate)
-        wav.writeframes(frames)
-    return frame_count
-
-
-def _slice_frames(payload: WavPayload, start_sec: float, end_sec: float) -> tuple[bytes, float]:
+def _slice_frames(
+    payload: AudioBuffer, start_sec: float, end_sec: float
+) -> tuple[np.ndarray, float]:
     if start_sec >= payload.duration or end_sec <= 0:
         raise HTTPException(status_code=422, detail="Audio region is outside the source duration.")
     start_frame = max(0, min(payload.frame_count - 1, math.floor(start_sec * payload.sample_rate)))
-    end_frame = max(start_frame + 1, min(payload.frame_count, math.ceil(end_sec * payload.sample_rate)))
-    start_byte = start_frame * payload.frame_width
-    end_byte = end_frame * payload.frame_width
-    return payload.frames[start_byte:end_byte], (end_frame - start_frame) / float(payload.sample_rate)
-
-
-def _require_pcm16(payload: WavPayload, operation: str) -> None:
-    if payload.sample_width != 2:
-        raise HTTPException(status_code=422, detail=f"{operation} requires 16-bit PCM WAV audio.")
-
-
-def _samples_from_frames(frames: bytes) -> array:
-    samples = array("h")
-    samples.frombytes(frames)
-    if sys.byteorder != "little":
-        samples.byteswap()
-    return samples
-
-
-def _frames_from_samples(samples: array) -> bytes:
-    output = array("h", samples)
-    if sys.byteorder != "little":
-        output.byteswap()
-    return output.tobytes()
-
-
-def _clip_sample(value: float) -> int:
-    return max(-32768, min(32767, int(round(value))))
-
-
-def _normalize_frames(payload: WavPayload) -> bytes:
-    _require_pcm16(payload, "Normalize")
-    samples = _samples_from_frames(payload.frames)
-    peak = max((abs(sample) for sample in samples), default=0)
-    if peak <= 0:
-        return payload.frames
-    gain = (32767 * 0.98) / peak
-    return _frames_from_samples(array("h", (_clip_sample(sample * gain) for sample in samples)))
-
-
-def _fade_frames(payload: WavPayload, fade_in_sec: float, fade_out_sec: float) -> bytes:
-    _require_pcm16(payload, "Fade")
-    samples = _samples_from_frames(payload.frames)
-    channels = payload.channels
-    total_frames = len(samples) // channels
-    fade_in = min(total_frames, round(fade_in_sec * payload.sample_rate))
-    fade_out = min(total_frames, round(fade_out_sec * payload.sample_rate))
-    for frame in range(total_frames):
-        factor = 1.0
-        if fade_in > 0 and frame < fade_in:
-            factor = min(factor, frame / float(fade_in))
-        if fade_out > 0 and frame >= total_frames - fade_out:
-            factor = min(factor, (total_frames - frame - 1) / float(fade_out))
-        if factor >= 0.999:
-            continue
-        for channel in range(channels):
-            index = frame * channels + channel
-            samples[index] = _clip_sample(samples[index] * factor)
-    return _frames_from_samples(samples)
-
-
-def _crossfade_loop_frames(payload: WavPayload, crossfade_sec: float) -> bytes:
-    _require_pcm16(payload, "Crossfade Loop")
-    samples = _samples_from_frames(payload.frames)
-    channels = payload.channels
-    total_frames = len(samples) // channels
-    overlap = min(total_frames // 2, max(1, round(crossfade_sec * payload.sample_rate)))
-    if overlap <= 0:
-        return payload.frames
-    output = array("h", samples)
-    for frame in range(overlap):
-        blend = (frame + 1) / float(overlap + 1)
-        start_frame = frame
-        end_frame = total_frames - overlap + frame
-        for channel in range(channels):
-            start_index = start_frame * channels + channel
-            end_index = end_frame * channels + channel
-            start = samples[start_index]
-            end = samples[end_index]
-            output[start_index] = _clip_sample(start * (1.0 - blend) + end * blend)
-            output[end_index] = _clip_sample(end * (1.0 - blend) + start * blend)
-    return _frames_from_samples(output)
-
-
-def _reverse_frames(payload: WavPayload) -> bytes:
-    frame_width = payload.frame_width
-    output = bytearray(len(payload.frames))
-    source = memoryview(payload.frames)
-    for output_frame in range(payload.frame_count):
-        output_start = output_frame * frame_width
-        source_start = (payload.frame_count - output_frame - 1) * frame_width
-        output[output_start : output_start + frame_width] = source[
-            source_start : source_start + frame_width
-        ]
-    return bytes(output)
-
-
-def _payload_with_frames(payload: WavPayload, frames: bytes) -> WavPayload:
-    return payload.model_copy(
-        update={
-            "frames": frames,
-            "frame_count": len(frames) // payload.frame_width,
-        },
+    end_frame = max(
+        start_frame + 1, min(payload.frame_count, math.ceil(end_sec * payload.sample_rate))
     )
+    return payload.frames[start_frame:end_frame], (end_frame - start_frame) / payload.sample_rate
 
 
-def _mono_safe_frames(payload: WavPayload) -> bytes:
-    _require_pcm16(payload, "Phase / Mono Check")
-    if payload.channels <= 1:
+def _normalize_frames(payload: AudioBuffer, target: float = 0.98) -> np.ndarray:
+    peak = peak_level(payload.frames)
+    if not peak:
         return payload.frames
-    samples = _samples_from_frames(payload.frames)
-    output = array("h", samples)
-    total_frames = len(samples) // payload.channels
-    for frame in range(total_frames):
-        start = frame * payload.channels
-        mono = _clip_sample(sum(samples[start + channel] for channel in range(payload.channels)) / payload.channels)
-        for channel in range(payload.channels):
-            output[start + channel] = mono
-    return _frames_from_samples(output)
+    output = np.empty_like(payload.frames)
+    np.divide(payload.frames, peak, out=output)
+    output *= target
+    return output
 
 
-def _texture_flatten_frames(payload: WavPayload) -> bytes:
-    _require_pcm16(payload, "Texture Flatten")
-    samples = _samples_from_frames(payload.frames)
-    threshold = 32767 * 0.28
-    ratio = 0.24
-    flattened = array("h")
-    for sample in samples:
-        sign = -1 if sample < 0 else 1
-        magnitude = abs(sample)
-        if magnitude > threshold:
-            magnitude = threshold + (magnitude - threshold) * ratio
-        flattened.append(_clip_sample(sign * magnitude))
-    peak = max((abs(sample) for sample in flattened), default=0)
-    if peak > 0:
-        gain = (32767 * 0.72) / peak
-        flattened = array("h", (_clip_sample(sample * gain) for sample in flattened))
-    return _frames_from_samples(flattened)
+def _fade_frames(payload: AudioBuffer, fade_in_sec: float, fade_out_sec: float) -> np.ndarray:
+    n = payload.frame_count
+    attack = min(n, round(fade_in_sec * payload.sample_rate))
+    release = min(n, round(fade_out_sec * payload.sample_rate))
+    output = payload.frames.copy()
+    for start in range(0, n, BLOCK):
+        chunk = output[start : start + BLOCK]
+        if start >= attack and start + len(chunk) <= n - release:
+            continue
+        index = np.arange(start, start + len(chunk))
+        gain = np.minimum(1.0, index / attack) if attack else 1.0
+        if release:
+            gain = np.minimum(gain, (n - 1 - index) / release)
+        chunk *= gain[:, None]
+    return output
 
 
-def _tail_extend_frames(payload: WavPayload, extension_sec: float) -> bytes:
-    _require_pcm16(payload, "Tail Extender")
-    samples = _samples_from_frames(payload.frames)
-    channels = payload.channels
-    total_frames = len(samples) // channels
-    extension_frames = max(1, round(extension_sec * payload.sample_rate))
-    tail_frames = min(total_frames, max(1, round(min(1.5, max(0.08, extension_sec * 0.5)) * payload.sample_rate)))
-    tail_start = max(0, total_frames - tail_frames)
-    output = array("h", samples)
-    for frame in range(extension_frames):
-        source_frame = tail_start + (frame % tail_frames)
-        gain = math.exp(-3.2 * (frame / max(1, extension_frames - 1)))
-        for channel in range(channels):
-            output.append(_clip_sample(samples[source_frame * channels + channel] * gain))
-    return _frames_from_samples(output)
+def _crossfade_loop_frames(payload: AudioBuffer, crossfade_sec: float) -> np.ndarray:
+    overlap = min(payload.frame_count // 2, max(1, round(crossfade_sec * payload.sample_rate)))
+    output = payload.frames.copy()
+    for start in range(0, overlap, BLOCK):
+        end = min(overlap, start + BLOCK)
+        blend = np.arange(start + 1, end + 1)[:, None] / (overlap + 1)
+        a, b = payload.frames[start:end], payload.frames[-overlap:][start:end]
+        output[start:end] = a * (1 - blend) + b * blend
+        output[-overlap:][start:end] = b * (1 - blend) + a * blend
+    return output
 
 
-def _trim_silence_frames(payload: WavPayload, threshold: float) -> bytes:
-    _require_pcm16(payload, "Silence Cleaner")
-    samples = _samples_from_frames(payload.frames)
-    channels = payload.channels
-    total_frames = len(samples) // channels
-    limit = max(0, min(32767, round(32767 * threshold)))
+def _payload_with_frames(payload: AudioBuffer, frames: np.ndarray) -> AudioBuffer:
+    return replace(payload, frames=frames)
 
-    first = None
-    for frame in range(total_frames):
-        start = frame * channels
-        if max(abs(samples[start + channel]) for channel in range(channels)) > limit:
-            first = frame
-            break
+
+def _mono_safe_frames(payload: AudioBuffer) -> np.ndarray:
+    return np.broadcast_to(channel_map(payload.frames, 1), payload.frames.shape)
+
+
+def _texture_flatten_frames(payload: AudioBuffer) -> np.ndarray:
+    output = payload.frames.copy()
+    for start in range(0, len(output), BLOCK):
+        chunk = output[start : start + BLOCK]
+        excess = np.maximum(0, np.abs(chunk) - 0.28)
+        chunk -= np.copysign(excess * 0.76, chunk)
+    return _normalize_frames(replace(payload, frames=output), 0.72)
+
+
+def _tail_extend_frames(payload: AudioBuffer, extension_sec: float) -> np.ndarray:
+    extension = max(1, round(extension_sec * payload.sample_rate))
+    n = payload.frame_count
+    check_size(n + extension, payload.channels)
+    tail_length = max(1, round(min(1.5, max(0.08, extension_sec * 0.5)) * payload.sample_rate))
+    tail = payload.frames[-tail_length:]
+    output = np.empty((n + extension, payload.channels))
+    output[:n] = payload.frames
+    for start in range(0, extension, BLOCK):
+        index = np.arange(start, min(extension, start + BLOCK))
+        gain = np.exp(-3.2 * index / max(1, extension - 1))
+        output[n + start : n + start + len(index)] = tail[index % len(tail)] * gain[:, None]
+    return output
+
+
+def _trim_silence_frames(payload: AudioBuffer, threshold: float) -> np.ndarray:
+    first = last = None
+    for start in range(0, payload.frame_count, BLOCK):
+        active = np.flatnonzero(
+            (np.abs(payload.frames[start : start + BLOCK]) >= threshold).any(axis=1)
+        )
+        if len(active):
+            if first is None:
+                first = start + active[0]
+            last = start + active[-1]
     if first is None:
         return payload.frames
-
-    last = first
-    for frame in range(total_frames - 1, first - 1, -1):
-        start = frame * channels
-        if max(abs(samples[start + channel]) for channel in range(channels)) > limit:
-            last = frame
-            break
-
     pad = round(0.025 * payload.sample_rate)
-    first = max(0, first - pad)
-    last = min(total_frames - 1, last + pad)
-    return payload.frames[first * payload.frame_width : (last + 1) * payload.frame_width]
+    return payload.frames[max(0, first - pad) : last + 1 + pad]
 
 
-def _region_frames_or_center(payload: WavPayload, request: AudioToolRequest, default_sec: float = 0.3) -> tuple[bytes, float, float, float]:
+def _region_frames_or_center(
+    payload: AudioBuffer, request: AudioToolRequest, default_sec: float = 0.3
+) -> tuple[np.ndarray, float, float, float]:
     if request.start_sec is not None and request.end_sec is not None:
         minimum_span = 1.0 / payload.sample_rate
         latest_start = max(0.0, payload.duration - minimum_span)
@@ -470,67 +344,46 @@ def _region_frames_or_center(payload: WavPayload, request: AudioToolRequest, def
     return frames, duration, start, end
 
 
-def _spectral_freeze_frames(payload: WavPayload, request: AudioToolRequest) -> tuple[bytes, float, dict[str, Any]]:
-    _require_pcm16(payload, "Spectral Freeze")
+def _spectral_freeze_frames(
+    payload: AudioBuffer, request: AudioToolRequest
+) -> tuple[np.ndarray, float, dict[str, Any]]:
     region_frames, region_duration, start, end = _region_frames_or_center(payload, request)
-    if not region_frames:
-        return payload.frames, payload.duration, {}
-    target_frames = max(1, round(request.freeze_duration_sec * payload.sample_rate))
-    source_frame_count = max(1, len(region_frames) // payload.frame_width)
-    fade_frames = min(target_frames // 3, max(1, round(0.08 * payload.sample_rate)))
-    output = bytearray()
-    for frame in range(target_frames):
-        source_frame = frame % source_frame_count
-        start_byte = source_frame * payload.frame_width
-        chunk = region_frames[start_byte : start_byte + payload.frame_width]
-        if payload.sample_width == 2 and (frame < fade_frames or frame >= target_frames - fade_frames):
-            chunk_samples = _samples_from_frames(chunk)
-            fade = 1.0
-            if frame < fade_frames:
-                fade = min(fade, frame / float(fade_frames))
-            if frame >= target_frames - fade_frames:
-                fade = min(fade, (target_frames - frame - 1) / float(fade_frames))
-            chunk = _frames_from_samples(array("h", (_clip_sample(sample * fade) for sample in chunk_samples)))
-        output.extend(chunk)
-    return bytes(output), target_frames / float(payload.sample_rate), {
-        "freeze_source_start_sec": start,
-        "freeze_source_end_sec": end,
-        "freeze_source_duration": region_duration,
-    }
+    count = max(1, round(request.freeze_duration_sec * payload.sample_rate))
+    check_size(count, payload.channels)
+    if request.operation == "region_hold":
+        output = np.empty((count, payload.channels))
+        for i in range(0, count, BLOCK):
+            output[i : i + BLOCK] = region_frames[
+                np.arange(i, min(count, i + BLOCK)) % len(region_frames)
+            ]
+    else:
+        output = spectral_freeze(region_frames, payload.sample_rate, count)
+    fade = min(count // 3, max(1, round(0.08 * payload.sample_rate)))
+    if fade:
+        ramp = np.arange(fade)[:, None] / fade
+        output[:fade] *= ramp
+        output[-fade:] *= ramp[::-1]
+    return (
+        output,
+        count / payload.sample_rate,
+        {
+            "freeze_source_start_sec": start,
+            "freeze_source_end_sec": end,
+            "freeze_source_duration": region_duration,
+        },
+    )
 
 
-def _onset_regions(payload: WavPayload, threshold: float, max_regions: int = 16) -> list[tuple[float, float]]:
-    _require_pcm16(payload, "Onset Splitter")
-    samples = _samples_from_frames(payload.frames)
-    channels = payload.channels
+def _onset_regions(
+    payload: AudioBuffer, threshold: float, max_regions: int = 16
+) -> list[tuple[float, float]]:
     window = max(64, round(0.012 * payload.sample_rate))
     hop = max(32, window // 2)
-    starts = range(0, max(1, payload.frame_count - window + 1), hop)
+    starts = range(0, payload.frame_count, hop)
     energies: list[tuple[int, float]] = []
-    previous_start = 0
-    previous_end = min(payload.frame_count, window)
-    square_total = sum(
-        samples[index] * samples[index]
-        for index in range(previous_end * channels)
-    )
     for frame in starts:
-        end = min(payload.frame_count, frame + window)
-        if frame != previous_start:
-            for sample_frame in range(previous_start, frame):
-                offset = sample_frame * channels
-                for channel in range(channels):
-                    sample = samples[offset + channel]
-                    square_total -= sample * sample
-            for sample_frame in range(previous_end, end):
-                offset = sample_frame * channels
-                for channel in range(channels):
-                    sample = samples[offset + channel]
-                    square_total += sample * sample
-        count = max(1, (end - frame) * channels)
-        rms = math.sqrt(max(0.0, square_total) / count) / 32768.0
-        energies.append((frame, rms))
-        previous_start = frame
-        previous_end = end
+        chunk = payload.frames[frame : frame + window]
+        energies.append((frame, math.sqrt(np.mean(chunk * chunk))))
     peak = max((energy for _, energy in energies), default=0)
     if peak <= 0:
         return []
@@ -541,8 +394,11 @@ def _onset_regions(payload: WavPayload, threshold: float, max_regions: int = 16)
     regions: list[tuple[float, float]] = []
     last_start = -min_gap
     was_low = True
+    previous = 0.0
     for frame, energy in energies:
-        if energy >= gate and was_low and frame - last_start >= min_gap:
+        attack = energy > previous * 1.6
+        previous = energy
+        if energy >= gate and (was_low or attack) and frame - last_start >= min_gap:
             start_frame = max(0, frame - pre)
             end_frame = min(payload.frame_count, frame + post)
             regions.append((start_frame / payload.sample_rate, end_frame / payload.sample_rate))
@@ -679,6 +535,7 @@ def _write_tool_metadata(
         status="done",
         extra={
             "germinator_mode": LINEAGE_OPERATION_NAMES.get(request.operation, request.operation),
+            "audio_io": operation_params["audio_io"],
             "tool_operation": request.operation,
             "notes": request.notes if request.notes is not None else source_metadata.get("notes"),
         },
@@ -742,7 +599,7 @@ def _process_metadata_request(
         seed = -1
     return GenerateRequest(
         provider="mock",
-        model="rubberband",
+        model=operation_params["engine"],
         prompt=str(source_metadata.get("prompt") or "Time/pitch processed source"),
         negative_prompt=str(source_metadata.get("negative_prompt") or ""),
         duration=duration,
@@ -902,8 +759,9 @@ def process_audio(request: AudioProcessRequest) -> GenerationResult:
         raise
     source_metadata = _read_metadata(request.metadata_path)
     payload = _read_wav(source_audio)
-    binary = _rubberband_binary()
-    if not binary:
+    binary = _rubberband_binary() if request.engine != "builtin" else None
+    engine = "rubberband" if binary else "builtin"
+    if not binary and request.engine == "rubberband":
         raise HTTPException(
             status_code=422,
             detail="Rubber Band is not installed. Install the `rubberband` or `rubberband-r3` command-line tool to use time-stretch/pitch-shift processing.",
@@ -924,61 +782,67 @@ def process_audio(request: AudioProcessRequest) -> GenerationResult:
             status_code=422,
             detail="Time-stretched output would exceed the 380-second limit.",
         )
+    processed = None
+    if not binary:
+        processed = time_pitch(
+            payload.frames, payload.sample_rate, max(1, round(payload.frame_count * ratio)),
+            request.pitch_semitones, request.quality,
+        )
     job_id = storage.new_job("audio-time-pitch", request.model_dump())
     audio_path, metadata_path = _process_target_paths(request, job_id)
     audio_path.parent.mkdir(parents=True, exist_ok=True)
-    command = _rubberband_command(binary, request, source_audio, audio_path, ratio)
     try:
-        # Fixed Rubber Band executable, numeric flags, and storage-confined paths; no shell is used.
-        subprocess.run(command, check=True, capture_output=True, text=True, timeout=settings.provider_timeout_seconds, stdin=subprocess.DEVNULL)  # nosemgrep: python.django.security.injection.command.subprocess-injection.subprocess-injection
+        if binary:
+            command = _rubberband_command(binary, request, source_audio, audio_path, ratio)
+            # Fixed Rubber Band executable, numeric flags, and storage-confined paths; no shell is used.
+            subprocess.run(command, check=True, capture_output=True, text=True, timeout=settings.provider_timeout_seconds, stdin=subprocess.DEVNULL)  # nosemgrep: python.django.security.injection.command.subprocess-injection.subprocess-injection
+        else:
+            write_wav(audio_path, processed, payload.sample_rate, "FLOAT")
     except subprocess.TimeoutExpired as exc:
-        audio_path.unlink(missing_ok=True)
-        metadata_path.unlink(missing_ok=True)
+        storage.discard_uncommitted([(audio_path, metadata_path)])
         storage.record_result(
             GenerationResult(
                 job_id=job_id,
                 status="error",
                 error="Rubber Band processing timed out.",
                 provider="local",
-                model="rubberband",
+                model=engine,
                 mode="audio-time-pitch",
             )
         )
         raise HTTPException(status_code=504, detail="Rubber Band processing timed out.") from exc
     except subprocess.CalledProcessError as exc:
-        audio_path.unlink(missing_ok=True)
-        metadata_path.unlink(missing_ok=True)
+        storage.discard_uncommitted([(audio_path, metadata_path)])
         storage.record_result(
             GenerationResult(
                 job_id=job_id,
                 status="error",
                 error="Rubber Band processing failed.",
                 provider="local",
-                model="rubberband",
+                model=engine,
                 mode="audio-time-pitch",
             )
         )
         raise HTTPException(status_code=422, detail="Rubber Band processing failed.") from exc
-    except OSError as exc:
-        audio_path.unlink(missing_ok=True)
-        metadata_path.unlink(missing_ok=True)
+    except (OSError, ValueError, RuntimeError) as exc:
+        storage.discard_uncommitted([(audio_path, metadata_path)])
         storage.record_result(
             GenerationResult(
                 job_id=job_id,
                 status="error",
-                error=f"Rubber Band could not start: {exc}",
+                error=f"Time/pitch processing failed: {exc}",
                 provider="local",
-                model="rubberband",
+                model=engine,
                 mode="audio-time-pitch",
             )
         )
-        raise HTTPException(status_code=422, detail="Rubber Band could not start.") from exc
+        raise HTTPException(status_code=422, detail="Time/pitch processing failed.") from exc
     try:
         output_payload = _read_wav(audio_path)
         operation_params = {
             "operation": "time_pitch_process",
-            "engine": "rubberband",
-            "binary": Path(binary).name,
+            "engine": engine,
+            "binary": Path(binary).name if binary else None,
             "quality": request.quality,
             "pitch_semitones": request.pitch_semitones,
             "stretch_ratio": ratio,
@@ -999,28 +863,29 @@ def process_audio(request: AudioProcessRequest) -> GenerationResult:
             request=metadata_request,
             mode="audio-time-pitch",
             provider="local",
-            model="rubberband",
+            model=engine,
             seed=metadata_request.seed,
             output_audio_path=audio_path,
             sample_rate=output_payload.sample_rate,
             status="done",
             extra={
                 "germinator_mode": "time_pitch",
+                "audio_io": {"source": payload.source.manifest(), "output": output_payload.source.manifest(),
+                             "operation": engine},
                 "tool_operation": "time_pitch_process",
                 "source_type": "time_pitch",
                 "time_pitch": operation_params,
             },
         )
     except Exception as exc:
-        audio_path.unlink(missing_ok=True)
-        metadata_path.unlink(missing_ok=True)
+        storage.discard_uncommitted([(audio_path, metadata_path)])
         storage.record_result(
             GenerationResult(
                 job_id=job_id,
                 status="error",
                 error=str(exc),
                 provider="local",
-                model="rubberband",
+                model=engine,
                 mode="audio-time-pitch",
             )
         )
@@ -1033,7 +898,7 @@ def process_audio(request: AudioProcessRequest) -> GenerationResult:
         duration=output_payload.duration,
         sample_rate=output_payload.sample_rate,
         provider="local",
-        model="rubberband",
+        model=engine,
         mode="audio-time-pitch",
     )
     storage.record_result(result)
@@ -1045,7 +910,13 @@ def operate_audio(request: AudioToolRequest) -> GenerationResult:
     source_audio = _resolve_output_audio(request.input_audio_path)
     source_metadata = _read_metadata(request.metadata_path)
 
+    if request.operation != "convert" and (request.output_sample_rate or request.output_channels):
+        raise HTTPException(422, "Use convert to change sample rate or channels")
+    if request.operation in {"metadata", "duplicate"} and request.output_subtype:
+        raise HTTPException(422, "Use convert to change WAV encoding")
     if request.operation == "metadata":
+        if storage.retained_group(source_audio):
+            raise HTTPException(409, "Make an independent copy before editing a retained render.")
         job_id = storage.new_job("audio-metadata", request.model_dump())
         try:
             metadata_path = _update_existing_metadata(
@@ -1079,8 +950,15 @@ def operate_audio(request: AudioToolRequest) -> GenerationResult:
 
     payload = _read_wav(source_audio)
 
-    outputs: list[tuple[bytes, float, dict[str, Any] | None, dict[str, Any]]] = []
-    if request.operation == "extract_region":
+    outputs: list[tuple[np.ndarray, float, dict[str, Any] | None, dict[str, Any]]] = []
+    if request.operation == "convert":
+        rate = request.output_sample_rate or payload.sample_rate
+        channels = request.output_channels or payload.channels
+        frames = channel_map(payload.frames, channels)
+        frames = resample(frames, payload.sample_rate, rate)
+        payload = replace(payload, frames=frames, sample_rate=rate)
+        outputs.append((frames, payload.duration, None, {}))
+    elif request.operation == "extract_region":
         if request.start_sec is None or request.end_sec is None:
             raise HTTPException(status_code=422, detail="extract_region requires start_sec and end_sec.")
         frames, duration = _slice_frames(payload, request.start_sec, request.end_sec)
@@ -1116,16 +994,38 @@ def operate_audio(request: AudioToolRequest) -> GenerationResult:
                 frames, duration = _slice_frames(payload, start, end)
                 region = {"purpose": "slice", "start_sec": round(start, 3), "end_sec": round(end, 3)}
                 outputs.append((frames, duration, region, {"slice_index": index + 1, "slice_count": request.slice_count, "start_sec": start, "end_sec": end}))
-    elif request.operation in {"normalize", "loudness_match"}:
+    elif request.operation == "normalize":
         outputs.append((_normalize_frames(payload), payload.duration, None, {"target_peak": 0.98}))
-    elif request.operation == "seam_healer":
-        healed = _crossfade_loop_frames(payload, request.crossfade_sec)
-        healed_payload = _payload_with_frames(payload, healed)
-        outputs.append((_fade_frames(healed_payload, request.fade_in_sec, request.fade_out_sec), healed_payload.duration, None, {"crossfade_sec": request.crossfade_sec, "fade_in_sec": request.fade_in_sec, "fade_out_sec": request.fade_out_sec}))
-    elif request.operation == "loop_doctor":
-        repaired = _crossfade_loop_frames(payload, request.crossfade_sec)
-        repaired_payload = _payload_with_frames(payload, repaired)
-        outputs.append((_fade_frames(repaired_payload, request.fade_in_sec, request.fade_out_sec), repaired_payload.duration, None, {"crossfade_sec": request.crossfade_sec, "fade_in_sec": request.fade_in_sec, "fade_out_sec": request.fade_out_sec, "loop_repair": True}))
+    elif request.operation == "loudness_match":
+        power = 0.0
+        for i in range(0, payload.frame_count, BLOCK):
+            block = payload.frames[i : i + BLOCK]
+            power += float(np.sum(block * block))
+        rms = math.sqrt(power / payload.frames.size)
+        peak = peak_level(payload.frames)
+        gain = min(10 ** (request.target_rms_db / 20) / rms, 0.98 / peak) if rms else 1
+        outputs.append((payload.frames * gain, payload.duration, None, {
+            "target_rms_db": request.target_rms_db, "gain": gain, "peak_limit": 0.98,
+        }))
+    elif request.operation in {"seam_healer", "loop_doctor"}:
+        frames, _, start, _ = _region_frames_or_center(payload, request, payload.duration)
+        mode = request.loop_mode if request.operation == "loop_doctor" else "seam"
+        repaired, params = repair_loop(
+            frames, payload.sample_rate, request.crossfade_sec, mode, request.variation_strength
+        )
+        offset = math.floor(start * payload.sample_rate)
+        params["start_frame"] += offset
+        params["end_frame"] += offset
+        region = {"purpose": request.operation,
+                  "start_sec": params["start_frame"] / payload.sample_rate,
+                  "end_sec": params["end_frame"] / payload.sample_rate}
+        fade_in = request.fade_in_sec if "fade_in_sec" in request.model_fields_set else 0
+        fade_out = request.fade_out_sec if "fade_out_sec" in request.model_fields_set else 0
+        if fade_in or fade_out:
+            repaired = _fade_frames(_payload_with_frames(payload, repaired), fade_in, fade_out)
+        params.update(crossfade_sec=request.crossfade_sec, variation_strength=request.variation_strength,
+                      fade_in_sec=fade_in, fade_out_sec=fade_out)
+        outputs.append((repaired, len(repaired) / payload.sample_rate, region, params))
     elif request.operation == "tail_extender":
         if payload.duration + request.tail_extension_sec > 380.0:
             raise HTTPException(
@@ -1133,20 +1033,20 @@ def operate_audio(request: AudioToolRequest) -> GenerationResult:
                 detail="Tail-extended output would exceed the 380-second limit.",
             )
         frames = _tail_extend_frames(payload, request.tail_extension_sec)
-        duration = len(frames) // payload.frame_width / float(payload.sample_rate)
+        duration = len(frames) / float(payload.sample_rate)
         outputs.append((frames, duration, None, {"tail_extension_sec": request.tail_extension_sec}))
     elif request.operation == "texture_flatten":
         outputs.append((_texture_flatten_frames(payload), payload.duration, None, {"compression": "soft", "target_peak": 0.72}))
     elif request.operation == "silence_cleaner":
         frames = _trim_silence_frames(payload, request.silence_threshold)
-        duration = len(frames) // payload.frame_width / float(payload.sample_rate)
+        duration = len(frames) / float(payload.sample_rate)
         outputs.append((frames, duration, None, {"silence_threshold": request.silence_threshold}))
-    elif request.operation == "spectral_freeze":
+    elif request.operation in {"spectral_freeze", "region_hold"}:
         frames, duration, params = _spectral_freeze_frames(payload, request)
         region = {
             "purpose": "texture",
             "region_type": "texture",
-            "intent": "spectral freeze",
+            "intent": request.operation.replace("_", " "),
             "start_sec": round(params.get("freeze_source_start_sec", request.start_sec or 0), 3),
             "end_sec": round(params.get("freeze_source_end_sec", request.end_sec or min(payload.duration, 0.3)), 3),
         }
@@ -1158,7 +1058,7 @@ def operate_audio(request: AudioToolRequest) -> GenerationResult:
             region = {"purpose": "onset", "region_type": "accent", "intent": "split onset", "start_sec": round(start, 3), "end_sec": round(end, 3)}
             outputs.append((frames, duration, region, {"slice_index": index, "slice_count": len(regions), "start_sec": start, "end_sec": end, "onset_threshold": request.onset_threshold}))
     elif request.operation == "phase_mono_check":
-        outputs.append((_mono_safe_frames(payload), payload.duration, None, {"mono_safe": True}))
+        outputs.append((_mono_safe_frames(payload), payload.duration, None, levels(payload.frames)))
     elif request.operation == "stem_extract_prep":
         frames = _trim_silence_frames(payload, request.silence_threshold)
         work_payload = _payload_with_frames(payload, frames)
@@ -1167,27 +1067,30 @@ def operate_audio(request: AudioToolRequest) -> GenerationResult:
         frames = _normalize_frames(work_payload)
         work_payload = _payload_with_frames(payload, frames)
         frames = _fade_frames(work_payload, request.fade_in_sec, request.fade_out_sec)
-        duration = len(frames) // payload.frame_width / float(payload.sample_rate)
+        duration = len(frames) / float(payload.sample_rate)
         outputs.append((frames, duration, None, {"stem_extract_prep": True, "silence_threshold": request.silence_threshold, "fade_in_sec": request.fade_in_sec, "fade_out_sec": request.fade_out_sec}))
     elif request.operation == "fade":
         outputs.append((_fade_frames(payload, request.fade_in_sec, request.fade_out_sec), payload.duration, None, {"fade_in_sec": request.fade_in_sec, "fade_out_sec": request.fade_out_sec}))
     elif request.operation == "crossfade_loop":
         outputs.append((_crossfade_loop_frames(payload, request.crossfade_sec), payload.duration, None, {"crossfade_sec": request.crossfade_sec}))
     elif request.operation == "reverse":
-        outputs.append((_reverse_frames(payload), payload.duration, None, {}))
+        outputs.append((payload.frames[::-1], payload.duration, None, {}))
     elif request.operation == "duplicate":
         outputs.append((payload.frames, payload.duration, None, {}))
 
+    if not outputs and request.operation == "onset_splitter":
+        raise HTTPException(status_code=422, detail="No audible onset found in this source.")
     if not outputs:
         raise HTTPException(status_code=422, detail=f"Unsupported audio tool operation: {request.operation}")
 
     for frames, duration, _, _ in outputs:
-        if not frames or duration <= 0:
+        if len(frames) == 0 or duration <= 0:
             raise HTTPException(status_code=422, detail="Audio tool produced an empty output.")
         if duration > 380.0:
             raise HTTPException(status_code=422, detail="Audio tool output exceeds 380 seconds.")
 
     job_id = storage.new_job("audio-tool", request.model_dump())
+    request = request.model_copy(update={"job_id": job_id})
     paths = _target_paths(request, job_id, len(outputs))
     audio_files: list[str] = []
     metadata_files: list[str] = []
@@ -1198,11 +1101,27 @@ def operate_audio(request: AudioToolRequest) -> GenerationResult:
         ) in enumerate(zip(outputs, paths, strict=True), start=1):
             if request.operation == "duplicate":
                 shutil.copyfile(source_audio, audio_path)
+                with audio_path.open("rb") as copied:
+                    if hashlib.file_digest(copied, "sha256").hexdigest() != payload.source.sha256:
+                        raise HTTPException(409, "Source changed during duplication")
                 rendered_duration = output_duration
+                output = payload.source.manifest()
             else:
-                frame_count = _write_wav(audio_path, payload, frames)
-                rendered_duration = frame_count / float(payload.sample_rate)
-            params = {"operation": request.operation, **operation_params}
+                subtype = request.output_subtype or payload.source.subtype
+                output = write_wav(audio_path, frames, payload.sample_rate, subtype,
+                                   dither=reducing_depth(payload.source.subtype, subtype))
+                rendered_duration = len(frames) / payload.sample_rate
+            mapping = "preserve"
+            if payload.channels != payload.source.channels:
+                mapping = "mean" if payload.channels == 1 else "duplicate_mono"
+            elif request.operation in {"phase_mono_check", "stem_extract_prep"}:
+                mapping = "mean_to_all"
+            audio_io = {
+                "source": payload.source.manifest(), "output": output,
+                "resampler": RESAMPLER if payload.sample_rate != payload.source.sample_rate else None,
+                "channel_map": mapping, "operation": request.operation,
+            }
+            params = {"operation": request.operation, **operation_params, "audio_io": audio_io}
             if len(outputs) > 1:
                 params.setdefault("slice_index", index)
                 params.setdefault("slice_count", len(outputs))
@@ -1220,9 +1139,7 @@ def operate_audio(request: AudioToolRequest) -> GenerationResult:
             audio_files.append(storage.relative_path(audio_path))
             metadata_files.append(storage.relative_path(metadata_path))
     except Exception as exc:
-        for audio_path, metadata_path in paths:
-            audio_path.unlink(missing_ok=True)
-            metadata_path.unlink(missing_ok=True)
+        storage.discard_uncommitted(paths)
         storage.record_result(
             GenerationResult(
                 job_id=job_id,

@@ -29,7 +29,7 @@ against the design receipt before exposing a local path.
 ## Room processing
 
 Install the optional `germ[room]` extra in an isolated host environment.
-It pins pyroomacoustics 0.10.0; ordinary GERM startup and oscillators do not import
+It pins pyroomacoustics 0.10.1; ordinary GERM startup and oscillators do not import
 or require it. The existing [owner-invoked processing adapter](processing-adapter.md)
 now admits MASA 0.2.0 `matter.derive` with engine `germ:pyroomacoustics`.
 Use the Phase 8 MASA validator, which adds generic derivation to processing
@@ -62,7 +62,7 @@ new representation/sound identity, `masa:derived-from` relation and operation
 receipt. The CLI does not automatically ingest this descendant into Petri or
 Akousmata. Its output MASA record is the lineage-bearing retained result.
 
-The source must be mono PCM16, 16/44.1/48/96 kHz, at most 30 s / 12 MiB.
+The source must be a mono [PCM or floating-point WAV](audio-interchange.md), 16/44.1/48/96 kHz, at most 30 s / 12 MiB.
 Shoebox dimensions are 1–30 m; points are interior and separated by at least
 0.1 m. Uniform wall energy absorption is 0.05–1 and image order 0–8. One
 omnidirectional source and receiver are supported. Sound speed is fixed at

@@ -11,7 +11,9 @@ router = APIRouter()
 
 @router.get("/health", response_model=HealthResponse)
 def health() -> HealthResponse:
+    from akousma.resource_admission import admission_status
     return HealthResponse(
+        admission=admission_status(),
         status="ok",
         server=settings.server_name,
         active_provider=registry.active_provider_id,

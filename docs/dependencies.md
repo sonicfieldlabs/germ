@@ -1,14 +1,18 @@
 # Runtime dependencies
 
-GERM requires `akousma>=0.11.2` and `akouo-contract>=0.13.2`. Its optional spectral
-extra requires `akousmata>=0.10.3` on Python >=3.11. These are the versions Oída and
-Khipu use, so a sound GERM keeps is written by the same store library that reads it. Retained covenant policy and
-checked object resolution are supplied by those declared dependencies.
+GERM requires `akousma>=0.11.3` and `akouo-contract>=0.13.2`. Its optional
+spectral extra requires `akousmata>=0.10.4` on Python >=3.11. These packages
+supply retained covenant policy and checked object resolution. Verify the
+versions installed by each owner before assuming cross-owner parity.
 
-`uv.lock` selects the canonical wheels under `vendor/`. `SHA256SUMS` and
-`compatibility.json` record their hashes and source baselines. Verify the bytes
-before installation. A minimum version is not evidence that an artifact contains
-later source fixes; changed owners require rebuilt artifacts and fresh checks.
+`uv.lock` selects the three wheels under `vendor/`. Run
+`python3 scripts/verify_vendor.py` with Python 3.11+ before installation.
+The check compares the wheel bytes, internal metadata, both vendor manifests,
+project paths and lock entries. A successful lock resolution alone can miss a
+replacement wheel with the same version and filename.
+
+See the [baseline procedure](baseline.md) for clean installation and the
+[build notes](../vendor/NOTICE.md) for the source state of each wheel.
 
 Object reads pass the record's content hash to the shared resolver. External file
 references remain governed by GERM's host policy. Check separate and composed
@@ -20,7 +24,16 @@ The optional Python provider selects Stable Audio 3 at immutable upstream commit
 entry must agree. `scripts/audit_dependencies.py` audits registry transitive
 dependencies and separately records the unindexed Git source review.
 
-Optional Torch exceptions in `advisory-exceptions.json` expire automatically.
-They do not establish model or accelerator qualification, fix a vulnerability,
-or admit untrusted model artifacts. Re-review before enabling those runtimes or
-changing their dependency pair, source identity or trust boundary.
+## Optional Python provider
+
+The pinned upstream package requires Torch and Torchaudio 2.7.1. GERM
+explicitly overrides them with Torch 2.13.0 and Torchaudio 2.11.0, alongside
+TorchCodec 0.17.0. A locked install resolves those overrides. In this extra,
+`uv pip check` still reports both upstream requirement conflicts. The base,
+development, spectral and room installs do not need these overrides.
+
+The optional native smoke check covers SDK import and a synthetic CPU audio
+round trip. Qualify model loading, inference and the selected accelerator
+separately before relying on this combination. Review the source and runtime
+again when changing the override pair. Dependency advisory checks and
+override compatibility are separate checks.

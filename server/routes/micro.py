@@ -11,7 +11,8 @@ from fastapi import APIRouter, HTTPException
 
 from server.identity import LEGACY_ENGINE_NAME, PRODUCT_NAME, SOUND_MATTER_CONCEPT, SOUND_MATTER_SCALES
 from server.registry import storage
-from server.routes.control import _analyze_features, _read_pcm16_wav, _resolve_output_wav
+from server.measurements import cached, levels
+from server.routes.control import _analyze_features, _read_analysis_wav, _resolve_output_wav
 from server.schemas import (
     ControlAudioAnalysisRequest,
     ControlFeatureSummary,
@@ -45,7 +46,7 @@ MAX_BIOME_COUNT = 128
 MAX_BIOME_STATE_BYTES = 1_000_000
 _MATTER_PROFILE_ANALYSIS_CACHE_LOCK = Lock()
 _MATTER_PROFILE_ANALYSIS_CACHE: OrderedDict[
-    tuple[str, int, int, float, float, tuple[str, ...]],
+    tuple[str, float, float, tuple[str, ...]],
     tuple[dict[str, list[dict[str, float]]], list[ControlFeatureSummary]],
 ] = OrderedDict()
 
@@ -285,18 +286,15 @@ def list_matter_profiles(limit: int = 100) -> dict[str, Any]:
 
 def _cached_matter_analysis(
     *,
-    source_path: Path,
+    source_sha256: str,
     samples,
     channels: int,
     sample_rate: int,
     frame_count: int,
     request: ControlAudioAnalysisRequest,
 ) -> tuple[dict[str, list[dict[str, float]]], list[ControlFeatureSummary]]:
-    stat = source_path.stat()
     key = (
-        source_path.resolve().as_posix(),
-        stat.st_mtime_ns,
-        stat.st_size,
+        source_sha256,
         request.window_ms,
         request.hop_ms,
         tuple(request.features),
@@ -337,7 +335,9 @@ def _cached_matter_analysis(
 @router.post("/matter-profile", response_model=MicroMatterProfileResult)
 def create_matter_profile(request: MicroMatterRequest) -> MicroMatterProfileResult:
     source_path = _resolve_output_wav(request.input_audio_path)
-    samples, channels, sample_rate, frame_count = _read_pcm16_wav(source_path)
+    audio = _read_analysis_wav(source_path)
+    samples, channels = audio.frames, audio.channels
+    sample_rate, frame_count = audio.sample_rate, audio.frame_count
     duration = frame_count / float(sample_rate)
     analysis_request = ControlAudioAnalysisRequest(
         input_audio_path=request.input_audio_path,
@@ -352,7 +352,7 @@ def create_matter_profile(request: MicroMatterRequest) -> MicroMatterProfileResu
         lineage=request.lineage,
     )
     feature_points, summaries = _cached_matter_analysis(
-        source_path=source_path,
+        source_sha256=audio.source.sha256,
         samples=samples,
         channels=channels,
         sample_rate=sample_rate,
@@ -364,6 +364,7 @@ def create_matter_profile(request: MicroMatterRequest) -> MicroMatterProfileResu
     micro_dir = storage.settings.output_root / "micro"
     profile_path = micro_dir / f"{base}_{profile_id}.json"
     descriptors = _micro_descriptors(summaries=summaries, duration=duration)
+    descriptors["levels"] = cached((audio.source.sha256,"levels"),lambda: levels(samples))
     suggestions = _module_suggestions(descriptors)
     parent_paths = [request.metadata_path] if request.metadata_path else []
     artifact = {
@@ -376,6 +377,7 @@ def create_matter_profile(request: MicroMatterRequest) -> MicroMatterProfileResu
         "id": profile_id,
         "created_at": utc_now_iso(),
         "module": request.module,
+        "audio_io": {"source": audio.source.manifest()},
         "input_audio_path": storage.relative_path(source_path),
         "metadata_path": request.metadata_path,
         "source_id": request.source_id,

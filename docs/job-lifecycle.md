@@ -1,13 +1,13 @@
-# Generation lifecycle (G5)
+# Generation lifecycle
 
 GERM uses one bounded JobRunner for queued and synchronous provider calls, including
-G1 linked generation. There is no second scheduler, model loader or MLX executor.
+linked generation. There is no second scheduler, model loader or MLX executor.
 At most `job_workers` calls execute concurrently; admission capacity is eight times
 that count, including running and queued work. Saturated requests receive HTTP 429;
 closed admission receives 503. Existing provider-specific locks and timeouts still apply.
 
 Use `/jobs/submit` for a job ID immediately. Its request accepts the existing generation
-fields, including G6/G4 plan handoffs. At worker dispatch, derivations recheck current
+fields, including derivation handoffs. At worker dispatch, derivations recheck current
 source fingerprints, parent identity, declared permissions and the host parameter
 policy. A record changed while queued is rejected before the provider starts.
 Synchronous calls wait for the same runner and keep their existing response shape.
@@ -32,6 +32,23 @@ handles its configured timeout. These controls were exercised with real isolated
 Python subprocesses, not loaded model weights. Other providers remain cooperative:
 requesting cancellation does not guarantee interruption of a blocked native call or
 reversal of a request already accepted by a remote service.
+
+## Partial batches and restart
+
+Each take commits when its local metadata is atomically published alongside
+its audio. The journal records the expected pair before publication. On
+restart, recovery checks that exact metadata path, its job ID and the audio
+it names. An unconfirmed pair remains flagged for inspection. Recovery
+never reruns a provider. Later failures and cancellation retain committed
+takes, MASA sidecars and any completed memory references. The returned files
+and lifecycle receipt include the retained paths. A partial generation reports
+the committed and requested counts in `metrics.partial_batch`.
+
+Synchronous local results settle directly. A restart preserves a terminal
+result and distinguishes it from an outstanding cancellation request.
+An unfinished dispatch remains interrupted with an uncertain outcome.
+A missing settlement receipt is retried independently of execution.
+The journal usage warning is available in `GET /jobs/status`.
 
 ## Application shutdown and receipts
 
@@ -60,7 +77,7 @@ Generation metadata also records lifecycle state at output commitment; the exist
 MASA Generation receipt carries that state in `germ:lifecycle`. This snapshot is not
 an assertion that subsequent cancellation or receipt persistence had already finished.
 Lifecycle receipts attest to local execution state; their artifact pointers do not
-certify audio integrity or remote cancellation. G3's separately verified output hash
+certify audio integrity or remote cancellation. The separately verified output hash
 and MASA receipt remain the output evidence.
 
 Tests cover queue saturation, slot release, shutdown/restart, escaped worker failures,

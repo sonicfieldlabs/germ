@@ -73,3 +73,32 @@ class LocalOriginAndHeadersMiddleware(BaseHTTPMiddleware):
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(self), geolocation=()")
         return response
+
+
+class BindAuthorization:
+    """Require an operator token for non-loopback HTTP and WebSocket clients."""
+    def __init__(self, app, *, host, allowed_hosts):
+        self.app = app
+        self.external = host.strip("[]").lower() not in LOCAL_ORIGIN_HOSTS | {"::1"}
+        self.allowed_hosts = allowed_hosts
+
+    async def __call__(self, scope, receive, send):
+        import hmac
+        import os
+        from starlette.datastructures import Headers
+
+        if scope["type"] in {"http", "websocket"}:
+            headers = Headers(scope=scope)
+            server = (scope.get("server") or (None,))[0]
+            external = self.external or server not in {None, "testserver", "127.0.0.1", "localhost", "::1"}
+            token = os.getenv("GERM_AUTH_TOKEN", "")
+            denied = external and (not token or not hmac.compare_digest(
+                headers.get("authorization", "").encode(), ("Bearer " + token).encode()))
+            if scope["type"] == "websocket":
+                if denied or not is_allowed_origin(headers.get("origin"), headers.get("host"), self.allowed_hosts):
+                    await send({"type": "websocket.close", "code": 1008})
+                    return
+            elif denied:
+                await PlainTextResponse("Bearer token required", status_code=401)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)

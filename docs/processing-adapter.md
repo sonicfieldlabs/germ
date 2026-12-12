@@ -1,8 +1,8 @@
-# Local granulation execution (unreleased)
+# Local granulation execution
 
 GERM can execute a bounded subset of MASA 0.2.0 `matter.granulate` requests through
 `server.processing_adapter.execute` or its owner CLI. It reuses the dashboard's
-`GermGranularProcessor` and PCM WAV encoder from `audio_engine.js` in an isolated
+Micro v2 kernel from `micro_dsp.js` and WAV encoder from `audio_engine.js` in an isolated
 Node process. MASA supplies the offline request, receipt and record validator;
 GERM performs the DSP. Existing Micro request-building endpoints still describe
 intentions and do not automatically run them.
@@ -12,22 +12,26 @@ intentions and do not automatically run them.
 | Request | Support |
 | --- | --- |
 | Operation | `matter.granulate`; one source representation |
-| Source | Uncompressed 16-bit PCM WAV, mono/stereo, 8–96 kHz, up to 30 s and 12 MiB |
-| Grain duration | Fixed `min == max`, 8–400 ms; source must exceed grain duration plus 50 ms |
+| Source | [PCM or floating-point WAV](audio-interchange.md), mono/stereo, 8–96 kHz, up to 30 s and 12 MiB |
+| Grain duration | Fixed `min == max`, 8–400 ms; source must be at least 50 ms longer than the grain |
 | Envelope | `gaussian` (sigma 0.18 of normalized grain phase) or `triangular` |
-| Emission | `synchronous`, 4–120 grains/s; scheduling is quantized to 128-frame processing blocks |
-| Selection | `random`, using the existing rolling three-second buffer and fixed jitter setting 0.35 |
-| Scatter | Pitch 0–700 cents, pan 0–1; amplitude scatter must be absent or zero |
+| Emission | `synchronous`, 4–120 grains/s, scheduled on individual frames inside each 128-frame block |
+| Selection | `random` in the rolling three-second buffer with lookback 0.06 and jitter 0.35 |
+| Scatter | Pitch 0–700 cents, pan 0–1, amplitude 0–1 (random attenuation) |
 | Output | One `texture`, role `derivative`, PCM WAV at the input rate/channels and exact input frame count |
 | Determinism | `require-seeded` with unsigned 32-bit `extensions["germ:micro"].seed`, or `accept-nondeterministic` (generated seed retained) |
 
-The density × grain-duration budget is at most 40 simultaneous grain durations;
-the existing engine also bounds its active list to 48. Startup may defer emission
-while history fills. Source selection is from recent ring history, not uniformly
-from the complete source. Output ends at the source duration, so remaining grain
-tails are truncated. These are the offline rendering semantics of this adapter.
-PCM export clamps samples to digital full scale and disables dither for seeded
-reruns. The receipt records the actual engine parameters and render quantum.
+The density × grain-duration budget is at most 40 simultaneous grain durations.
+The active list holds up to 48 grains. Before frame zero the adapter primes the
+history with the last three seconds of the source or the full clip if shorter.
+This lets a single grain play even when the clip ends before the next emission.
+Selection favors recent history. Both interpolation samples stay in the valid
+history through the end of the grain. Tails end at the source duration.
+
+The host refuses a non-silent input that produces silent PCM. Export clamps
+samples to full scale with dither disabled. The receipt includes the seed,
+version, parameters, render quantum and the hashes of the host, DSP and encoder.
+A v2 rerun can differ from a v1 render at the same seed.
 
 Variable grain durations, asynchronous/quasi-synchronous emission, `totalGrains`,
 region selection, fragment sets, unsupported envelopes and extra parameter fields
@@ -130,7 +134,7 @@ resource bounds, backend failure, corrupt output, child timeout, active
 cancellation and cancellation before publication. No model listening or physical
 microphone evidence is inferred from these fixtures.
 
-G7 also exposes the same granular DSP through the bounded `synthesis` provider
+GERM also exposes the same granular DSP through the bounded `synthesis` provider
 for application generation/library/lifecycle integration. That path records a
 negotiated generation receipt; it does not accept or replace this owner-only
 MASA processing authority contract. See [synthesis-adapters.md](synthesis-adapters.md).

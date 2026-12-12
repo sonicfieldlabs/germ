@@ -1,32 +1,16 @@
 from __future__ import annotations
 
-import array
 import math
-from functools import lru_cache
+from server.measurements import cached, levels, spectrum
 from itertools import pairwise
 from statistics import median
 from typing import Any
 
+import numpy as np
 
 MIN_MORPHOLOGY_DURATION_SECONDS = 0.05
 SILENCE_RMS_THRESHOLD = 1e-7
 MAX_AMPLITUDE_SAMPLES = 250_000
-
-
-@lru_cache(maxsize=8)
-def _hann_window(fft_size: int) -> tuple[float, ...]:
-    denominator = max(1, fft_size - 1)
-    return tuple(
-        0.5 - (0.5 * math.cos((2.0 * math.pi * offset) / denominator))
-        for offset in range(fft_size)
-    )
-
-
-def _frame_value(samples: array.array, channels: int, frame: int) -> float:
-    index = frame * channels
-    if channels == 1:
-        return samples[index] / 32768.0
-    return ((samples[index] + samples[index + 1]) * 0.5) / 32768.0
 
 
 def _percentiles(values: list[float], *fractions: float) -> tuple[float, ...]:
@@ -39,76 +23,23 @@ def _percentiles(values: list[float], *fractions: float) -> tuple[float, ...]:
     )
 
 
-def _fft(values: list[float]) -> list[complex]:
-    """In-place radix-2 FFT returned as a fresh complex spectrum."""
-
-    size = len(values)
-    data = [complex(value, 0.0) for value in values]
-    index = 0
-    for source in range(1, size):
-        bit = size >> 1
-        while index & bit:
-            index ^= bit
-            bit >>= 1
-        index ^= bit
-        if source < index:
-            data[source], data[index] = data[index], data[source]
-    length = 2
-    while length <= size:
-        angle = -2.0 * math.pi / length
-        step = complex(math.cos(angle), math.sin(angle))
-        half = length // 2
-        for start in range(0, size, length):
-            weight = 1.0 + 0.0j
-            for offset in range(half):
-                left = data[start + offset]
-                right = data[start + offset + half] * weight
-                data[start + offset] = left + right
-                data[start + offset + half] = left - right
-                weight *= step
-        length *= 2
-    return data
-
-
 def _spectral_frame(
-    samples: array.array,
+    samples: np.ndarray,
     *,
-    channels: int,
     frame_count: int,
     sample_rate: int,
     start: int,
     fft_size: int,
 ) -> dict[str, Any] | None:
-    windowed: list[float] = []
-    window = _hann_window(fft_size)
-    for offset, hann in enumerate(window):
-        frame = start + offset
-        value = _frame_value(samples, channels, frame) if frame < frame_count else 0.0
-        windowed.append(value * hann)
-    spectrum = _fft(windowed)
-    magnitudes = [abs(value) for value in spectrum[: fft_size // 2 + 1]]
-    total = sum(magnitudes)
+    hz, magnitudes = spectrum(samples[start:start+fft_size],fft_size,sample_rate)
+    total = float(magnitudes.sum())
     if total <= 1e-12:
         return None
-    bin_hz = sample_rate / fft_size
-    centroid = sum(index * bin_hz * value for index, value in enumerate(magnitudes)) / total
-    bandwidth = math.sqrt(
-        sum((((index * bin_hz) - centroid) ** 2) * value for index, value in enumerate(magnitudes))
-        / total
-    )
-    rolloff_target = total * 0.85
-    cumulative = 0.0
-    rolloff = 0.0
-    for index, value in enumerate(magnitudes):
-        cumulative += value
-        if cumulative >= rolloff_target:
-            rolloff = index * bin_hz
-            break
-    epsilon = 1e-12
-    geometric = math.exp(sum(math.log(value + epsilon) for value in magnitudes) / len(magnitudes))
-    arithmetic = total / len(magnitudes)
-    flatness = geometric / max(arithmetic, epsilon)
-    normalized = [value / total for value in magnitudes]
+    normalized = magnitudes / total
+    centroid = float(hz @ normalized)
+    bandwidth = float(np.sqrt((hz-centroid)**2 @ normalized))
+    rolloff = float(hz[np.searchsorted(normalized.cumsum(), .85)])
+    flatness = float(np.exp(np.log(magnitudes+1e-12).mean()) / max(magnitudes.mean(),1e-12))
     bands = {
         "subBass": (20.0, 80.0),
         "bass": (80.0, 250.0),
@@ -117,12 +48,7 @@ def _spectral_frame(
         "high": (5_000.0, sample_rate / 2.0),
     }
     band_ratios = {
-        name: sum(
-            value
-            for index, value in enumerate(magnitudes)
-            if lower <= index * bin_hz < upper
-        )
-        / total
+        name: float(normalized[(hz>=lower)&(hz<upper)].sum())
         for name, (lower, upper) in bands.items()
     }
     return {
@@ -136,9 +62,8 @@ def _spectral_frame(
 
 
 def _spectral_analysis(
-    samples: array.array,
+    samples: np.ndarray,
     *,
-    channels: int,
     frame_count: int,
     sample_rate: int,
     fft_size: int,
@@ -156,14 +81,13 @@ def _spectral_analysis(
     scalar_names = ("centroidHz", "bandwidthHz", "rolloff85Hz", "flatness")
     scalar_totals = {name: 0.0 for name in scalar_names}
     band_totals: dict[str, float] = {}
-    previous_magnitudes: list[float] | None = None
+    previous_magnitudes: np.ndarray | None = None
     flux_total = 0.0
     flux_count = 0
     valid_frames = 0
     for start in starts:
         frame = _spectral_frame(
             samples,
-            channels=channels,
             frame_count=frame_count,
             sample_rate=sample_rate,
             start=start,
@@ -173,10 +97,7 @@ def _spectral_analysis(
             continue
         magnitudes = frame["normalizedMagnitudes"]
         if previous_magnitudes is not None:
-            flux_total += sum(
-                max(0.0, right - left)
-                for left, right in zip(previous_magnitudes, magnitudes, strict=True)
-            )
+            flux_total += float(np.maximum(0, magnitudes-previous_magnitudes).sum())
             flux_count += 1
         previous_magnitudes = magnitudes
         for name in scalar_names:
@@ -240,9 +161,8 @@ def _temporal_analysis(values: list[float], duration: float, sample_stride: int,
 
 
 def _loopability(
-    samples: array.array,
+    samples: np.ndarray,
     *,
-    channels: int,
     frame_count: int,
     sample_rate: int,
     rms: float,
@@ -250,13 +170,7 @@ def _loopability(
     compare_frames = min(frame_count // 2, max(64, round(sample_rate * 0.02)))
     if compare_frames < 16 or rms <= SILENCE_RMS_THRESHOLD:
         return {"state": "unavailable", "reason": "A non-silent boundary window is required."}
-    seam = sum(
-        abs(
-            _frame_value(samples, channels, index)
-            - _frame_value(samples, channels, frame_count - compare_frames + index)
-        )
-        for index in range(compare_frames)
-    ) / compare_frames
+    seam = float(np.mean(np.abs(samples[:compare_frames] - samples[-compare_frames:])))
     score = max(0.0, min(1.0, 1.0 - (seam / max(2.0 * rms, 1e-9))))
     return {
         "state": "inferred",
@@ -269,23 +183,23 @@ def _loopability(
 
 def analyze_sound_matter(
     *,
-    samples: array.array,
+    samples: np.ndarray,
     channels: int,
     sample_rate: int,
     frame_count: int,
     fft_size: int,
     max_frames: int,
+    digest: str = "",
 ) -> dict[str, Any]:
     duration = frame_count / sample_rate
     sample_stride = max(1, math.ceil(frame_count / MAX_AMPLITUDE_SAMPLES))
-    values = [
-        _frame_value(samples, channels, frame)
-        for frame in range(0, frame_count, sample_stride)
-    ]
-    absolute = [abs(value) for value in values]
-    square_mean = sum(value * value for value in values) / max(1, len(values))
-    rms = math.sqrt(square_mean)
-    peak = max(absolute, default=0.0)
+    sampled = samples[::sample_stride]
+    stats = cached((digest,"levels"),lambda: levels(samples))
+    channel = int(np.argmax(stats["channelRms"]))
+    signal = samples[:, channel]
+    values = signal[::sample_stride].tolist()
+    absolute = np.abs(sampled).ravel().tolist()
+    rms,peak=stats["rms"],stats["peak"]
     p10, p95 = _percentiles(absolute, 0.10, 0.95)
     dynamic_range_db = 20.0 * math.log10(max(p95, 1e-9) / max(p10, 1e-9))
     amplitude = {
@@ -294,14 +208,14 @@ def analyze_sound_matter(
         "rms": rms,
         "peak": peak,
         "crestFactor": peak / max(rms, 1e-12),
-        "dcOffset": sum(values) / max(1, len(values)),
+        **{k:stats[k] for k in ("channelPeak","channelRms","rmsDbfs","dcOffset")},
         "dynamicRangeDb": dynamic_range_db,
     }
     temporal = _temporal_analysis(values, duration, sample_stride, sample_rate)
     warnings: list[str] = []
     if sample_stride > 1:
         warnings.append(
-            f"Amplitude and temporal summaries use a bounded 1:{sample_stride} sample stride."
+            f"Percentiles and temporal summaries use a bounded 1:{sample_stride} sample stride."
         )
 
     if duration < MIN_MORPHOLOGY_DURATION_SECONDS:
@@ -327,7 +241,6 @@ def analyze_sound_matter(
     else:
         spectral = _spectral_analysis(
             samples,
-            channels=channels,
             frame_count=frame_count,
             sample_rate=sample_rate,
             fft_size=fft_size,
@@ -360,19 +273,8 @@ def analyze_sound_matter(
 
     stereo_width: dict[str, Any]
     if channels == 2:
-        mid_total = 0.0
-        side_total = 0.0
-        count = 0
-        for frame in range(0, frame_count, sample_stride):
-            left = samples[frame * 2] / 32768.0
-            right = samples[(frame * 2) + 1] / 32768.0
-            mid_total += abs((left + right) * 0.5)
-            side_total += abs((left - right) * 0.5)
-            count += 1
-        stereo_width = {
-            "state": "measured",
-            "sideToMidRatio": (side_total / max(1, count)) / max(mid_total / max(1, count), 1e-12),
-        }
+        stereo_width = {"state":"measured", **stats,
+                        "sideToMidRatio":stats["sideRms"]/max(stats["midRms"],1e-12)}
     else:
         stereo_width = {"state": "not_applicable", "reason": "The source is mono."}
 
@@ -382,12 +284,13 @@ def analyze_sound_matter(
         "sampleRateHz": sample_rate,
         "channels": channels,
         "amplitude": amplitude,
+        "analysisChannel": {"index": channel, "selection": "highest energy",
+                            "appliesTo": ["temporal"]},
         "temporal": temporal,
         "spectral": spectral,
         "spatial": stereo_width,
         "loopability": _loopability(
             samples,
-            channels=channels,
             frame_count=frame_count,
             sample_rate=sample_rate,
             rms=rms,

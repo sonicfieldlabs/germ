@@ -5,8 +5,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from server.audio_format import ExportSubtype
 
-ProviderId = Literal["research", "ace_step", "synthesis", "mock", "stable_audio_python", "stable_audio_mlx", "stability_api"]
+ProviderId = Literal["ace_music_flash", "yue2", "moss_sfx", "kokoro", "piper", "research", "ace_step", "synthesis", "mock", "stable_audio_python", "stable_audio_mlx", "stability_api"]
 ModeId = Literal["text-to-audio", "audio-to-audio", "inpainting", "continuation"]
 SnapDivision = Literal["1/4", "1/8", "1/16", "1/32", "triplet"]
 TimeModuleType = Literal[
@@ -540,6 +541,7 @@ class SessionSaveRequest(JSONRequestModel):
 
 
 class SessionCurrentRequest(JSONRequestModel):
+    expected_revision: str | None = Field(default=None, min_length=1, max_length=64)
     graph: dict[str, Any] = Field(default_factory=dict)
     client_id: str | None = Field(default=None, max_length=64)
 
@@ -557,6 +559,7 @@ class SessionSummary(BaseModel):
 
 
 class SessionResult(BaseModel):
+    revision: str | None = None
     status: Literal["done", "deleted", "empty"]
     session: SessionSummary | None = None
     graph: dict[str, Any] = Field(default_factory=dict)
@@ -714,6 +717,7 @@ class WavetableSummary(BaseModel):
 
 
 class WavetableDetail(WavetableSummary):
+    audio_io: dict[str, Any] = Field(default_factory=dict)
     type: str = "germ_wavetable"
     source_metadata_path: str | None = None
     negative_prompt: str | None = None
@@ -735,6 +739,8 @@ class WavetableOperationResult(BaseModel):
 
 
 class BaseGenerationRequest(JSONRequestModel):
+    post_rank: bool = False
+
     @model_validator(mode="before")
     @classmethod
     def provider_model_default(cls, value):
@@ -941,6 +947,9 @@ class ProviderStatus(BaseModel):
     id: str
     available: bool
     models: list[str]
+    ready_models: list[str] | None = None
+    controls: dict[str, dict] = Field(default_factory=dict)
+    operations: dict[str, list[str]] = Field(default_factory=dict)
     loaded_model: str | None = None
     device: str = "unknown"
     detail: str | None = None
@@ -951,6 +960,7 @@ class ModelsResponse(BaseModel):
 
 
 class HealthResponse(BaseModel):
+    admission: dict[str, Any] = Field(default_factory=dict)
     status: str
     server: str
     active_provider: str
@@ -960,6 +970,7 @@ class HealthResponse(BaseModel):
 
 
 class GenerationResult(BaseModel):
+    candidate_scores: list[dict[str, Any]] = Field(default_factory=list)
     job_id: str
     status: Literal["queued", "running", "done", "error", "cancelled"]
     audio_files: list[str] = Field(default_factory=list)
@@ -1063,6 +1074,8 @@ class TimeRenderEvent(BaseModel):
 
 
 class TimeRenderRequest(JSONRequestModel):
+    pitch_fallback: Literal["varispeed", "builtin"] = "varispeed"
+    output_subtype: ExportSubtype = "PCM_16"
     module_type: TimeModuleType
     module_id: str = Field(min_length=1, max_length=128)
     clock: TimeClock = Field(default_factory=TimeClock)
@@ -1163,6 +1176,10 @@ class ListenerRelistenRequest(JSONRequestModel):
     prompt: str = Field(default="", max_length=10_000)
     negative_prompt: str = Field(default="", max_length=10_000)
     route_preset: str = Field(default="generative", min_length=1, max_length=80)
+    model_id: str | None = Field(None, min_length=1, max_length=256)
+    specialist_deployments: dict[Literal["tag_events", "track_beats", "speech_quality", "transcribe"], str] = Field(default_factory=dict, max_length=3)
+    speech_task: Literal["transcribe", "translate"] = "transcribe"
+    excerpt: tuple[float, float] | None = None
     intent: Literal["transform", "variation", "counterpoint", "sonification"] = "variation"
     privacy_mode: Literal["session", "incognito"] = "session"
     remember: bool = False

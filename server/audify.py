@@ -23,7 +23,7 @@ def digest(value):
 
 
 def resolve(selection):
-    if not isinstance(selection, dict) or set(selection) != {
+    if not isinstance(selection, dict) or set(selection) - {"smoothing_ms"} != {
         "record_ref",
         "series_id",
         "series_sha256",
@@ -127,6 +127,11 @@ def render(selection, rate, duration, gain, cancelled):
         "direct_audification",
     }:
         raise ValueError("Unknown mapping or resampling operation")
+    smoothing=selection.get("smoothing_ms",0)
+    if type(smoothing) not in (float,int) or not 0<=smoothing<=5000 or (smoothing and mode!="parameter_mapping"):
+        raise ValueError("Smoothing is limited to 0–5000 ms on parameter mappings")
+    state=normalized[0]
+    alpha=-math.expm1(-1000/(rate*smoothing)) if smoothing else 1.
     uniform = len(intervals) > 0 and np.allclose(intervals, intervals[0], rtol=1e-6, atol=1e-6)
     if mode == "direct_audification" and (
         len(points) < 2 or (not uniform and resampling != "linear")
@@ -173,6 +178,10 @@ def render(selection, rate, duration, gain, cancelled):
         else:
             mapped = np.interp(positions, time_positions, normalized)
         if mode == "parameter_mapping":
+            if smoothing:
+                for i,value in enumerate(mapped):
+                    state+=alpha*(value-state)
+                    mapped[i]=state
             instantaneous = frequencies[0] + mapped * (frequencies[1] - frequencies[0])
             angles = phase + np.cumsum(2 * np.pi * instantaneous / rate)
             phase = float(angles[-1] % (2 * np.pi))
@@ -196,7 +205,7 @@ def render(selection, rate, duration, gain, cancelled):
         target="germ.frequency" if mode == "parameter_mapping" else "germ.pcm-amplitude",
         outputRange=frequencies if mode == "parameter_mapping" else [-gain, gain],
         curve="linear",
-        smoothingMs=0,
+        smoothingMs=smoothing,
         cadence="explicit retained observation-series render",
         missingData="refuse",
         epistemicNote="Authored sonification; not acoustic capture, source voice or subsequent listening.",
@@ -219,6 +228,7 @@ def render(selection, rate, duration, gain, cancelled):
         normalization={"range": input_range, "clipping": "clamp"},
         missing_data="reject",
         resampling=resampling,
+        smoothing_ms=smoothing,
         interpolation="linear"
         if resampling == "linear"
         else "step-held parameter"

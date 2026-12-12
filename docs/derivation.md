@@ -1,4 +1,4 @@
-# Retained-record derivation (G6 and G4)
+# Retained-record derivation
 
 GERM exposes three owner-local templates through its existing Akousma API. They
 reuse AKOÚŌ's A12 `derivation_plan`, Earworm's canonical validators and GERM's existing
@@ -81,21 +81,16 @@ validate against GERM's existing `GenerateRequest`; provenance travels in `sourc
 The caller must choose a provider and model and recheck current source content,
 permissions and cancellation before using the existing generation/queue endpoint.
 A plan is not an output asset, execution receipt or independently attributed later listening.
-The linked-generation endpoint provides G1/G3 linkage; G5 supplies shared lifecycle controls; G8 retains the remaining decision integration.
+The [job runner](job-lifecycle.md) handles execution and cancellation.
+[Retained decisions](generation-decisions.md) record subsequent listening.
 
-This local development revision adds `akouo-contract` and uses sibling AKOÚŌ and
-Earworm checkouts in `tool.uv.sources`, with the lockfile updated. Their current
-unreleased contracts are required; older published versions with the same package
-version may lack them. In the complete local stack, use `uv sync --locked --extra dev --reinstall-package
-akouo-contract --reinstall-package akousma`. Reinstalling prevents an older cached
-build with the same version number from hiding the unreleased contract modules.
-A standalone release must pin published contract revisions before removing the sibling
-source overrides. No package version was incremented in this batch.
+Install the [vendored dependencies](dependencies.md) with `uv sync --locked`.
+The lockfile selects the contract and store wheels included in this repository.
 
 Tests use a synthetic fixture built with Oída's canonical report-account composer and
 Earworm's synthetic apparatus declaration. They demonstrate binding, mapping, bounds,
 source preservation and request compatibility, not live model output or listening quality.
 
-G1/G3 now add the opt-in [linked execution endpoint](linked-generation.md), which
+The opt-in [linked execution endpoint](linked-generation.md)
 rebuilds the plan, runs the existing provider and returns output/record/MASA links.
 The planning endpoint itself remains non-executing.

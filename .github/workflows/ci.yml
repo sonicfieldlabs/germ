@@ -47,35 +47,27 @@ jobs:
         run: node --version
 
       - name: Verify reviewed canonical dependency wheels
-        run: shasum -a 256 -c vendor/SHA256SUMS
+        run: python scripts/verify_vendor.py
 
       - name: Install Python dependencies
-        run: uv sync --extra dev --locked
+        run: uv sync --locked --no-editable --extra dev --extra spectral
+      - name: Check installed development dependencies
+        run: uv pip check --python .venv/bin/python
       - name: Python tests
-        run: uv run pytest -q
+        run: uv run --no-sync pytest -q
       - name: Ruff
-        run: uv run ruff check server tests
+        run: uv run --no-sync ruff check server tests scripts clients
       - name: Audit full registry graph without advisory suppressions
         run: |
           uv export --locked --all-extras --no-emit-project --no-emit-local > "$RUNNER_TEMP/dependencies.txt"
-          uv run python scripts/audit_dependencies.py \
+          uv run --no-sync python scripts/audit_dependencies.py \
             --requirements "$RUNNER_TEMP/dependencies.txt" \
             --output "$RUNNER_TEMP/dependency-audit.json"
 
-      - name: Dashboard syntax
-        run: |
-          node --check dashboard/static/app.js
-          node --check dashboard/static/audio_engine.js
-          node --check dashboard/static/cosmoaudition.js
-          node --check dashboard/static/dish.js
-          node --check dashboard/static/docs_theme.js
-          node --check dashboard/static/micro_forms.js
-          node --check dashboard/static/micro_render.js
-          node --check dashboard/static/micro_unicode.js
-          node --check dashboard/static/ui_utils.js
-          node --check dashboard/static/wavetable_synth.js
-      - name: Dashboard smoke
+      - name: Dashboard syntax and smoke
         run: node scripts/smoke_dashboard.mjs
+      - name: Exercise installed package and synthetic audio
+        run: uv run --no-sync python scripts/baseline.py --runs 2 --installed
 
   optional-native:
     if: inputs.full == true
@@ -100,7 +92,7 @@ jobs:
         with:
           version: "0.12.7"
       - name: Verify canonical wheels
-        run: shasum -a 256 -c vendor/SHA256SUMS
+        run: python scripts/verify_vendor.py
       - name: Bind FFmpeg shared libraries
         run: |
           command -v ffmpeg >/dev/null || brew install ffmpeg

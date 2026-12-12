@@ -4,6 +4,24 @@ set -euo pipefail
 BASE_URL="${BASE_URL:-http://127.0.0.1:5178}"
 INPUT_AUDIO="${INPUT_AUDIO:-output/audio/example_input.wav}"
 
+# Pin the owner once so an old example run cannot follow a workspace switch.
+identity=$(curl -fsS "$BASE_URL/owner/identity" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+if data.get("owner") != "germ" or data.get("mode") not in ("legacy", "workspace"):
+    sys.exit("Unexpected GERM owner")
+if data["mode"] == "workspace":
+    for key, name in (("workspace_id", "Workspace"), ("generation", "Generation"), ("binding", "Binding")):
+        value = data.get(key)
+        if not value or not isinstance(value, str) or not value.isprintable():
+            sys.exit("Invalid workspace binding")
+        print("X-Khipu-" + name + ": " + value)
+')
+binding=(-H "Accept: application/json")
+while IFS= read -r header; do
+  if [[ -n "$header" ]]; then binding+=(-H "$header"); fi
+done <<< "$identity"
+
 curl -sS "$BASE_URL/health"
 echo
 
@@ -13,7 +31,7 @@ echo
 curl -sS "$BASE_URL/huggingface/status?check_models=false"
 echo
 
-curl -sS -X POST "$BASE_URL/generate" \
+curl --fail-with-body -sS "${binding[@]}" -X POST "$BASE_URL/generate" \
   -H "content-type: application/json" \
   -d '{
     "provider": "mock",
@@ -29,7 +47,7 @@ curl -sS -X POST "$BASE_URL/generate" \
   }'
 echo
 
-curl -sS -X POST "$BASE_URL/audio-to-audio" \
+curl --fail-with-body -sS "${binding[@]}" -X POST "$BASE_URL/audio-to-audio" \
   -H "content-type: application/json" \
   -d "{
     \"provider\": \"mock\",
@@ -43,7 +61,7 @@ curl -sS -X POST "$BASE_URL/audio-to-audio" \
   }"
 echo
 
-curl -sS -X POST "$BASE_URL/jobs/submit" \
+curl --fail-with-body -sS "${binding[@]}" -X POST "$BASE_URL/jobs/submit" \
   -H "content-type: application/json" \
   -d '{
     "mode": "text-to-audio",
@@ -57,7 +75,7 @@ curl -sS -X POST "$BASE_URL/jobs/submit" \
   }'
 echo
 
-curl -sS -X POST "$BASE_URL/inpaint" \
+curl --fail-with-body -sS "${binding[@]}" -X POST "$BASE_URL/inpaint" \
   -H "content-type: application/json" \
   -d "{
     \"provider\": \"mock\",
@@ -71,7 +89,7 @@ curl -sS -X POST "$BASE_URL/inpaint" \
   }"
 echo
 
-curl -sS -X POST "$BASE_URL/continue" \
+curl --fail-with-body -sS "${binding[@]}" -X POST "$BASE_URL/continue" \
   -H "content-type: application/json" \
   -d "{
     \"provider\": \"mock\",

@@ -6,6 +6,15 @@ Every mutation requires matching workspace, generation and binding headers. GERM
 also verifies Oída's identity before its re-listening bridge sends an Oída mutation.
 Processes without workspace variables report legacy mode.
 
+The dashboard, Instruments, playback control, Python client and curl examples
+look up the owner before mutations. For a workspace, pin `workspace_id`,
+`generation` and `binding` as `X-Khipu-Workspace`, `X-Khipu-Generation` and
+`X-Khipu-Binding` for the client lifetime. Legacy mode omits those headers.
+A 409 requires inspection. Replaying a rejected write after discovering a
+different owner could send it to the wrong workspace. The separate
+`audio_scope` is a local storage key stable across restarts within the same
+workspace and output root. It confers no write authority.
+
 Base URL:
 
 ```text

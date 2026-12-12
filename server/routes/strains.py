@@ -5,6 +5,7 @@ import logging
 from fastapi import APIRouter, HTTPException
 
 from server.registry import registry, strain_registry
+from server.strains import StrainRegistryError
 from server.schemas import StrainCard, StrainLoadRequest, StrainRegistryResponse
 
 
@@ -44,6 +45,11 @@ def delete_strain(strain_id: str) -> dict[str, str]:
     return {"status": "deleted", "strain_id": strain_id}
 
 
+@router.post("/recover", response_model=StrainRegistryResponse)
+def recover_strains() -> StrainRegistryResponse:
+    return StrainRegistryResponse(strains=strain_registry.restore_backup())
+
+
 @router.post("/load")
 def load_strains(request: StrainLoadRequest) -> dict:
     try:
@@ -53,6 +59,8 @@ def load_strains(request: StrainLoadRequest) -> dict:
         raise HTTPException(status_code=404, detail=f"strain not found: {exc.args[0]}") from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except StrainRegistryError:
+        raise
     except Exception:
         LOGGER.exception("strain load failed for provider %s", request.provider)
         return {"status": "error", "provider": request.provider, "error": "strain load failed"}

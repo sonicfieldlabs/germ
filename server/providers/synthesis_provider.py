@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
-import array
 import hashlib
-import io
 import math
 import random
-import sys
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import wave
 from pathlib import Path
 
+import numpy as np
+
+from server.audio_format import read_wav, reducing_depth, write_wav
 from server.providers.base import AudioGenerationProvider
 from server.schemas import GenerationResult
 from server.storage import utc_now_iso
@@ -54,7 +55,7 @@ class SynthesisProvider(AudioGenerationProvider):
     continue_audio = audio_to_audio
 
     def generate(self, request):
-        from server.wavetable import load_wavetable, _sample_frame
+        from server.wavetable import render_bank, load_wavetable
 
         self.load_model(request.model)
         if not 0.1 <= request.duration <= 30 or request.batch_size != 1:
@@ -68,7 +69,7 @@ class SynthesisProvider(AudioGenerationProvider):
             "frequency",
             "gain",
             "partials",
-            "decay",
+            "decay", "brightness", "pluck_position", "loop",
             "input_audio_path",
             "source_sha256",
             "wavetable_id",
@@ -79,8 +80,8 @@ class SynthesisProvider(AudioGenerationProvider):
         specific = {
             "granular": {"input_audio_path", "source_sha256", "parameters"},
             "additive": {"partials", "frequency", "gain"},
-            "physical-string": {"decay", "frequency", "gain"},
-            "sample": {"input_audio_path", "source_sha256", "gain"},
+            "physical-string": {"decay", "frequency", "gain", "brightness", "pluck_position"},
+            "sample": {"input_audio_path", "source_sha256", "gain", "loop"},
             "wavetable": {"wavetable_id", "table_sha256", "position", "frequency", "gain"},
         }
         if not isinstance(p, dict) or set(p) - allowed or set(p) - specific[request.model]:
@@ -121,34 +122,21 @@ class SynthesisProvider(AudioGenerationProvider):
             source_path = self.storage.resolve_existing_input_audio_path(
                 p.get("input_audio_path", "")
             )
-            if source_path.stat().st_size > 12 * 1024 * 1024:
-                raise ValueError("Sample exceeds 12 MiB")
-            source_bytes = source_path.read_bytes()
-            source_hash = hashlib.sha256(source_bytes).hexdigest()
+            audio_input = read_wav(source_path, max_bytes=12 * 1024**2, max_seconds=30, max_channels=2)
+            source_hash = audio_input.source.sha256
             if p.get("source_sha256") != source_hash:
                 raise ValueError("Sample hash mismatch")
-            with wave.open(io.BytesIO(source_bytes), "rb") as wav:
-                if (
-                    wav.getsampwidth() != 2
-                    or wav.getnchannels() not in (1, 2)
-                    or not 8000 <= wav.getframerate() <= 192000
-                    or not 0 < wav.getnframes() <= wav.getframerate() * 30
-                ):
-                    raise ValueError("Sample must be bounded mono/stereo PCM16 WAV")
-                source_rate, channels = wav.getframerate(), wav.getnchannels()
-                samples = array.array("h", wav.readframes(wav.getnframes()))
-                if sys.byteorder != "little":
-                    samples.byteswap()
-                if len(samples) != wav.getnframes() * channels:
-                    raise ValueError("Truncated source PCM")
-        if request.model == "sample" and source_rate != self.sample_rate:
-            import numpy as np
-            from server.rate_conversion import filtered_convert
+            source_rate, channels = audio_input.sample_rate, audio_input.channels
+            if not 8000 <= source_rate <= 192000:
+                raise ValueError("Sample rate must be between 8 and 192 kHz")
+            samples = audio_input.frames
+            if request.model == "sample":
+                if type(p.get("loop",False)) is not bool:
+                    raise ValueError("loop must be boolean")
+                if source_rate != self.sample_rate:
+                    from server.rate_conversion import filtered_convert
 
-            mono = np.asarray(samples, dtype=np.float64).reshape(-1, channels).mean(axis=1) / 32768
-            converted, resampling = filtered_convert(mono, source_rate, self.sample_rate)
-            samples = array.array("h", np.rint(converted * 32767).astype(np.int16))
-            source_rate, channels = self.sample_rate, 1
+                    samples, resampling = filtered_convert(samples, source_rate, self.sample_rate)
         if request.model == "wavetable":
             from server.processing_adapter import digest
 
@@ -165,9 +153,18 @@ class SynthesisProvider(AudioGenerationProvider):
             raise ValueError("Submit synthesis through the existing job service")
         seed = request.seed if request.seed >= 0 else self.storage.random_seed()
         rng = random.Random(seed)
-        delay = [rng.uniform(-1, 1) for _ in range(round(self.sample_rate / frequency))]
+        brightness = number("brightness",.55,0,1)
+        pluck = number("pluck_position",.25,.02,.98)
+        damping = .5-.45*brightness
+        period = self.sample_rate/frequency - damping
+        length = int(period)
+        fraction = period-length
+        excitation = [rng.uniform(-.5,.5) for _ in range(length+1)]
+        notch = max(1,round(pluck*period))
+        delay = [x-excitation[i-notch] for i,x in enumerate(excitation)]
+        previous = 0.
         total = int(request.duration * self.sample_rate)
-        pcm = array.array("h")
+        pcm = np.zeros((total,channels if request.model=="sample" else 1)) if request.model!="granular" else None
         deadline = time.monotonic() + 30
         if request.model == "granular":
             from server.processing_adapter import ENGINE, engine_parameters, render
@@ -186,21 +183,18 @@ class SynthesisProvider(AudioGenerationProvider):
                 parameters=p.get("parameters", {}),
             )
             params, seed = engine_parameters(intent)
-            if len(samples) / channels / source_rate < params["sizeMs"] / 1000 + 0.05:
+            if len(samples) / source_rate < params["sizeMs"] / 1000 + 0.05:
                 raise ValueError("Source too short for granulator history")
-            if abs(request.duration - len(samples) / channels / source_rate) > 1 / source_rate:
+            if abs(request.duration - len(samples) / source_rate) > 1 / source_rate:
                 raise ValueError("Granular output duration must equal source duration")
             with tempfile.TemporaryDirectory(prefix="germ-synthesis-") as temp_name:
                 temp = Path(temp_name)
-                raw = array.array("h", samples)
-                if sys.byteorder != "little":
-                    raw.byteswap()
-                (temp / "input.pcm").write_bytes(raw.tobytes())
+                samples.astype("<f4").tofile(temp / "input.f32")
                 with self._cancel_lock:
                     cancel = self._cancel_events.get(job_id, threading.Event())
                 render(
                     dict(
-                        input=str(temp / "input.pcm"),
+                        input=str(temp / "input.f32"),
                         output=str(temp / "output.wav"),
                         sampleRate=source_rate,
                         channels=channels,
@@ -212,7 +206,18 @@ class SynthesisProvider(AudioGenerationProvider):
                     30,
                 )
                 rendered = (temp / "output.wav").read_bytes()
-        for i in range(0 if request.model == "granular" else total):
+        if request.model=="wavetable":
+            pcm[:,0]=render_bank(table,frequency,self.sample_rate,total,position,position,gain)
+        if request.model=="sample":
+            for first in range(0,total,8192):
+                if self.is_job_cancelled(job_id):
+                    break
+                i=np.arange(first,min(total,first+8192))
+                if not p.get("loop"):
+                    i=i[i<len(samples)]
+                envelope=np.minimum(1,np.minimum(i/265,(total-1-i)/1985))
+                pcm[i]=samples[i%len(samples)]*(gain*envelope[:,None])
+        for i in range(total if request.model=="physical-string" else 0):
             if i % 1024 == 0:
                 if self.is_job_cancelled(job_id):
                     result = GenerationResult(
@@ -229,43 +234,19 @@ class SynthesisProvider(AudioGenerationProvider):
                     return result
                 if time.monotonic() > deadline:
                     raise TimeoutError("Synthesis exceeded 30 seconds")
-            if request.model == "additive":
-                value = sum(
-                    a * math.sin(2 * math.pi * (h + 1) * frequency * i / self.sample_rate)
-                    for h, a in enumerate(partials)
-                ) / max(1, sum(partials))
-            elif request.model == "physical-string":
-                slot = i % len(delay)
-                value = delay[slot]
-                delay[slot] = decay * (value + delay[(slot + 1) % len(delay)]) / 2
-            elif request.model == "sample":
-                # Linear rate conversion, no looping: silence after the source ends.
-                pos = i * source_rate / self.sample_rate
-                lo = int(pos)
-                count = len(samples) // channels
-                value = (
-                    0
-                    if lo >= count
-                    else sum(
-                        (
-                            samples[lo * channels + c] * (1 - (pos - lo))
-                            + samples[min(lo + 1, count - 1) * channels + c] * (pos - lo)
-                        )
-                        for c in range(channels)
-                    )
-                    / (channels * 32768)
-                )
-            else:
-                meta = table["metadata"]
-                frame = position * (meta["frame_count"] - 1)
-                lo = int(frame)
-                hi = min(lo + 1, meta["frame_count"] - 1)
-                phase = (i * frequency / self.sample_rate) % 1
-                value = _sample_frame(table["frames"], lo, phase, meta["frame_size"]) * (
-                    1 - (frame - lo)
-                ) + _sample_frame(table["frames"], hi, phase, meta["frame_size"]) * (frame - lo)
+            # Compensate the one-pole averaging delay in the string loop.
+            slot=i%len(delay)
+            value=delay[(slot+1)%len(delay)]*(1-fraction)+delay[slot]*fraction
+            delay[slot]=decay*((1-damping)*value+damping*previous)
+            previous=value
             envelope = min(1, i / 265, (total - 1 - i) / 1985)
-            pcm.append(round(max(-1, min(1, value * gain * envelope)) * 32767))
+            pcm[i, 0] = value * gain * envelope
+        if self.is_job_cancelled(job_id):
+            result=GenerationResult(job_id=job_id,status="cancelled",provider=self.provider_id,
+                model=request.model,mode="text-to-audio",seed=seed,duration=request.duration,
+                sample_rate=self.sample_rate)
+            self.storage.record_result(result)
+            return result
         if source_path and hashlib.sha256(source_path.read_bytes()).hexdigest() != source_hash:
             raise ValueError("Sample changed during synthesis")
         if (
@@ -284,14 +265,33 @@ class SynthesisProvider(AudioGenerationProvider):
             request=request, mode="text-to-audio", job_id=job_id, count=1
         )[0]
         try:
-            if sys.byteorder != "little":
-                pcm.byteswap()
             if request.model == "granular":
                 audio.write_bytes(rendered)
+                output = dict(
+                    subtype="PCM_16",
+                    sample_rate=source_rate,
+                    channels=channels,
+                    frames=len(samples),
+                    sha256=hashlib.sha256(rendered).hexdigest(),
+                    dither="none",
+                )
             else:
-                with wave.open(str(audio), "wb") as wav:
-                    wav.setparams((1, 2, self.sample_rate, 0, "NONE", "not compressed"))
-                    wav.writeframes(pcm.tobytes())
+                output = write_wav(
+                    audio,
+                    pcm,
+                    self.sample_rate,
+                    "PCM_16",
+                    gain=32767 / 32768,
+                    dither=request.model == "sample"
+                    and reducing_depth(audio_input.source.subtype, "PCM_16"),
+                )
+            audio_io = {"operation": request.model, "output": output}
+            if source_path:
+                audio_io.update(
+                    source=audio_input.source.manifest(),
+                    resampler=resampling,
+                    channel_map="preserve",
+                )
             self.storage.write_metadata(
                 metadata_path=metadata,
                 request=request,
@@ -303,6 +303,7 @@ class SynthesisProvider(AudioGenerationProvider):
                 sample_rate=source_rate if request.model == "granular" else self.sample_rate,
                 status="done",
                 extra={
+                    "audio_io": audio_io,
                     "synthesis": {
                         "parameters": p,
                         "source_sha256": source_hash,
@@ -317,12 +318,15 @@ class SynthesisProvider(AudioGenerationProvider):
                         "effective_parameters": params
                         if request.model == "granular"
                         else {
-                            "frequency": frequency,
-                            "gain": gain,
-                            "partials": partials,
-                            "decay": decay,
-                            "position": position,
+                            "gain":gain,
+                            **({"frequency":frequency,"decay":decay,"brightness":brightness,
+                                "pluck_position":pluck,"delay_samples":period} if request.model=="physical-string"
+                               else {"frequency":frequency,"position":position,"harmonic_limit":64}
+                               if request.model=="wavetable" else {"loop":p.get("loop",False)}),
                         },
+                        "micro_dsp_sha256": hashlib.sha256(
+                            (Path(__file__).parents[2] / "dashboard/static/micro_dsp.js").read_bytes()
+                        ).hexdigest() if request.model == "granular" else None,
                         "granular_dsp_sha256": hashlib.sha256(
                             (
                                 Path(__file__).parents[2] / "dashboard/static/audio_engine.js"
@@ -334,7 +338,7 @@ class SynthesisProvider(AudioGenerationProvider):
                         "wavetable_interpolator_sha256": hashlib.sha256(
                             Path(sys.modules["server.wavetable"].__file__).read_bytes()
                         ).hexdigest(),
-                    }
+                    },
                 },
             )
         except Exception:
