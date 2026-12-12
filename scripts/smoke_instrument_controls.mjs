@@ -20,7 +20,7 @@ class Element {
   getContext() { return {clearRect(){},arc(){},beginPath(){},fill(){}}; }
   pause() {}
   load() {}
-  removeAttribute() {}
+  removeAttribute(name) { delete this[name]; }
 }
 const html = fs.readFileSync(new URL("../dashboard/static/instruments.html",import.meta.url),"utf8");
 for (const match of html.matchAll(/\bid="([^"]+)"/g)) {
@@ -45,12 +45,13 @@ Object.assign(globalThis, {
 });
 const model = {task:"stream",model:"mock",available:true,replay:true,live_controls:["style","role","pan","gain"]};
 const json = obj => Response.json(obj);
-let pending, submitted;
+let pending, submitted, result = { status: "cancelled" };
 const calls = [];
 globalThis.fetch = async (url,opts={}) => {
   const path = new URL(url).pathname;
   if (path==="/owner/identity") return json({owner:"germ",mode:"legacy"});
   if (path==="/performance/models") return json({models:[model]});
+  if (path==="/process/models") return json({models:[]});
   if (path==="/models") return json({providers:[]});
   if (path==="/playback-session") return json({});
   if (path==="/performance/start") {
@@ -59,7 +60,7 @@ globalThis.fetch = async (url,opts={}) => {
   }
   if (path==="/performance/active") {
     if (opts.method==="POST") calls.push(JSON.parse(opts.body).action);
-    return json({status:"cancelled"});
+    return json(result);
   }
   if (path==="/performance/active/pcm") {
     const body = Buffer.from(JSON.stringify({status:"cancelled",packets:[]}));
@@ -93,4 +94,20 @@ for (const action of ["keep","cancel","offline"]) {
   assert.match(el("status").textContent,/cancelled/);
 }
 assert.deepEqual(calls,["keep","cancel"]);
-console.log("Instruments initialization, queued Keep and Cancel and offline playback passed");
+result = { id: "take 1", status: "done", operation: "deriva", trajectory_sha256: "available" };
+el("axis").value = "x";
+pending = null;
+const finished = el("start").onclick();
+await new Promise(resolve => setImmediate(resolve));
+assert(pending);
+pending();
+await finished;
+assert.equal(el("modulation").href, "/deriva/modulation/take%201?axis=x");
+for (const axis of ["y", "z", "depth", "x&extra=value", "", "x"]) {
+  el("axis").value = axis;
+  el("axis").onchange();
+  const valid = ["x", "y", "z", "depth"].includes(axis);
+  assert.equal(el("modulation").hidden, !valid);
+  assert.equal(el("modulation").href, valid ? "/deriva/modulation/take%201?axis=" + axis : undefined);
+}
+console.log("Instruments initialization, queued Keep and Cancel, offline playback and axis downloads passed");

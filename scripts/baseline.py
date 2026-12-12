@@ -64,6 +64,7 @@ def trial(installed: bool) -> dict:
             "assets/image_synthesis_worker.js",
             "assets/capture_worker.js",
             "assets/media_cache.js",
+            "assets/canvas_view.js",
             "assets/waveform.js",
             "assets/waveform_worker.js",
             "assets/waveform_dsp.js",

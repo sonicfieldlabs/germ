@@ -50,7 +50,7 @@ function checkResponsiveAssetContracts() {
   );
   assert.match(
     html,
-    /app\.js\?v=20261212-media/,
+    /app\.js\?v=20261212-canvas/,
     "Dashboard should request the current app script cache key",
   );
   const appSource = read("dashboard/static/app.js");
@@ -433,6 +433,7 @@ async function checkStoppedResumeDoesNotSound() {
 checkJsSyntax();
 await import("./smoke_sessions.mjs");
 await import("./smoke_media.mjs");
+await import("./smoke_canvas_view.mjs");
 checkDuplicateIds();
 checkCssVars();
 checkResponsiveAssetContracts();

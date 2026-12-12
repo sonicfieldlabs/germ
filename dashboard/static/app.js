@@ -1,3 +1,4 @@
+import { TIME_SNAP_TICKS, coordinate, downloadLocalFile, drawEdges, nodeStyle, snapDivisionFor } from "./canvas_view.js";
 import { mediaBudget, mediaQueue } from "./media_cache.js";
 import { waveform } from "./waveform.js";
 import { MICRO_SPECS, microDefaults, microMix } from "./micro_dsp.js?v=20261212-g6";
@@ -314,13 +315,6 @@ const DEFAULT_TIME_STATE = {
 };
 const TIME_ONE_SHOT_DURATION = 0.75;
 const TIME_PAD_KEYS = ["1", "2", "3", "4", "5", "6", "7", "8"];
-const TIME_SNAP_TICKS = {
-  "1/4": 960,
-  "1/8": 480,
-  "1/16": 240,
-  "1/32": 120,
-  triplet: 320,
-};
 const TIME_SCALE_INTERVALS = {
   chromatic: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
   major: [0, 2, 4, 5, 7, 9, 11],
@@ -3655,9 +3649,7 @@ function normalizeTimeState(raw = {}) {
   // created by older builds may contain another rate, so normalize it here
   // before the clock reaches the API.
   const sampleRate = 44100;
-  const snapDivision = ["1/4", "1/8", "1/16", "1/32", "triplet"].includes(raw?.snapDivision ?? raw?.snap_division)
-    ? (raw.snapDivision ?? raw.snap_division)
-    : defaults.snapDivision;
+  const snapDivision = snapDivisionFor(raw?.snapDivision ?? raw?.snap_division);
   return {
     ...defaults,
     enabled: Boolean(raw?.enabled),
@@ -3786,7 +3778,7 @@ function updateTimeStateFromTransport() {
       beatsPerBar: beatsPerBar || timeState.timeSignature.beatsPerBar,
       beatUnit: beatUnit || timeState.timeSignature.beatUnit,
     },
-    snapDivision: $("timeSnapDivision")?.value || timeState.snapDivision,
+    snapDivision: snapDivisionFor($("timeSnapDivision")?.value || timeState.snapDivision),
   });
   updateTimeTransportUi();
   canvasSaveState();
@@ -8286,14 +8278,6 @@ function sessionNotice(text = "") {
   $("sessionSyncMessage").textContent = text;
 }
 
-function downloadLocalFile(file) {
-  const link = document.createElement("a");
-  link.href = URL.createObjectURL(file);
-  link.download = file.name || "recording.wav";
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(link.href), 30000);
-}
-
 function createWavRecorder(context, source, kind, onFailure) {
   const format = $("captureFormat")?.value;
   const bitDepth = format === "float32" ? format : format === "24" ? 24 : 16;
@@ -10630,7 +10614,7 @@ function canvasPromptStackMarkup(node) {
 
 function canvasNodeMarkup(node) {
   const selected = node.id === selectedCanvasNodeId ? " selected" : "";
-  const style = `left:${node.x}px;top:${node.y}px;width:${node.width}px;`;
+  const style = nodeStyle(node);
   if (node.type === "fx") return canvasFxNodeMarkup(node, selected, style);
   if (node.type === "mixer") return canvasMixerNodeMarkup(node, selected, style);
   if (node.type === "time") return canvasTimeNodeMarkup(node, selected, style);
@@ -10886,8 +10870,8 @@ function renderCanvasEdges() {
   const svg = $("canvasEdges");
   const board = $("canvasBoard");
   if (!svg || !board) return;
-  const maxNodeX = canvasNodes.reduce((max, node) => Math.max(max, node.x + node.width + 80), 0);
-  const maxNodeY = canvasNodes.reduce((max, node) => Math.max(max, node.y + node.height + 80), 0);
+  const maxNodeX = canvasNodes.reduce((max, node) => Math.max(max, coordinate(node.x) + coordinate(node.width) + 80), 0);
+  const maxNodeY = canvasNodes.reduce((max, node) => Math.max(max, coordinate(node.y) + coordinate(node.height) + 80), 0);
   const width = Math.max(board.clientWidth / canvasZoom, maxNodeX, 1800);
   const height = Math.max(board.clientHeight / canvasZoom, maxNodeY, 1200);
   const space = $("canvasSpace");
@@ -10898,22 +10882,7 @@ function renderCanvasEdges() {
   svg.style.width = `${width}px`;
   svg.style.height = `${height}px`;
   svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
-  svg.innerHTML = canvasEdges
-    .map((edge) => {
-      const from = canvasNodes.find((node) => node.id === edge.fromNodeId);
-      const to = canvasNodes.find((node) => node.id === edge.toNodeId);
-      if (!from || !to) return "";
-      const fromSize = canvasNodeVisualSize(from);
-      const toSize = canvasNodeVisualSize(to);
-      const x1 = from.x + fromSize.width;
-      const y1 = from.y + fromSize.height / 2;
-      const x2 = to.x;
-      const y2 = to.y + toSize.height / 2;
-      const mid = Math.max(60, Math.abs(x2 - x1) / 2);
-      const path = `M ${x1} ${y1} C ${x1 + mid} ${y1}, ${x2 - mid} ${y2}, ${x2} ${y2}`;
-      return `<path class="canvas-edge edge-${escapeHtml(edge.type)}" d="${path}" />`;
-    })
-    .join("");
+  drawEdges(svg, canvasNodes, canvasEdges, canvasNodeVisualSize);
   applyCanvasViewport();
 }
 
@@ -10924,8 +10893,8 @@ function renderCanvasChainControls() {
     .filter((node) => node.attachedToNodeId && canvasNodes.some((item) => item.id === node.attachedToNodeId))
     .map((node) => {
       const source = canvasNodes.find((item) => item.id === node.attachedToNodeId);
-      const left = Math.min(source.x + source.width - 56, node.x + 16);
-      const top = Math.max(8, Math.min(source.y, node.y) - 36);
+      const left = Math.min(coordinate(source.x) + coordinate(source.width) - 56, coordinate(node.x) + 16);
+      const top = Math.max(8, Math.min(coordinate(source.y), coordinate(node.y)) - 36);
       const active = node.linkedPlayback ? " active" : "";
       const label = node.linkedPlayback ? "Linked playback" : "Link playback";
       return `<button class="canvas-chain-link${active}" type="button" data-action="canvas-toggle-chain" data-node-id="${escapeHtml(node.id)}" style="left:${left}px;top:${top}px;">${label}</button>`;

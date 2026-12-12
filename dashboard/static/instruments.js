@@ -319,7 +319,14 @@ function showTake(r, url) {
   if (!r.trajectory_sha256) return;
   el("modulation").hidden = el("axis").hidden = false;
   el("axis").onchange = () => {
-    el("modulation").href = "/deriva/modulation/" + r.id + "?axis=" + el("axis").value;
+    const axis = ["x", "y", "z", "depth"].find(name => name === el("axis").value);
+    const link = el("modulation");
+    link.hidden = !axis;
+    if (!axis) {
+      link.removeAttribute("href");
+      return;
+    }
+    link.href = "/deriva/modulation/" + encodeURIComponent(r.id) + "?" + new URLSearchParams({ axis });
   };
   el("axis").onchange();
   el("index").hidden = false;
