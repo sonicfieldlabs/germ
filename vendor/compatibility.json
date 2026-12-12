@@ -25,7 +25,7 @@
       "distribution": "akousmata",
       "version": "0.10.4",
       "wheel": "vendor/akousmata-0.10.4-py3-none-any.whl",
-      "sha256": "3d74f1a50317bb70054d7c6fbbf29eb22e45b5d99d1ee00108247afb1e27e09e",
+      "sha256": "3941ba0a84ef3584be5a42ba0299a40bcd2f6af4aae3ac52e1ede9ec2d9a25f8",
       "source_repository": "akousmata",
       "base_commit": "523c573d25ed039eaa801616804e9aa11c1e8b15",
       "build_state": "Local development wheel built with uncommitted changes over base_commit. Unpublished.",

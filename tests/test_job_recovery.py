@@ -167,6 +167,7 @@ def test_terminal_legacy_receipt_remains_readable_without_replay(tmp_path, monke
         )
     )
     assert storage.get_job(identifier).metrics["legacy_terminal_receipt"]
+    assert storage.get_job(identifier).metrics["receipt_ready"] is True
     assert storage.job_journal.get(identifier) is None
 
 

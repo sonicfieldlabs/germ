@@ -186,3 +186,20 @@ def test_explicit_portable_collection(source, tmp_path, monkeypatch):
         assert file_digest(resolve_audio_path(store, record)) == data["sha256"]
     finally:
         store.close()
+
+
+def test_retained_performance_is_playable_from_workspace_and_chamber_is_identifiable():
+    from server.routes.workspace import _project
+
+    take = render(dict(request_id=uid(), task="stream", prompt="rain", duration=2, offline=True))
+    row = client.get("/workspace/library", params={"sound_id": take["sound_id"]}).json()["items"][0]
+    assert row["retained"]["kind"] == "instrument"
+    assert row["retained"]["frames"] == take["frames"]
+    key = row["key"]
+    assert client.get(f"/library/audio/{key}/resolve").json()["sha256"] == take["sha256"]
+    item = dict(sound_id="take", audio_file="take.wav", source_type="organism",
+                lineage=dict(operation="organism_recording", parents=["parent"]))
+    chamber = _project([item])[0]
+    assert chamber["retained"] == dict(kind="chamber", operation="organism_recording", partial=False)
+    assert chamber["parents"] == ["parent"]
+    assert "retained" not in _project([dict(sound_id="old",audio_file="old.wav")])[0]

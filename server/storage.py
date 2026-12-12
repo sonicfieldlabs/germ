@@ -1344,7 +1344,7 @@ class StorageManager:
                 receipt = self.read_job_receipt(job_id)
                 if receipt.get("job_id") != job_id or receipt.get("status") not in {"done", "error", "cancelled"}:
                     return None
-                job = {"job_id": job_id, "status": receipt["status"], "mode": receipt.get("mode") or "unknown", "provider": receipt.get("provider"), "model": receipt.get("model"), "request": {"generation_context": receipt.get("memory_conditioning") or {}}, "audio_files": receipt.get("audio_files") or [], "metadata_files": receipt.get("metadata_files") or [], "error": receipt.get("error"), "metrics": {**(receipt.get("metrics") or {}), "legacy_terminal_receipt": True}, "created_at": receipt["created_at"], "updated_at": receipt["recorded_at"]}
+                job = {"job_id": job_id, "status": receipt["status"], "mode": receipt.get("mode") or "unknown", "provider": receipt.get("provider"), "model": receipt.get("model"), "request": {"generation_context": receipt.get("memory_conditioning") or {}}, "audio_files": receipt.get("audio_files") or [], "metadata_files": receipt.get("metadata_files") or [], "error": receipt.get("error"), "metrics": {**(receipt.get("metrics") or {}), "legacy_terminal_receipt": True, "receipt_ready": True}, "created_at": receipt["created_at"], "updated_at": receipt["recorded_at"]}
             except (FileNotFoundError, ValueError, KeyError):
                 return None
         return JobStatus(**job) if job else None

@@ -64,7 +64,7 @@ dependencies = [
     { name = "uvicorn" },
 ]
 wheels = [
-    { filename = "akousmata-0.10.4-py3-none-any.whl", hash = "sha256:3d74f1a50317bb70054d7c6fbbf29eb22e45b5d99d1ee00108247afb1e27e09e" },
+    { filename = "akousmata-0.10.4-py3-none-any.whl", hash = "sha256:3941ba0a84ef3584be5a42ba0299a40bcd2f6af4aae3ac52e1ede9ec2d9a25f8" },
 ]
 
 [package.metadata]

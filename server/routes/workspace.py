@@ -8,13 +8,14 @@ from pathlib import Path
 from typing import Literal
 import re
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from server.akousma_store import AkousmaUnavailable, derive_prompt_contract, open_store
 from server.registry import registry, job_runner
 from server.routes.jobs import submit_job
-from server.routes.library import library_items, library_key, library_memory_replay, resolve_library_audio
+from server.routes.library import (library_items, library_key, library_memory_replay, resolve_library_audio,
+    library_lookup, admitted_audio_path, by_digest)
 from server.schemas import JobSubmitRequest
 
 router = APIRouter(prefix="/workspace")
@@ -22,7 +23,7 @@ router = APIRouter(prefix="/workspace")
 
 class Render(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-    request_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,100}$")
+    request_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,98}$")
     mode: Literal["prompt", "memory", "audio"]
     model: str = Field(default="sm-sfx", max_length=80)
     edit: Literal["variation", "inpaint", "continue"] = "variation"
@@ -38,8 +39,8 @@ class Render(BaseModel):
     mutation: float = Field(default=0.45, ge=0, le=1)
     sound_keys: list[str] = Field(default_factory=list, max_length=4)
     record_ids: list[str] = Field(default_factory=list, max_length=100)
-    reasoning_session_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,100}$")
-    reasoning_decision_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,100}$")
+    reasoning_session_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,98}$")
+    reasoning_decision_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,98}$")
     reasoning_summary: str = Field(default="", max_length=4000)
 
 
@@ -132,23 +133,37 @@ def preview_memory():
     return memory_context()
 
 
-@router.get("/library")
-def sounds(offset: int = 0, limit: int = 5000):
-    offset, limit = max(0, offset), max(1, min(5000, limit))
-    rows = [i for i in library_items() if i.get("audio_exists") and i.get("audio_file")]
-    # Reverse links must include permitted children on other pages.
-    children = {}
-    for row in rows:
-        for parent in row.get("parents") or []:
-            if isinstance(parent, str):
-                children.setdefault(parent, []).append(row["sound_id"])
+def _retained(item):
+    """Only material actually retained by the owner enters this projection."""
+    group = item.get("retained_group")
+    operation = item.get("operation") or (item.get("lineage") or {}).get("operation")
+    if group == "processing":
+        return dict(kind="derivative", operation=operation, role=item.get("role"),
+                    request_id=item.get("processing_request"), revision=item.get("processing_revision"),
+                    interval=item.get("source_region"), sha256=item.get("sha256"))
+    if group == "performances":
+        return dict(kind="performance" if operation=="voice" else "instrument", operation=operation, partial=bool(item.get("partial")),
+                    model=item.get("model"), sha256=item.get("sha256"),
+                    sample_rate=item.get("sample_rate"), frames=item.get("frames"))
+    if operation in {"recording", "organism_recording"} or item.get("source_type") == "organism":
+        return dict(kind="chamber", operation=operation or "organism_recording",
+                    partial=bool((item.get("operation_params") or {}).get("incomplete")))
+    return None
+
+
+def _project(rows, children=None):
     items = []
-    for item in rows[offset:offset + limit]:
+    for item in rows:
         lineage = item.get("lineage") or {}
-        context = (lineage.get("operation_params") or {}).get("generation_context") or {}
+        context = (
+            item.get("generation_context")
+            or (lineage.get("operation_params") or {}).get("generation_context")
+            or {}
+        )
         items.append(
             {
                 "key": library_key(item),
+                **({"retained": retained} if (retained := _retained(item)) else {}),
                 "sound_id": item["sound_id"],
                 "title": (
                     f"Memory composition · {len(context.get('memory_influences', []))} records"
@@ -168,7 +183,7 @@ def sounds(offset: int = 0, limit: int = 5000):
                     ("stable_audio", "stability", "synthesis", "mock", "ace_step", "research")
                 )
                 else item.get("source_type") or "audio",
-                "parents": item.get("parents") or [],
+                "parents": item.get("parents") or lineage.get("parents") or [],
                 "memory_influences": context.get("memory_influences") or [],
                 "memory_ids": item.get("memory_ids") or [],
                 "seed": item.get("seed"),
@@ -181,9 +196,189 @@ def sounds(offset: int = 0, limit: int = 5000):
                 "reasoning_decision_id": context.get("reasoning_decision_id"),
             }
         )
-    for item in items:
-        item["children"] = children.get(item["sound_id"], [])
-    return {"items": items, "count": len(items), "total_count": len(rows), "offset": offset, "limit": limit}
+        items[-1]["children"] = (
+            children.get(item["sound_id"], [])
+            if children is not None
+            else item.get("children") or []
+        )
+    return items
+
+
+def _generation(rows):
+    return (
+        getattr(rows, "revision", None)
+        or hashlib.sha256(json.dumps(rows, default=str).encode()).hexdigest()
+    )
+
+
+@router.get("/library")
+def sounds(
+    offset: int = 0,
+    limit: int = 5000,
+    text: str = "",
+    kind: str = "",
+    sort: Literal["recent", "oldest", "title"] = "recent",
+    revision: str = "",
+    known_revision: str = "",
+    compact: bool = False,
+    key: str = "",
+    sound_id: str = "",
+    parent: str = "",
+    sha256: str = "",
+):
+    offset, limit = max(0, offset), max(1, min(5000, limit))
+    if (
+        len(text) > 256
+        or len(kind) > 80
+        or len(sound_id) > 500
+        or len(parent) > 500
+        or any(v and not re.fullmatch("[a-f0-9]{64}", v) for v in (key, sha256))
+        or sum(bool(v) for v in (key, sound_id, parent, sha256)) > 1
+    ):
+        raise HTTPException(422, "Invalid library selection")
+    direct = bool(key or sound_id or parent)
+    source = (
+        library_lookup(
+            keys=[key] if key else (),
+            sounds=[sound_id] if sound_id else (),
+            parents=[parent] if parent else (),
+        )
+        if direct
+        else library_items()
+    )
+    generation = hashlib.sha256(
+        json.dumps(
+            [_generation(source), text, kind, sort, key, sound_id, parent, sha256, compact]
+        ).encode()
+    ).hexdigest()
+    if revision and revision != generation:
+        raise HTTPException(409, "Library changed. Refresh before continuing.")
+    if known_revision == generation and not sha256:
+        return dict(unchanged=True, revision=generation)
+    rows = [i for i in source if i.get("audio_exists") and i.get("audio_file")]
+    children = None
+    if not direct:
+        children = {}
+        for row in rows:
+            for p in row.get("parents") or []:
+                if isinstance(p, str):
+                    children.setdefault(p, []).append(row["sound_id"])
+    if sha256:
+        rows = by_digest(source, sha256)
+    if sort == "oldest":
+        rows.reverse()
+    if text or kind or sort == "title":
+        projected = _project(rows, children)
+        needle = text.casefold()
+        rows = [
+            r
+            for r in projected
+            if (not kind or r["kind"] == kind or (r.get("retained") or {}).get("kind") == kind)
+            and (
+                not needle
+                or needle
+                in " ".join(
+                    map(
+                        str,
+                        [
+                            r["title"],
+                            r["sound_id"],
+                            r["model"],
+                            *r["parents"],
+                            *r["memory_ids"],
+                            *r["tags"],
+                            *(
+                                m.get("record_id")
+                                for m in r["memory_influences"]
+                                if isinstance(m, dict)
+                            ),
+                        ],
+                    )
+                ).casefold()
+            )
+        ]
+        if sort == "title":
+            rows.sort(key=lambda r: (str(r["title"]).casefold(), r["key"]))
+        items = rows[offset : offset + limit]
+    else:
+        items = _project(rows[offset : offset + limit], children)
+    if compact:
+        for item in items:
+            # Menus need lineage IDs and the audification mapping. Load full evidence on inspection.
+            item["memory_influences"] = [
+                {"record_id": m["record_id"]}
+                for m in item["memory_influences"]
+                if isinstance(m, dict) and m.get("record_id")
+            ]
+            receipt = item["generation_receipt"]
+            item["generation_receipt"] = (
+                {"audification": receipt["audification"]} if "audification" in receipt else {}
+            )
+            item.pop("source", None)
+            item.pop("inpaint_ranges", None)
+    return dict(
+        items=items,
+        count=len(items),
+        total_count=len(rows),
+        offset=offset,
+        limit=limit,
+        has_more=offset + len(items) < len(rows),
+        revision=generation,
+    )
+
+
+@router.get("/library/acoustic")
+def acoustic_inventory(
+    request: Request,
+    offset: int = 0,
+    limit: int = 512,
+    revision: str = "",
+    known_revision: str = "",
+):
+    """Local service-to-service manifest. The browser library never receives paths."""
+    if (
+        request.headers.get("origin")
+        or request.headers.get("sec-fetch-site")
+        or (
+            request.client
+            and request.client.host not in {"127.0.0.1", "::1", "localhost", "testclient"}
+        )
+    ):
+        raise HTTPException(403, "Local acoustic owner only")
+    source = library_items()
+    generation = _generation(source)
+    if revision and generation != revision:
+        raise HTTPException(409, "Library changed during inventory")
+    if known_revision == generation:
+        return dict(unchanged=True, revision=generation)
+    offset, limit = max(0, offset), max(1, min(limit, 1024))
+    rows = [r for r in source if r.get("audio_exists") and r.get("audio_file")]
+    items = []
+    for row in rows[offset : offset + limit]:
+        info = _project([row])[0]
+        try:
+            path = admitted_audio_path(row)
+        except (HTTPException, OSError) as exc:
+            raise HTTPException(409, "Library audio changed during inventory") from exc
+        influences = info["memory_influences"]
+        if any(not isinstance(i, dict) or not i.get("record_id") for i in influences):
+            raise HTTPException(409, "Unverifiable memory influence")
+        refs = sorted(set(info["memory_ids"] + [i["record_id"] for i in influences]))
+        items.append(
+            {
+                **{k: info[k] for k in ("key", "sound_id", "kind", "parents", "title", "tags")},
+                "path": str(path),
+                "memory_ids": refs,
+                "source": info["source"],
+            }
+        )
+    return dict(
+        items=items,
+        total_count=len(rows),
+        offset=offset,
+        revision=generation,
+        has_more=offset + len(items) < len(rows),
+    )
 
 
 @router.get("/library/by-memory/{record_id}")
@@ -348,13 +543,8 @@ def job_sounds(job_id: str):
             raise HTTPException(404, "Generation job unavailable") from exc
     if hasattr(job, "model_dump"):
         job = job.model_dump()
-    files = {str(storage.resolve_path(p)) for p in job.get("audio_files", [])}
-    keys = {
-        library_key(item)
-        for item in library_items()
-        if item.get("audio_file") and str(storage.resolve_path(item["audio_file"])) in files
-    }
-    return {"items": [item for item in sounds()["items"] if item["key"] in keys]}
+    files = list(dict.fromkeys(str(storage.resolve_path(p)) for p in job.get("audio_files", [])))
+    return {"items": _project(library_lookup(paths=files))}
 
 
 @router.get("/capabilities")
