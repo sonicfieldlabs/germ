@@ -26,8 +26,9 @@ Build and launch:
 apps/macos/script/build_and_run.sh
 ```
 
-`--build-only` stages `apps/germ.app` without launching it, so the runnable
-bundle is visible beside the repository's app sources. The icon and brand PNG
+`--build-only` stages `apps/germ.app`. It leaves running windows and their
+recordings alone. Use `GERM_BUILD_CONFIGURATION=release` for an optimized
+build. Launching the bundle normally reuses an existing instance. The icon and brand PNG
 family are generated deterministically by `script/make_icon.py` (stdlib-only
 Python + `iconutil`). The vector sources are `Resources/AppIcon.svg` and
 `docs/assets/germ-logo-{light,dark}.svg`; the same centered-culture geometry
@@ -37,18 +38,17 @@ lower-right opening around three centered cells.
 
 ## One Daemon, One Dashboard
 
-The main window embeds the daemon's own dashboard
-(`http://127.0.0.1:5178/dashboard`) in a WKWebView, so the mac app and the
-browser render the exact same page and cannot diverge: same Chamber, same
-modules and connections, same library, same providers.
+The main window embeds the daemon's dashboard
+(`http://127.0.0.1:5178/dashboard`) in a WKWebView. The browser and the
+mac app share the daemon's library, named sessions and current graph.
+Each surface loads a revision before autosave. A conflicting save keeps
+local edits and offers a named copy or an explicit reload of the shared graph.
 
-Cross-surface session continuity comes from the daemon, not the WebView:
-the dashboard autosaves the live graph to `PUT /sessions/current` (debounced)
-and restores it on boot when its own graph is empty, and named sessions live
-at `/sessions` under `output/sessions/`. Opening the mac app after patching in
-a browser (or the other way around) restores the same modules and
-connections. Both surfaces write last-writer-wins; the `client_id` field
-records which surface saved last.
+Each browser profile and the WebView have separate IndexedDB stores.
+Microphone recordings and local file drops stay in that store. Other
+surfaces show missing local sources while preserving the graph. Use the
+Local audio section of Sessions & Snapshots to back up a take before
+clearing site data or moving to another profile.
 
 The WKWebView grants microphone capture natively (macOS permission still
 applies) so the Chamber's Record module works in-app, saves the dashboard's
@@ -58,6 +58,11 @@ native display-sharing picker; choose a display or app and include its audio,
 subject to the normal macOS Screen Recording permission.
 
 ## Supervision
+
+The bundle contains the shell only. On a machine without a checkout, start
+the Python service separately and enter its base URL in Settings. Press
+Return or Apply to change the connection. For managed startup, install the
+[local dependencies](local_setup.md) in a trusted checkout.
 
 If no daemon is reachable at launch, the shell locates the repository root by
 walking up from the bundle/current directory or by reading
@@ -73,7 +78,12 @@ The shell stops only processes it started itself — on explicit Stop Managed
 Daemon and on app quit. A small standard-library process supervisor watches
 the owning app PID and tears down the uvicorn process group if the app exits
 unexpectedly, so managed daemons cannot be orphaned. A daemon
-already running outside the shell is observed over HTTP and never owned.
+already running outside the shell stays under its original owner's control.
+Stop keeps the managed process handle until exit. A health reconnect leaves
+the open graph in place. Closing a window checks its own dashboard. Before a manual reload, server
+change, stop or quit, the shell checks all embedded windows for pending work. Separate browser
+clients cannot participate in that check. Finish their work before stopping
+a shared server.
 
 ## Menu Bar & Settings
 
@@ -87,8 +97,6 @@ preferences.
 
 ## Current Limits
 
-- The shell is unsigned by default; see oída's
-  `docs/macos-signing-notarization.md` for the Developer ID flow (the same
-  script layout applies).
+- The local build uses an ad hoc signature and has no Developer ID notarization.
 - The shell adds no audio processing of its own — everything sonic stays in
   the dashboard's engine and the Python DSP routes.

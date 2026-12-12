@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+from threading import Lock
 
 import httpx
 
@@ -13,6 +14,28 @@ class GermClient:
     def __init__(self, base_url: str = DEFAULT_BASE_URL, timeout: float = 600.0) -> None:
         self.base_url = base_url.rstrip("/")
         self.client = httpx.Client(timeout=timeout)
+        self._binding: dict[str, str] | None = None
+        self._identity_lock = Lock()
+
+    def _post(self, path: str, payload: dict) -> dict:
+        # Pin once. Never automatically retry a write after a stale binding.
+        with self._identity_lock:
+            if self._binding is None:
+                identity = self.client.get(f"{self.base_url}/owner/identity").raise_for_status().json()
+                if identity.get("owner") != "germ" or identity.get("mode") not in {"legacy", "workspace"}:
+                    raise ValueError("Unexpected GERM owner")
+                headers = {}
+                if identity["mode"] == "workspace":
+                    if not all(identity.get(k) for k in ("workspace_id", "generation", "binding")):
+                        raise ValueError("Incomplete GERM workspace identity")
+                    headers = {
+                        "X-Khipu-Workspace": identity["workspace_id"],
+                        "X-Khipu-Generation": str(identity["generation"]),
+                        "X-Khipu-Binding": identity["binding"],
+                    }
+                self._binding = headers
+        response = self.client.post(f"{self.base_url}{path}", json=payload, headers=self._binding)
+        return response.raise_for_status().json()
 
     def close(self) -> None:
         self.client.close()
@@ -41,7 +64,7 @@ class GermClient:
 
     def submit_job(self, mode: str, request: dict) -> dict:
         payload = {"mode": mode, "request": request}
-        return self.client.post(f"{self.base_url}/jobs/submit", json=payload).raise_for_status().json()
+        return self._post("/jobs/submit", payload)
 
     def job(self, job_id: str) -> dict:
         return self.client.get(f"{self.base_url}/jobs/{job_id}").raise_for_status().json()
@@ -64,7 +87,7 @@ class GermClient:
             "seed": seed,
             "output_name": output_name,
         }
-        return self.client.post(f"{self.base_url}/generate", json=payload).raise_for_status().json()
+        return self._post("/generate", payload)
 
     def audio_to_audio(
         self,
@@ -84,7 +107,7 @@ class GermClient:
             "duration": duration,
             "init_noise_level": init_noise_level,
         }
-        return self.client.post(f"{self.base_url}/audio-to-audio", json=payload).raise_for_status().json()
+        return self._post("/audio-to-audio", payload)
 
     def inpaint(
         self,
@@ -104,7 +127,7 @@ class GermClient:
             "inpaint_ranges": ranges,
             "duration": duration,
         }
-        return self.client.post(f"{self.base_url}/inpaint", json=payload).raise_for_status().json()
+        return self._post("/inpaint", payload)
 
     def continue_audio(
         self,
@@ -125,7 +148,7 @@ class GermClient:
             "target_duration": target_duration,
             "duration": target_duration,
         }
-        return self.client.post(f"{self.base_url}/continue", json=payload).raise_for_status().json()
+        return self._post("/continue", payload)
 
 
 # Backward-compatible import for clients built before the public rename.

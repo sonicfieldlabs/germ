@@ -57,11 +57,11 @@ LoRA loading is implemented through the official package helpers when present. I
 the installed package changes those helper names, the endpoint returns a clear error
 rather than failing silently.
 
-The `lora` list on each generation request is authoritative. The Python model keeps
-loaded adapter objects for reuse, but germ resets every loaded strength to zero before
-enabling only the requested adapters at their exact indices. This prevents a strain
-removed from the UI from leaking invisibly into a later render. An omitted strength
-uses the upstream default of `1.0`; `step_range` is MLX-only.
+Each request selects its adapters in order. The Python provider reuses an exact
+match by resolved path and SHA-256, resets strengths, and removes previous
+slots before loading a different ordered list. An omitted strength uses 1.0.
+Duplicate paths and Python step ranges are rejected. The receipt identifies
+each active slot, digest and strength. A partial load invalidates the model.
 
 Cancellation asymmetry: queued Python-provider jobs can be cancelled before they
 start, but a running Python render may finish normally because the in-process
@@ -95,6 +95,18 @@ multi-region inpainting by running ranges sequentially: range 1 writes an
 intermediate file, range 2 uses that file as its source, and the final range writes
 the requested output. Metadata records `multi_range_strategy`,
 `intermediate_files`, commands, return codes, and per-range seeds.
+
+A runtime must declare `--lora` in its Python command parser for MLX adapters.
+Check the selected model's `controls.lora` in the provider response. The
+bundled runtime can lack this option even when generation works.
+
+`GERM_MLX_BATCH_RESIDENCY=1` opts into weight reuse within a single text job
+of two to four small SFX or music takes up to 30 seconds each with no adapters.
+This can increase peak memory. The same 12,288 MiB admission reservation and
+process-group cancellation apply. The timeout covers the entire shared child.
+Weights leave memory at child exit. Other jobs retain one process per take.
+The optional `mlx_profile` fields use seconds or milliseconds as named.
+Batch wall time covers all takes and peak memory is the process high-water mark.
 
 ## Stability API Provider
 

@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from akousma.resource_admission import admitted
+from akousma.residency import ResidentPool
 
 from server.providers.base import AudioGenerationProvider, admission_checkpoint
 from server.research.deployment import deployment, sha
@@ -34,9 +35,9 @@ class ResearchProvider(AudioGenerationProvider):
 
     def load_model(self, model_id, device="cpu"):
         deployment(model_id, verify=True)
-        self.loaded_model_id = model_id
+        self.loaded_model_id = None
         self.current_device = "cpu"
-        return dict(status="loaded", model=model_id, provider=self.provider_id, device="cpu")
+        return dict(status="ready", model=model_id, provider=self.provider_id, device="cpu")
 
     def generate(self, request):
         raise ValueError("Research instruments require a Library source")
@@ -46,6 +47,11 @@ class ResearchProvider(AudioGenerationProvider):
 
     @admitted("germ", checkpoint=admission_checkpoint)
     def audio_to_audio(self, request):
+        with ResidentPool("germ").use("research_provider", 20480,
+                                       checkpoint=lambda: admission_checkpoint(self, request)):
+            return self._run_reserved(request)
+
+    def _run_reserved(self, request):
         import soundfile as sf
 
         from server.research.requests import Controls
@@ -227,8 +233,8 @@ class ResearchProvider(AudioGenerationProvider):
             self.storage.record_result(value)
             return value
         except Exception:
-            for path in (audio, metadata):
-                if path is not None:
-                    path.unlink(missing_ok=True)
-            shutil.rmtree(target, ignore_errors=True)
+            if audio and metadata:
+                self.storage.discard_uncommitted([(audio, metadata)])
+            if not (target / "manifest.json").exists() and not (metadata and metadata.exists()):
+                shutil.rmtree(target, ignore_errors=True)
             raise

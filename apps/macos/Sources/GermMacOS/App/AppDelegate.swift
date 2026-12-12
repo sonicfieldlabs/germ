@@ -11,7 +11,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    /// Route shell/build-script termination through AppKit so
+    private var checkingTermination = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !checkingTermination else { return .terminateLater }
+        checkingTermination = true
+        Task { @MainActor in
+            let allowed = await DashboardProtection.canLeave()
+            self.checkingTermination = false
+            sender.reply(toApplicationShouldTerminate: allowed)
+        }
+        return .terminateLater
+    }
+
+    /// Route termination through AppKit so
     /// `willTerminateNotification` runs and the app can stop only the daemon
     /// process it owns before exiting.
     private func installGracefulTerminationHandler(for signalNumber: Int32) {

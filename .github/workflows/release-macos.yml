@@ -28,17 +28,26 @@ jobs:
           persist-credentials: false
 
       - name: Build GERM.app bundle
-        run: apps/macos/script/build_and_run.sh --build-only
+        env:
+          GERM_BUILD_CONFIGURATION: release
+        run: |
+          apps/macos/script/build_and_run.sh --build-only
+          codesign --verify --deep --strict apps/germ.app
+          lipo -verify_arch arm64 apps/germ.app/Contents/MacOS/germ-macos
 
       - name: Package zip, dmg, SHA256SUMS, and appcast.xml
         id: pkg
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
         run: |
           VERSION="$(awk -F'"' '/^version = / {print $2; exit}' pyproject.toml)"
-          TAG="${{ inputs.tag }}"
+          TAG="$REQUESTED_TAG"
+          [[ -z "$TAG" || "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
           if [[ -z "$TAG" && "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
           fi
           TAG="${TAG:-v${VERSION}}"
+          [[ "$TAG" == "v$VERSION" ]] || { echo "Tag must match the package version" >&2; exit 1; }
           mkdir -p dist-release
           ZIP="dist-release/GERM-${VERSION}-macOS-arm64.app.zip"
           DMG="dist-release/GERM-${VERSION}-macOS-arm64.dmg"
@@ -76,7 +85,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${{ steps.pkg.outputs.tag }}"
+          TAG="$GITHUB_REF_NAME"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist-release/* --clobber
           else

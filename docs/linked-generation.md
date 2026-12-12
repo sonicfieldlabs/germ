@@ -1,6 +1,6 @@
-# Linked generation (G1/G3)
+# Linked generation
 
-`POST /akousma/derivation/generate` extends the G6/G4 planning endpoint with execution
+`POST /akousma/derivation/generate` extends the derivation endpoint with execution
 through GERM's existing provider runner. It creates no second queue or model adapter.
 The route is synchronous and returns the ordinary job result plus explicit output links
 and gaps. A repeated request starts another generation; there is no retry deduplication.
@@ -64,8 +64,8 @@ reference-validator tests are separate from provider competence or policy verifi
 output link exists. The returned pass is bound to the generated Akousma ID and output
 hash. Failure remains a separate subsequent-listening error; generation stays complete.
 The bridge records its existing GERM metadata context; this route requests no canonical
-listening retention and creates no decision record. G8 owns retained decisions, and
-G5 now supplies the shared bounded runner and [lifecycle controls](job-lifecycle.md). No inherited hearing or improvement
+listening retention and creates no decision record. See [retained decisions](generation-decisions.md) and
+[job lifecycle controls](job-lifecycle.md). No inherited hearing or improvement
 in sound quality follows merely from a returned interpretation.
 
 Local tests use real mock-provider PCM and the MASA offline reference validator. Oída

@@ -11,7 +11,7 @@ provider accountability, safety, accessibility, or reproducibility.
 3. Install the model-free development environment:
 
    ```bash
-   uv sync --extra dev
+   uv sync --locked --extra dev
    ```
 
 4. Develop against the mock provider unless the change specifically concerns
@@ -63,17 +63,16 @@ acceptance criteria and which contract they touch.
 ## Local Checks
 
 ```bash
-uv run pytest -q
-uv run ruff check server tests
-node --check dashboard/static/app.js
-node --check dashboard/static/dish.js
-node --check dashboard/static/micro_forms.js
-node --check dashboard/static/micro_render.js
-node --check dashboard/static/micro_unicode.js
-node --check dashboard/static/ui_utils.js
-node --check dashboard/static/wavetable_synth.js
+uv run --no-sync python scripts/verify_vendor.py
+uv run --no-sync pytest -q
+uv run --no-sync ruff check server tests scripts clients
 node scripts/smoke_dashboard.mjs
+uv run --no-sync python scripts/baseline.py
 ```
+
+Run these checks after installing the development extra. See the
+[isolated baseline procedure](docs/baseline.md) for wheel verification before
+installation, testing the packaged app and interpreting the timings.
 
 Use `./launch_germ.command` and the mock provider for a manual dashboard smoke
 test. Do not place the resulting runtime data in Git.

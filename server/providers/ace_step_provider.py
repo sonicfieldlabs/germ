@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import time
 from akousma.resource_admission import admitted
+from akousma.residency import ResidentPool
 from server.providers.base import AudioGenerationProvider, admission_checkpoint
 from server.schemas import GenerationResult
 from server.ace.deployment import deployment, music_parameters, sha
@@ -31,13 +32,13 @@ class ACEStepProvider(AudioGenerationProvider):
         if model_id != "acestep-v15-turbo":
             raise ValueError("Unknown ACE-Step checkpoint")
         deployment(verify=True)
-        self.loaded_model_id = model_id
+        self.loaded_model_id = None
         self.current_device = "mlx/mps"
         return dict(
             provider=self.provider_id,
             model=model_id,
             device=self.current_device,
-            status="loaded",
+            status="ready",
             detail="Prepared isolated Turbo worker; weights load per job",
         )
 
@@ -55,7 +56,14 @@ class ACEStepProvider(AudioGenerationProvider):
 
     @admitted("germ", checkpoint=admission_checkpoint)
     def _run(self, request, mode):
+        with ResidentPool("germ").use("ace_step_provider", 16384,
+                                       checkpoint=lambda: admission_checkpoint(self, request)):
+            return self._run_reserved(request, mode)
+
+    def _run_reserved(self, request, mode):
+        started = time.monotonic()
         config = deployment(verify=True)
+        verification = time.monotonic() - started
         if (
             request.model != "acestep-v15-turbo"
             or request.batch_size != 1
@@ -126,6 +134,7 @@ class ACEStepProvider(AudioGenerationProvider):
                     )
                 )
                 with (root / "worker.log").open("w") as log:
+                    started = time.monotonic()
                     process = subprocess.Popen(
                         [config["python"], str(worker), str(req), str(receipt)],
                         env={
@@ -156,6 +165,7 @@ class ACEStepProvider(AudioGenerationProvider):
                                 if "Conditioning exceeds the encoder token limit" in detail
                                 else "ACE-Step generation failed; no output admitted"
                             )
+                        completed = time.monotonic()
                         value = json.loads(receipt.read_text())
                         import soundfile as sf
                         import numpy as np
@@ -192,6 +202,9 @@ class ACEStepProvider(AudioGenerationProvider):
                     extra={
                         "ace_step": {
                             **value,
+                            "verification_s": verification,
+                            "worker_s": completed - started,
+                            "validation_s": time.monotonic() - completed,
                             "revision": config["revision"],
                             "runtime_commit": config["runtime_commit"],
                             "evaluation_sha256": config["evaluation_sha256"],

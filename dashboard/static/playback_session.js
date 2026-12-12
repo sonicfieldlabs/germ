@@ -1,9 +1,11 @@
 // Session-only playback opt-in. Never serialize into patches, presets or imported state.
+import { workspaceFetch } from "./workspace_client.js";
 let enabled = false;
 let timeout;
 const contexts = new Set();
 function lock() {
   enabled = false;
+  window.dispatchEvent(new Event("germ-playback-locked"));
   button.textContent = "Enable playback for 15 minutes";
   document.querySelectorAll("audio,video").forEach(media => media.pause());
   contexts.forEach(context => { if(context.state !== "closed") void context.suspend(); });
@@ -21,8 +23,15 @@ text.textContent = "Spectral scope may be beyond 20 Hz–20 kHz or unknown. Brow
 panel.append(button, text);
 document.body.prepend(panel);
 button.onclick = async () => {
-  const response = await fetch("/playback-session", {method: enabled ? "DELETE" : "POST"});
-  if (!response.ok) { text.textContent = "Playback session could not be changed."; return; }
+  button.disabled = true;
+  const response = await workspaceFetch(location.origin, "/playback-session",
+    {method: enabled ? "DELETE" : "POST"}).catch(() => null);
+  button.disabled = false;
+  if (!response?.ok) {
+    lock();
+    text.textContent = "Playback is locked. Check the workspace and reload before trying again.";
+    return;
+  }
   enabled = !enabled;
   button.textContent = enabled ? "Lock playback" : "Enable playback for 15 minutes";
   document.querySelectorAll("audio,video").forEach(media => { media.pause(); if(enabled) media.load(); });

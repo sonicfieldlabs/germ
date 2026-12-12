@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
+from server.audio_format import WIDTH
 from server.identity import PRODUCT_NAME, __version__
 
 
@@ -126,16 +127,30 @@ def _qualified(value: Any, *, missing: str = "not_applicable") -> dict[str, Any]
     return _known(value)
 
 
+def _wave_encoding(subtype: str | None) -> dict[str, Any]:
+    if not isinstance(subtype, str) or subtype not in WIDTH:
+        return {}
+    if subtype in {"FLOAT", "DOUBLE"}:
+        encoding = "IEEE floating point little-endian"
+    elif subtype == "PCM_U8":
+        encoding = "PCM unsigned integer"
+    else:
+        encoding = "PCM signed integer little-endian"
+    return {"encoding": _known(encoding), "bitDepth": _known(WIDTH[subtype] * 8)}
+
+
 def _audio_technical(metadata: dict[str, Any]) -> dict[str, Any]:
     duration = metadata.get("duration")
     sample_rate = metadata.get("sample_rate")
+    output = metadata.get("audio_io", {}).get("output", {})
+    channels = output.get("channels", metadata.get("channels"))
     return {
         "durationSeconds": (
             _known(duration)
             if isinstance(duration, (int, float)) and duration >= 0
             else _unknown("Duration was not committed in the GERM record.", "not_recorded")
         ),
-        "channels": _unknown(
+        "channels": _known(channels) if isinstance(channels, int) and channels > 0 else _unknown(
             "Channel count is not asserted by the GERM generation record.",
             "not_recorded",
         ),
@@ -145,6 +160,7 @@ def _audio_technical(metadata: dict[str, Any]) -> dict[str, Any]:
             else _unknown("Sample rate was not committed in the GERM record.", "not_recorded")
         ),
         "encoding": _known("WAVE audio; exact encoding is not asserted by this crosswalk"),
+        **_wave_encoding(output.get("subtype") or metadata.get("output_subtype") or metadata.get("subtype")),
         "spatialFormat": _unknown(
             "Spatial format is not asserted by the GERM generation record.",
             "not_recorded",
@@ -603,6 +619,7 @@ def build_analysis_record(artifact: dict[str, Any]) -> dict[str, Any]:
             "fftSize": artifact.get("fft_size"),
             "maxSpectralFrames": artifact.get("max_frames"),
             "analysisState": analysis.get("analysisState"),
+            "analysisChannel": analysis.get("analysisChannel"),
         },
     }
     window = {"kind": "temporal", "unit": "s", "start": 0, "end": max(0.0, duration)}
@@ -653,12 +670,14 @@ def build_analysis_record(artifact: dict[str, Any]) -> dict[str, Any]:
         }
         for index, (metric, value, unit, uncertainty) in enumerate(measurement_specs)
     ]
+    source_format = artifact.get("audio_io", {}).get("source", {})
+    subtype = source_format.get("subtype", "")
     source_audio = {
         "durationSeconds": _known(duration),
         "channels": _known(channels),
         "sampleRateHz": _known(sample_rate),
-        "bitDepth": _known(16),
-        "encoding": _known("PCM signed integer little-endian"),
+        "encoding": _unknown("Source encoding was not recorded.", "not_recorded"),
+        **_wave_encoding(subtype),
         "spatialFormat": _known("mono" if channels == 1 else "stereo"),
         "levelContext": _unknown(
             "No calibrated playback or capture level accompanies the analysis.",
@@ -697,12 +716,14 @@ def build_analysis_record(artifact: dict[str, Any]) -> dict[str, Any]:
                 "type": "masa:Representation",
                 "role": "source-representation",
                 "mediaType": "audio/wav",
-                "format": _known("16-bit PCM WAVE accepted by GERM Matter Analysis"),
+                "format": _known(f"{subtype} WAVE".strip()),
                 "availability": "available",
                 "locator": _known(input_audio_path),
-                "integrity": _unknown(
-                    "The sidecar does not hash the separately stored audio bytes.",
-                    "not_bundled",
+                "integrity": (
+                    _known({"algorithm": "sha-256", "digest": source_format["sha256"],
+                            "byteLength": source_format["byte_length"], "status": "verified"})
+                    if source_format.get("sha256") and source_format.get("byte_length")
+                    else _unknown("No source digest recorded.", "not_bundled")
                 ),
                 "policyRefs": [policy_id],
                 "disclosure": "private",

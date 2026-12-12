@@ -1,36 +1,48 @@
 from __future__ import annotations
 
-import array
 import hashlib
 import json
 import math
 import shutil
 import subprocess
-import sys
 import tempfile
-import wave
-from dataclasses import dataclass
+import time
+from collections import OrderedDict
+from dataclasses import dataclass, replace
+from fractions import Fraction
 from pathlib import Path
-from typing import Any, MutableSequence, Sequence
+from typing import Any
 
+import numpy as np
 from fastapi import APIRouter, HTTPException
 
+from server.audio_effects import time_pitch
+from server.audio_format import (
+    BLOCK,
+    MAX_BUFFER_BYTES,
+    WaveInfo,
+    peak_level,
+    read_wav,
+    reducing_depth,
+    write_wav,
+)
+from server.rate_conversion import RESAMPLER, check_size, resample
 from server.registry import settings, storage
 from server.schemas import GenerationResult, TimeClock, TimeRenderRequest, TimeRenderSource
-
 
 router = APIRouter()
 
 TIME_RENDER_MODE = "time-render"
 TIME_RENDER_PROVIDER = "local"
 TIME_RENDER_MODEL = "time-renderer"
-TARGET_PEAK = 32767.0 * 0.98
+TARGET_PEAK = 32767.0 * 0.98 / 32768
 MAX_TIME_RENDER_SECONDS = 380.0
 
 
 @dataclass(frozen=True)
 class WavPayload:
-    samples: array.array
+    samples: np.ndarray
+    original: WaveInfo
     sample_rate: int
     channels: int
     frames: int
@@ -63,10 +75,6 @@ def time_clock_summary(clock: TimeClock) -> dict[str, Any]:
     }
 
 
-def _clip_sample(value: float) -> int:
-    return max(-32768, min(32767, int(round(value))))
-
-
 def _ensure_output_path(path: Path, label: str) -> None:
     try:
         path.relative_to(settings.output_root.resolve())
@@ -88,69 +96,33 @@ def _resolve_render_source(source: TimeRenderSource) -> Path:
     return path
 
 
-def _read_wav_payload(source: TimeRenderSource, path: Path, clock: TimeClock, label: str) -> WavPayload:
-    try:
-        file_size = path.stat().st_size
-    except OSError as exc:
-        raise HTTPException(status_code=422, detail=f"cannot inspect WAV source: {label}") from exc
-    if file_size > settings.max_upload_bytes:
-        raise HTTPException(status_code=413, detail=f"WAV source exceeds the size limit: {label}")
-    try:
-        with wave.open(str(path), "rb") as wav:
-            channels = wav.getnchannels()
-            sample_width = wav.getsampwidth()
-            sample_rate = wav.getframerate()
-            frames = wav.getnframes()
-            compression = wav.getcomptype()
-            raw = wav.readframes(frames)
-    except (EOFError, wave.Error) as exc:
-        raise HTTPException(status_code=422, detail=f"invalid WAV source: {label}") from exc
-
-    if compression != "NONE":
-        raise HTTPException(status_code=422, detail=f"compressed WAV sources are not supported: {label}")
-    if sample_width != 2:
-        raise HTTPException(status_code=422, detail=f"only 16-bit PCM WAV sources are supported: {label}")
-    if sample_rate != clock.sample_rate:
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                f"{label} sample rate {sample_rate} does not match clock sample rate "
-                f"{clock.sample_rate}"
-            ),
-        )
-    if channels not in {1, 2}:
-        raise HTTPException(status_code=422, detail=f"only mono or stereo WAV sources are supported: {label}")
-    if frames <= 0:
-        raise HTTPException(status_code=422, detail=f"WAV source is empty: {label}")
-    if frames > sample_rate * MAX_TIME_RENDER_SECONDS:
-        raise HTTPException(
-            status_code=422,
-            detail=f"WAV source exceeds {MAX_TIME_RENDER_SECONDS:g} seconds: {label}",
-        )
-
-    samples = array.array("h")
-    samples.frombytes(raw)
-    if sys.byteorder != "little":
-        samples.byteswap()
-    if len(samples) != frames * channels:
-        raise HTTPException(status_code=422, detail=f"WAV source has invalid sample data: {label}")
+def _read_wav_payload(
+    source: TimeRenderSource, path: Path, clock: TimeClock, budget: int
+) -> WavPayload:
+    buffer = read_wav(
+        path,
+        max_bytes=settings.max_upload_bytes,
+        max_channels=2,
+        buffer_limit=min(budget, MAX_BUFFER_BYTES),
+    )
+    samples = resample(
+        buffer.frames,
+        buffer.sample_rate,
+        clock.sample_rate,
+        buffer_limit=min(budget, MAX_BUFFER_BYTES),
+    )
     return WavPayload(
-        samples=samples,
-        sample_rate=sample_rate,
-        channels=channels,
-        frames=frames,
-        source=source,
-        path=path,
+        samples, buffer.source, clock.sample_rate, buffer.channels, len(samples), source, path
     )
 
 
-def _read_source_wav(source: TimeRenderSource, clock: TimeClock) -> WavPayload:
-    path = _resolve_render_source(source)
-    return _read_wav_payload(source, path, clock, source.id)
-
-
 def _event_start_frame(tick: int, clock: TimeClock) -> int:
-    seconds = ((tick - clock.loop_start_tick) / clock.ppq) * clock.seconds_per_beat()
+    # Piecewise-linear swing keeps the endpoints of each pair fixed.
+    grid = clock.ppq * {"1/4":1,"1/8":.5,"1/16":.25,"1/32":.125,"triplet":1/3}[clock.snap_division]
+    relative = tick - clock.loop_start_tick
+    pair = relative % (2*grid)
+    offset = min(pair,2*grid-pair)*clock.swing*.5
+    seconds = ((relative + offset) / clock.ppq) * clock.seconds_per_beat()
     return int(round(seconds * clock.sample_rate))
 
 
@@ -163,7 +135,7 @@ def _gain_for_pan(gain: float, pan: float) -> tuple[float, float]:
 
 def _mix_event(
     *,
-    output: MutableSequence[float],
+    output: np.ndarray,
     output_frames: int,
     payload: WavPayload,
     start_frame: int,
@@ -180,7 +152,7 @@ def _mix_event(
     if start_frame >= output_frames:
         return
     left_gain, right_gain = _gain_for_pan(gain, pan)
-    rate = 2 ** (pitch_semitones / 12.0)
+    ratio = Fraction(2 ** (-pitch_semitones / 12.0)).limit_denominator(512)
     source_start = int(round((source_start_sec or 0.0) * payload.sample_rate))
     source_end = (
         int(round(source_end_sec * payload.sample_rate))
@@ -192,45 +164,34 @@ def _mix_event(
     source_span = source_end - source_start
     if source_span <= 0:
         return
-    available_output_frames = math.ceil(source_span / max(rate, 0.001))
+    available_output_frames = math.ceil(source_span * ratio)
     if duration_frames is not None:
         available_output_frames = min(available_output_frames, max(0, duration_frames))
     frames_to_mix = min(available_output_frames, output_frames - max(0, start_frame))
     if frames_to_mix <= 0:
         return
-    fade_in_frames = min(frames_to_mix // 2, int(round((fade_in_ms / 1000.0) * payload.sample_rate)))
-    fade_out_frames = min(frames_to_mix // 2, int(round((fade_out_ms / 1000.0) * payload.sample_rate)))
+    fade_in_frames = min(
+        frames_to_mix // 2, int(round((fade_in_ms / 1000.0) * payload.sample_rate))
+    )
+    fade_out_frames = min(
+        frames_to_mix // 2, int(round((fade_out_ms / 1000.0) * payload.sample_rate))
+    )
 
-    for local_frame in range(frames_to_mix):
-        offset = int(math.floor(local_frame * rate))
-        if offset >= source_span:
-            break
-        source_frame = source_end - 1 - offset if reverse else source_start + offset
-        source_index = source_frame * payload.channels
-        output_index = (start_frame + local_frame) * 2
-        if output_index < 0:
-            continue
-        if payload.channels == 1:
-            left_sample = right_sample = payload.samples[source_index]
-        else:
-            left_sample = payload.samples[source_index]
-            right_sample = payload.samples[source_index + 1]
-        envelope = 1.0
-        if fade_in_frames > 0 and local_frame < fade_in_frames:
-            envelope *= local_frame / float(fade_in_frames)
-        if fade_out_frames > 0 and local_frame >= frames_to_mix - fade_out_frames:
-            envelope *= (frames_to_mix - local_frame - 1) / float(fade_out_frames)
-        output[output_index] += left_sample * left_gain * envelope
-        output[output_index + 1] += right_sample * right_gain * envelope
-
-
-def _frames_to_bytes(samples: Sequence[float], *, normalize: bool) -> bytes:
-    peak = max((abs(value) for value in samples), default=0.0)
-    scale = TARGET_PEAK / peak if normalize and peak > 0 else 1.0
-    output = array.array("h", (_clip_sample(value * scale) for value in samples))
-    if sys.byteorder != "little":
-        output.byteswap()
-    return output.tobytes()
+    samples = payload.samples[source_start:source_end]
+    if reverse:
+        samples = samples[::-1]
+    if ratio != 1:
+        samples = resample(samples, ratio.denominator, ratio.numerator, max_frames=frames_to_mix)
+    for first in range(0, frames_to_mix, BLOCK):
+        stop = min(first + BLOCK, frames_to_mix)
+        chunk = samples[first:stop] * (left_gain, right_gain)
+        if first < fade_in_frames or stop > frames_to_mix - fade_out_frames:
+            index = np.arange(first, stop)[:, None]
+            if fade_in_frames:
+                chunk *= np.minimum(1, index / fade_in_frames)
+            if fade_out_frames:
+                chunk *= np.minimum(1, (frames_to_mix - index - 1) / fade_out_frames)
+        output[start_frame + first : start_frame + stop] += chunk
 
 
 def _duration_ticks_to_frames(duration_ticks: int | None, clock: TimeClock) -> int | None:
@@ -264,6 +225,7 @@ def _pitch_shift_payload(
     pitch_semitones: float,
     binary: str,
     temp_dir: Path,
+    budget: int,
 ) -> WavPayload:
     cache_key = f"{payload.source.id}:{payload.path}:{pitch_semitones:.8f}"
     output_path = temp_dir / f"pitch_{hashlib.sha256(cache_key.encode('utf-8')).hexdigest()}.wav"
@@ -288,7 +250,7 @@ def _pitch_shift_payload(
         payload.source,
         output_path,
         clock,
-        f"{payload.source.id} pitch {pitch_semitones:+.2f} st",
+        budget,
     )
 
 
@@ -314,14 +276,6 @@ def _read_parent_id(source: TimeRenderSource) -> str:
         return source.id
     lineage = data.get("lineage") if isinstance(data.get("lineage"), dict) else {}
     return str(data.get("sound_id") or lineage.get("id") or source.id)
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _parent_metadata_paths(sources: list[TimeRenderSource]) -> list[str]:
@@ -353,7 +307,10 @@ def _source_manifest(payloads: dict[str, WavPayload]) -> list[dict[str, Any]]:
             "frames": payload.frames,
             "sample_rate": payload.sample_rate,
             "channels": payload.channels,
-            "sha256": _sha256_file(payload.path),
+            "sha256": payload.original.sha256,
+            "original": payload.original.manifest(),
+            "resampler": RESAMPLER if payload.original.sample_rate != payload.sample_rate else None,
+            "channel_map": "duplicate_mono" if payload.channels == 1 else "preserve",
         }
         for payload in payloads.values()
     ]
@@ -376,7 +333,18 @@ def render_time(request: TimeRenderRequest) -> GenerationResult:
     if output_frames <= 0:
         raise HTTPException(status_code=422, detail="time render loop length must be positive")
 
-    payloads = {source.id: _read_source_wav(source, request.clock) for source in request.sources}
+    deadline = time.monotonic()+settings.provider_timeout_seconds
+    budget = 512 * 1024**2 - output_frames*16
+    decoded = {}
+    payloads = {}
+    for source in request.sources:
+        if source.id in payloads:
+            raise HTTPException(422,"Duplicate Time source id")
+        path=_resolve_render_source(source)
+        if path not in decoded:
+            decoded[path]=_read_wav_payload(source,path,request.clock,budget)
+            budget-=decoded[path].samples.nbytes
+        payloads[source.id]=replace(decoded[path],source=source)
     missing_ids = sorted({event.source_id for event in request.events} - set(payloads))
     if missing_ids:
         raise HTTPException(
@@ -384,29 +352,47 @@ def render_time(request: TimeRenderRequest) -> GenerationResult:
             detail=f"time render event references missing source: {', '.join(missing_ids)}",
         )
 
-    mix = array.array("f", [0.0]) * (output_frames * 2)
+    mix = np.zeros((output_frames, 2), dtype=np.float64)
     pitch_binary = _rubberband_binary()
     pitch_engine = "none"
     pitch_event_count = sum(1 for event in request.events if abs(event.pitch_semitones) > 1e-6)
-    pitch_payload_cache: dict[tuple[str, float], WavPayload] = {}
+    pitch_payload_cache = OrderedDict()
+    hits = misses = 0
     with tempfile.TemporaryDirectory(prefix="germ_time_pitch_") as temp_root:
         temp_dir = Path(temp_root)
         for event in request.events:
+            if time.monotonic()>deadline:
+                raise HTTPException(504,"Time render exceeded the processing budget")
             payload = payloads[event.source_id]
             event_pitch = event.pitch_semitones
             if abs(event_pitch) > 1e-6:
-                if pitch_binary:
-                    pitch_engine = "rubberband"
-                    cache_key = (event.source_id, round(event_pitch, 6))
-                    if cache_key not in pitch_payload_cache:
-                        pitch_payload_cache[cache_key] = _pitch_shift_payload(
-                            payload=payload,
-                            clock=request.clock,
-                            pitch_semitones=event_pitch,
-                            binary=pitch_binary,
-                            temp_dir=temp_dir,
-                        )
-                    payload = pitch_payload_cache[cache_key]
+                if pitch_binary or request.pitch_fallback == "builtin":
+                    pitch_engine = "rubberband" if pitch_binary else "builtin"
+                    cache_key = (payload.original.sha256, event_pitch)
+                    if cache_key in pitch_payload_cache:
+                        hits+=1
+                        pitch_payload_cache.move_to_end(cache_key)
+                    else:
+                        misses+=1
+                        while pitch_payload_cache and (len(pitch_payload_cache)>=8 or budget<payload.samples.nbytes):
+                            budget+=pitch_payload_cache.popitem(last=False)[1].samples.nbytes
+                        if pitch_binary:
+                            pitch_payload_cache[cache_key] = _pitch_shift_payload(
+                                payload=payload,
+                                clock=request.clock,
+                                pitch_semitones=event_pitch,
+                                binary=pitch_binary,
+                                temp_dir=temp_dir,
+                                budget=budget,
+                            )
+                        else:
+                            check_size(payload.frames, payload.channels, budget)
+                            shifted = time_pitch(
+                                payload.samples, payload.sample_rate, payload.frames, event_pitch, "fine"
+                            )
+                            pitch_payload_cache[cache_key] = replace(payload, samples=shifted)
+                        budget -= pitch_payload_cache[cache_key].samples.nbytes
+                    payload = replace(pitch_payload_cache[cache_key],source=payload.source)
                     event_pitch = 0.0
                 elif pitch_engine == "none":
                     pitch_engine = "resample_fallback"
@@ -451,6 +437,7 @@ def render_time(request: TimeRenderRequest) -> GenerationResult:
             "control_sources": request.control_sources,
             "pitch_engine": pitch_engine,
             "pitch_event_count": pitch_event_count,
+            "pitch_cache": {"hits": hits,"misses": misses,"limit":8},
             **(
                 request.lineage.get("operation_params", {})
                 if isinstance(request.lineage.get("operation_params"), dict)
@@ -512,12 +499,16 @@ def render_time(request: TimeRenderRequest) -> GenerationResult:
     }
     try:
         audio_path.parent.mkdir(parents=True, exist_ok=True)
-        rendered_bytes = _frames_to_bytes(mix, normalize=request.normalize)
-        with wave.open(str(audio_path), "wb") as wav:
-            wav.setnchannels(2)
-            wav.setsampwidth(2)
-            wav.setframerate(request.clock.sample_rate)
-            wav.writeframes(rendered_bytes)
+        peak = peak_level(mix)
+        gain = TARGET_PEAK / peak if request.normalize and peak else 1.0
+        output = write_wav(
+            audio_path, mix, request.clock.sample_rate, request.output_subtype, gain=gain,
+            dither=any(reducing_depth(item.original.subtype, request.output_subtype)
+                       for item in payloads.values()),
+        )
+        time_render_metadata["output"] = output
+        if pitch_engine in {"builtin", "resample_fallback"}:
+            time_render_metadata["pitch_resampler"] = RESAMPLER
 
         storage.write_metadata(
             metadata_path=metadata_path,
@@ -534,12 +525,12 @@ def render_time(request: TimeRenderRequest) -> GenerationResult:
                 "source_type": "time_render",
                 "source": source_metadata,
                 "time_render": time_render_metadata,
+                "audio_io": {"operation": "time_render", "sources": source_manifest, "output": output},
                 "parents": parents,
             },
         )
     except Exception as exc:
-        audio_path.unlink(missing_ok=True)
-        metadata_path.unlink(missing_ok=True)
+        storage.discard_uncommitted([(audio_path, metadata_path)])
         storage.record_result(
             GenerationResult(
                 job_id=job_id,

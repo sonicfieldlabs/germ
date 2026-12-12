@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import os
 import threading
+import wave
 from pathlib import Path
 from unittest.mock import patch
 
@@ -83,6 +84,26 @@ def test_real_shared_dsp_seeded_rerun_integrity_lineage_and_input_preservation(i
     assert first["record"]["relations"][-1]["operationRef"] == receipt["id"]
     assert first["record"]["relations"][-1]["object"] == request["inputs"][0]
     assert not list(root.glob(".processing-*"))
+
+
+def test_short_source_first_grain_survives_at_minimum_rate(inputs):
+    request, _, source, authority, _, _ = inputs
+    write_sine_wav(source, duration=0.1, sample_rate=16000, channels=1)
+    request["parameters"]["emission"]["grainsPerSecond"] = 4
+    request["parameters"]["grain"]["amplitudeScatter"] = 0.2
+    authority["sourceSha256"] = file_digest(source)
+    authority["requestSha256"] = digest(request)
+    result = execute(*inputs)
+    assert result["status"] == "completed", result["receipt"]
+    with wave.open(str(Path(result["directory"]) / "output.wav"), "rb") as output:
+        assert output.getnframes() == 1600
+        assert any(output.readframes(480))
+        assert not any(output.readframes(1120))
+    extension = result["receipt"]["extensions"]["germ:processing"]
+    assert extension["engineParameters"]["version"] == 2
+    assert extension["engineParameters"]["amplitude"] == 0.2
+    dsp = Path(__file__).parents[1] / "dashboard/static/micro_dsp.js"
+    assert extension["microDspSha256"] == file_digest(dsp)
 
 
 @pytest.mark.parametrize(
@@ -225,3 +246,19 @@ def test_cancel_during_final_validation_discards_late_output(inputs):
     assert result["receipt"]["outputs"] == []
     assert result["record"]["representations"] == inputs[1]["representations"]
     assert not (Path(result["directory"]) / "output.wav").exists()
+
+
+def test_float_source_preserves_authorization_and_records_conversion(inputs):
+    import soundfile as sf
+
+    request, record, source, authority, root, validator = inputs
+    frames, rate = sf.read(source)
+    sf.write(source, frames, rate, subtype="FLOAT")
+    assert execute(*inputs)["status"] != "completed"
+    authority["sourceSha256"] = file_digest(source)
+    result = execute(*inputs)
+    assert result["status"] == "completed", result["receipt"]
+    detail = result["receipt"]["extensions"]["germ:processing"]
+    assert detail["sourceFormat"]["subtype"] == "FLOAT"
+    assert detail["sourceFormat"]["sha256"] == file_digest(source)
+    assert detail["outputSubtype"] == "PCM_16"

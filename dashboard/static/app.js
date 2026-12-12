@@ -1,21 +1,30 @@
+import { TIME_SNAP_TICKS, coordinate, downloadLocalFile, drawEdges, nodeStyle, snapDivisionFor } from "./canvas_view.js?v=20261212-backup";
+import { mediaBudget, mediaQueue } from "./media_cache.js";
+import { waveform } from "./waveform.js";
+import { MICRO_SPECS, microDefaults, microMix } from "./micro_dsp.js?v=20261212-g6";
+import { signalFresh, currentMicro, microTargets, microControls, displayMicroStatus, bounceMicro, observationFor } from "./micro.js?v=20261212-g6";
+import { createEffect, strongestAttack } from "./effects.js?v=20261212-g6";
+import { bufferPlayer, compileRoutes, nextFrame, voiceRegistry } from "./realtime.js?v=20261212-g6";
+import { workspaceFetch, workspaceOwner } from "./workspace_client.js";
+import { audioStore, sessionWriter, sessionKey, validGraph, serializedAsset } from "./session_state.js";
 import { escapeHtml, iconSvg } from "./ui_utils.js";
-import { initOneBitDish } from "./dish.js?v=20260706-engine-p1";
-import { createGermSynthEngine } from "./wavetable_synth.js?v=20260731-audit-p1";
+import { boundedMediaRecorder, openRecorder } from "./capture.js?v=20261212-g6";
+import { initOneBitDish } from "./dish.js?v=20261212-g6";
+import { createGermSynthEngine } from "./wavetable_synth.js?v=20261212-g6";
 import {
   SMOOTH_FAST,
   SMOOTH_UI,
   SMOOTH_GLIDE,
   smoothSet,
   equalPowerMix,
-  createReverbImpulse,
+  createPitchNode,
   softClipCurve,
   encodeWavBlob,
   ensureWorklets,
   createGranularNode,
-  createGateNode,
-  createWavRecorder,
+  setWetDry,
   createVoicePool,
-} from "./audio_engine.js?v=20260731-audit-p1";
+} from "./audio_engine.js?v=20261212-g6";
 import {
   COSMOAUDITION_MODULATOR_TYPES,
   finiteNumberOrNull,
@@ -306,13 +315,6 @@ const DEFAULT_TIME_STATE = {
 };
 const TIME_ONE_SHOT_DURATION = 0.75;
 const TIME_PAD_KEYS = ["1", "2", "3", "4", "5", "6", "7", "8"];
-const TIME_SNAP_TICKS = {
-  "1/4": 960,
-  "1/8": 480,
-  "1/16": 240,
-  "1/32": 120,
-  triplet: 320,
-};
 const TIME_SCALE_INTERVALS = {
   chromatic: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
   major: [0, 2, 4, 5, 7, 9, 11],
@@ -367,6 +369,7 @@ const GENERATION_VALUE_MODULATOR_TYPES = new Set([
   ...COSMOAUDITION_MODULATOR_TYPES,
 ]);
 const REALTIME_VALUE_MODULATOR_TYPES = new Set([
+  "transient_detector",
   "lfo_modulator",
   "noise_modulator",
   "sample_hold_modulator",
@@ -664,6 +667,8 @@ const AUDIO_TO_CONTROL_FEATURES = {
   transient: "Transient",
   spectral: "Spectral",
   rhythm: "Rhythm",
+  micro_envelope: "Metabolism · envelope (live)",
+  micro_onset: "Metabolism · onset (live)",
 };
 const MATRIX_SOURCE_TYPES = {
   lfo_modulator: "LFO",
@@ -704,12 +709,20 @@ const GENERATION_DESTINATIONS = {
   brightnessLanguage: { path: "generation.brightnessLanguage", label: "Brightness language", min: -1, max: 1, defaultValue: 0 },
 };
 let timeState = createDefaultTimeState();
-const canvasAudioCache = new Map();
+const MAX_DECODE_BYTES = 192 * 1024 * 1024;
+const media = mediaBudget(MAX_DECODE_BYTES);
+const canvasAudioCache = media.scope(32);
+const wavetableCache = media.scope(64);
+const canvasLayers = media.scope(96);
+const miniLayers = media.scope(80);
 const canvasReverseAudioCache = new Map();
-const wavetableCache = new Map();
-// Decoded AudioBuffers hold raw PCM (~3.5 MB per 10 s stereo take), so the cache
-// is kept as an insertion-ordered LRU instead of growing for the whole session.
-const CANVAS_AUDIO_CACHE_MAX = 32;
+const layerRequests = new WeakMap();
+const paintRequests = new WeakMap();
+const layerKeys = new WeakMap();
+function layerKey(owner) {
+  if (!layerKeys.has(owner)) layerKeys.set(owner, Symbol());
+  return layerKeys.get(owner);
+}
 const CANVAS_REVERSE_AUDIO_CACHE_MAX = 32;
 let canvasMasterRecordDestination = null;
 let canvasMasterRecorder = null;
@@ -738,10 +751,23 @@ const modeAliases = {
   inpainting: "prune",
   continuation: "propagate",
 };
-const petriAudioCache = new Map();
-const PETRI_AUDIO_CACHE_LIMIT = 80;
+const streamOnly = Object.freeze({ streamOnly: true, byteLength: 0 });
+const fetchAudioBuffer = mediaQueue(async audioPath => {
+  const url = new URL(outputUrl(audioPath), location.href);
+  if (!url.href.startsWith(baseUrl() + "/files/")) return streamOnly;
+  const context = audioContextForDecode();
+  url.searchParams.set("preview_rate", String(context.sampleRate));
+  const response = await fetch(url.href);
+  if (response.status === 413) return streamOnly;
+  if (!response.ok) return null;
+  const bytes = Number(response.headers.get("Content-Length"));
+  if (!bytes || bytes > 32 * 1024 * 1024) {
+    await response.body?.cancel();
+    return streamOnly;
+  }
+  return context.decodeAudioData(await response.arrayBuffer());
+}, { cache: media.scope(80) });
 let petriCanvasObserver = null;
-let decodeAudioContext = null;
 let canvasPlaybackAudioContext = null;
 let canvasMasterBus = null;
 // True once the germ AudioWorklet module is registered on the playback
@@ -750,7 +776,7 @@ let canvasWorkletsReady = false;
 let canvasTriggerPool = null;
 let activeCanvasSurface = "chamber";
 let oneBitDish = null;
-let canvasRealtimeModulationRaf = null;
+let canvasRealtimeTimer = null;
 const MUTATION_PRESETS = [
   { value: 0.1, key: "clone", label: "Clone", detail: "closest parent" },
   { value: 0.25, key: "nudge", label: "Nudge", detail: "small drift" },
@@ -761,11 +787,11 @@ const MUTATION_PRESETS = [
 const FX_MODULES = {
   gain: { label: "Gain", description: "Potentiometer gain control" },
   pan: { label: "Pan", description: "Pan current signal" },
-  pitch: { label: "Pitch", description: "Realtime pitch/speed control" },
-  filter: { label: "Filter", description: "Drawable spectral curve" },
+  pitch: { label: "Pitch", description: "Transpose independently of playback speed" },
+  filter: { label: "Filter", description: "Five-band EQ with optional cutoff filter" },
   granular: { label: "Granular", description: "Grain texture and prompt extraction" },
   grain_culture: { label: "Grain Culture", description: "Build a corpus of cells from source material" },
-  particle_engine: { label: "Particle Engine", description: "Real-time particle playback and resynthesis scaffold" },
+  particle_engine: { label: "Particle Engine", description: "Independent pitch, emission jitter and spatial motion" },
   cell_splitter: { label: "Cell Splitter", description: "Slice audio into micro-events and transient cells" },
   swarm: { label: "Swarm", description: "Scatter grains into clouds, streams, and sprays" },
   colony: { label: "Colony", description: "Group related grains into families" },
@@ -776,12 +802,12 @@ const FX_MODULES = {
   microscope: { label: "Microscope", description: "Inspect transients, partials, density, and grain behavior" },
   matter_analysis: { label: "Matter Analysis", description: "Measure spectral, temporal, spatial, and inferred material qualities without altering audio" },
   incubator: { label: "Incubator", description: "Slowly evolve a sound population over time" },
-  cosmo_matter_modulator: { label: "Matter Modulator", description: "Route observation control into granular, spectral, and temporal sound-matter processing" },
+  cosmo_matter_modulator: { label: "Matter Modulator", description: "Sample a fresh observation and smooth changes to grain pitch and source position" },
   loop_doctor: { label: "Loop Doctor", description: "Loop detection, seam repair, and cyclic export" },
-  space: { label: "Space", description: "Simple reverb modes" },
+  space: { label: "Space", description: "Room, plate and hall with early reflections and damping" },
   echo: { label: "Echo", description: "Delay modes and feedback" },
   saturation: { label: "Saturation", description: "Soft to hard distortion" },
-  gate: { label: "Noise Gate", description: "Basic threshold gate" },
+  gate: { label: "Noise Gate", description: "Stereo linked gate with hysteresis and adjustable range" },
 };
 const MICRO_FX_TYPES = new Set([
   "grain_culture",
@@ -860,7 +886,7 @@ const FX_SEMANTIC_PROFILES = {
     prompt: ({ params }) => {
       const semitones = Number(params.semitones ?? 0);
       if (semitones > 1) return "lifted pitch, smaller body, brighter gesture";
-      if (semitones < -1) return "lowered pitch, heavier body, slowed material";
+      if (semitones < -1) return "lowered pitch, heavier body, stable timing";
       return "stable pitch identity";
     },
     generation: ({ params, amount }) => ({ continuationDivergence: Math.min(0.18, Math.abs(Number(params.semitones ?? 0)) / 24) * amount }),
@@ -1205,10 +1231,7 @@ async function api(path, options = {}) {
           "content-type": "application/json",
           ...(options.headers || {}),
         };
-  const response = await fetch(`${baseUrl()}${path}`, {
-    headers,
-    ...options,
-  });
+  const response = await workspaceFetch(baseUrl(), path, { ...options, headers });
   const text = await response.text();
   let body = null;
   try {
@@ -1218,7 +1241,9 @@ async function api(path, options = {}) {
   }
   if (!response.ok) {
     const detail = body.detail || body.error || response.statusText;
-    throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    const error = new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    error.status = response.status;
+    throw error;
   }
   return body;
 }
@@ -2078,9 +2103,16 @@ function updateModels(preserve = true) {
   const previous = $("model").value;
   const models = providerModels[provider] || [];
   $("model").replaceChildren(
-    ...models.map((model) => new Option(String(model), String(model))),
+    ...models.map((model) => {
+      const status = providerStatusById[provider];
+      const missing = provider === "stable_audio_mlx" && Array.isArray(status?.ready_models) && !status.ready_models.includes(model);
+      const option = new Option(missing ? model + " (weights missing)" : String(model), String(model));
+      option.disabled = missing;
+      if (status?.controls?.[model]?.lora === false) option.title = "Installed MLX command has no LoRA support";
+      return option;
+    }),
   );
-  if (preserve && models.includes(previous)) $("model").value = previous;
+  if (preserve && models.includes(previous) && !Array.from($("model").options).find(o => o.value === previous)?.disabled) $("model").value = previous;
   $("activeProvider").textContent = provider;
   $("activeModel").textContent = $("model").value || "-";
   updateHomeReadouts();
@@ -2113,7 +2145,7 @@ function loraPayload() {
     }));
   const seen = new Set();
   return [...manual, ...registered].filter((item) => {
-    const key = item.id || item.path;
+    const key = item.path;
     if (!key || seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -2297,10 +2329,7 @@ function wavetableExportUrl(id, format = "gwt") {
 function audioContextForDecode() {
   const AudioContextClass = window.AudioContext || window.webkitAudioContext;
   if (!AudioContextClass) throw new Error("Audio decoding is not available in this browser.");
-  if (!decodeAudioContext || decodeAudioContext.state === "closed") {
-    decodeAudioContext = new AudioContextClass();
-  }
-  return decodeAudioContext;
+  return canvasPlaybackContext();
 }
 
 async function decodeAudioArrayBuffer(buffer) {
@@ -2405,6 +2434,9 @@ async function setCurrentTrack(audioPath, metadataPath, metadata = null) {
 async function drawWaveform(audioPath) {
   const canvas = $("waveform");
   if (!canvas) return;
+  const ticket = Symbol();
+  paintRequests.set(canvas, ticket);
+  const current = () => paintRequests.get(canvas) === ticket;
   const ctx = canvas.getContext("2d");
   const width = canvas.width;
   const height = canvas.height;
@@ -2423,21 +2455,21 @@ async function drawWaveform(audioPath) {
 
   try {
     const audioBuffer = await fetchAudioBuffer(audioPath);
+    if (!current()) return;
+    if (audioBuffer === streamOnly) {
+      ctx.fillStyle = isDark ? "#888" : "#5d5d5d";
+      ctx.fillText("Stream only", 24, height / 2);
+      return;
+    }
     if (!audioBuffer) throw new Error("Waveform audio could not be decoded.");
-    const data = audioBuffer.getChannelData(0);
-    const step = Math.max(1, Math.floor(data.length / width));
+    const result = await waveform(audioBuffer, { columns: width }, current);
+    if (!result || !current()) return;
     ctx.strokeStyle = isDark ? "#888" : "#5d5d5d";
     ctx.lineWidth = 2;
     ctx.beginPath();
     for (let x = 0; x < width; x += 1) {
-      let min = 1;
-      let max = -1;
-      const offset = x * step;
-      for (let i = 0; i < step && offset + i < data.length; i += 1) {
-        const sample = data[offset + i];
-        min = Math.min(min, sample);
-        max = Math.max(max, sample);
-      }
+      const min = result.peaks[x * 2];
+      const max = result.peaks[x * 2 + 1];
       const y1 = ((1 - max) * height) / 2;
       const y2 = ((1 - min) * height) / 2;
       ctx.moveTo(x, y1);
@@ -2445,6 +2477,7 @@ async function drawWaveform(audioPath) {
     }
     ctx.stroke();
   } catch {
+    if (!current()) return;
     ctx.fillStyle = isDark ? "#666" : "#A3A09A";
     ctx.font = "14px system-ui, sans-serif";
     ctx.fillText("Waveform unavailable", 24, height / 2);
@@ -3395,15 +3428,15 @@ function renderRack() {
         <td><input class="rack-select-row" type="checkbox" data-action="rack-select" data-key="${escapeHtml(key)}"${selected} aria-label="Select ${escapeHtml(stem)}" /></td>
         <td>
           <div class="rack-filename-wrapper">
-            <input class="rack-filename-input" data-key="${escapeHtml(key)}" value="${escapeHtml(stem)}" aria-label="Filename stem" title="Edit filename on disk" />
+            <input class="rack-filename-input" ${item.retained_group ? "readonly" : ""} data-key="${escapeHtml(key)}" value="${escapeHtml(stem)}" aria-label="Filename stem" title="${item.retained_group ? "Retained render · copy to edit" : "Edit filename on disk"}" />
             <span class="rack-filename-ext">${escapeHtml(ext)}</span>
           </div>
         </td>
         <td>
-          <input class="rack-prompt-input" data-key="${escapeHtml(key)}" value="${escapeHtml(prompt)}" aria-label="Prompt text" title="Edit prompt description" />
+          <input class="rack-prompt-input" ${item.retained_group ? "readonly" : ""} data-key="${escapeHtml(key)}" value="${escapeHtml(prompt)}" aria-label="Prompt text" title="Edit prompt description" />
         </td>
         <td>
-          <input class="rack-tags-input" data-key="${escapeHtml(key)}" value="${escapeHtml(tags)}" aria-label="Tags" title="Edit tags (comma separated)" />
+          <input class="rack-tags-input" ${item.retained_group ? "readonly" : ""} data-key="${escapeHtml(key)}" value="${escapeHtml(tags)}" aria-label="Tags" title="Edit tags (comma separated)" />
         </td>
         <td>${escapeHtml(item.germinator_mode || item.mode || "-")}</td>
         <td>${escapeHtml(item.model || "-")}</td>
@@ -3416,7 +3449,7 @@ function renderRack() {
             <button type="button" data-action="rack-reveal" data-audio="${escapeHtml(item.audio_file || "")}" aria-label="Reveal in Finder" title="Reveal">${iconSvg("reveal")}</button>
             <a href="${escapeHtml(outputUrl(item.audio_file))}" download="${escapeHtml(stem + ext)}" class="rack-button" style="display: grid; place-items: center; width: 28px; height: 28px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); color: var(--ink); padding: 0;" title="Download">${iconSvg("download")}</a>
             <button type="button" data-action="rack-copy-path" data-path="${escapeHtml(item.audio_file)}" aria-label="Copy relative path" title="Copy relative path">${iconSvg("copy")}</button>
-            <button type="button" data-action="rack-delete" data-metadata="${escapeHtml(item.metadata_file || "")}" data-audio="${escapeHtml(item.audio_file || "")}" aria-label="Delete" title="Delete from disk">${iconSvg("delete")}</button>
+            <button type="button" data-action="rack-delete" ${item.retained_group ? "disabled" : ""} data-metadata="${escapeHtml(item.metadata_file || "")}" data-audio="${escapeHtml(item.audio_file || "")}" aria-label="Delete" title="Delete from disk">${iconSvg("delete")}</button>
           </div>
         </td>
       </tr>
@@ -3452,6 +3485,7 @@ async function rackUpdateItemMetadata(item, edits) {
 async function rackUpdateSelected(edits) {
   const items = [...rackSelectedKeys].map(rackItemByKey).filter(Boolean);
   if (!items.length) return;
+  if (items.some(item => item.retained_group)) return setState("Retained render", "warn", "Deselect grouped renders before editing.");
   beginWork("Updating Rack", `${items.length} selected`);
   let updated = 0;
   for (const item of items) {
@@ -3487,6 +3521,7 @@ async function renameFile(audioPath, metadataPath, newStem) {
 async function deleteSelectedFiles() {
   const items = [...rackSelectedKeys].map(rackItemByKey).filter(Boolean);
   if (!items.length) return;
+  if (items.some(item => item.retained_group)) return setState("Retained render", "warn", "Deselect grouped renders before deleting.");
   if (!confirm(`Permanently delete ${items.length} selected sound(s) and their linked local metadata/MASA companions from disk? Akousmata-linked sounds are preserved. This cannot be undone.`)) return;
   
   beginWork("Deleting Files", `${items.length} items`);
@@ -3614,9 +3649,7 @@ function normalizeTimeState(raw = {}) {
   // created by older builds may contain another rate, so normalize it here
   // before the clock reaches the API.
   const sampleRate = 44100;
-  const snapDivision = ["1/4", "1/8", "1/16", "1/32", "triplet"].includes(raw?.snapDivision ?? raw?.snap_division)
-    ? (raw.snapDivision ?? raw.snap_division)
-    : defaults.snapDivision;
+  const snapDivision = snapDivisionFor(raw?.snapDivision ?? raw?.snap_division);
   return {
     ...defaults,
     enabled: Boolean(raw?.enabled),
@@ -3745,7 +3778,7 @@ function updateTimeStateFromTransport() {
       beatsPerBar: beatsPerBar || timeState.timeSignature.beatsPerBar,
       beatUnit: beatUnit || timeState.timeSignature.beatUnit,
     },
-    snapDivision: $("timeSnapDivision")?.value || timeState.snapDivision,
+    snapDivision: snapDivisionFor($("timeSnapDivision")?.value || timeState.snapDivision),
   });
   updateTimeTransportUi();
   canvasSaveState();
@@ -3936,10 +3969,14 @@ function modulationFxTargetsForNode(node) {
     targetScope: "semantic_bridge",
   });
   const params = node.params || canvasDefaultFxParams(node.fxType);
+  if (currentMicro(node)) return [...microTargets(node, target), semanticTarget];
+  const extra = Object.entries(fxControls[node.fxType] || {}).map(([key, [name, lo, hi, , fallback]]) =>
+    target(`params.${key}`, name, `fx${key[0].toUpperCase()}${key.slice(1)}`, lo, hi, params[key] ?? fallback));
+  if (node.fxType === "filter") return [...extra, semanticTarget];
   if (node.fxType === "gain") return [target("params.amount", "amount", "fxAmount", 0, 2, params.amount ?? 1), semanticTarget];
-  if (node.fxType === "pan") return [target("params.pan", "pan", "fxPan", -1, 1, params.pan ?? 0), semanticTarget];
+  if (node.fxType === "pan") return [target("params.pan", "pan", "fxPan", -1, 1, params.pan ?? 0), ...extra, semanticTarget];
   if (node.fxType === "pitch") return [target("params.semitones", "semitones", "fxSemitones", -24, 24, params.semitones ?? 0), semanticTarget];
-  if (node.fxType === "space") return [target("params.mix", "mix", "fxMix", 0, 1, params.mix ?? 0.28), semanticTarget];
+  if (node.fxType === "space") return [target("params.mix", "mix", "fxMix", 0, 1, params.mix ?? 0.28), ...extra, semanticTarget];
   if (node.fxType === "echo") {
     return [
       target("params.time", "time", "fxTime", 0.04, 1.2, params.time ?? 0.28),
@@ -3950,6 +3987,7 @@ function modulationFxTargetsForNode(node) {
   }
   if (node.fxType === "granular") {
     return [
+      target("params.sizeMs", "grain size", "fxSize", 5, 320, params.sizeMs ?? 70),
       target("params.density", "density", "fxDensity", 0, 1, params.density ?? 0.58),
       target("params.jitter", "jitter", "fxJitter", 0, 1, params.jitter ?? 0.35),
       target("params.mix", "mix", "fxMix", 0, 1, params.mix ?? 0.32),
@@ -3957,27 +3995,29 @@ function modulationFxTargetsForNode(node) {
     ];
   }
   if (MICRO_FX_TYPES.has(node.fxType)) {
+    // Only advertise parameters consumed by the live granular adapter.
+    const keys = [["density", "generation", "rateHz"], ["jitter", "drift", "mutation"],
+      ["frequencyScatter", "spray", "smear"], ["spray", "spread"],
+      ["sizeMs", "grainSizeMs", "durationMs", "minCellMs"], ["mix"]]
+      .map(group => group.find(key => typeof params[key] === "number"));
     const entries = Object.entries(params)
-      .filter(([, value]) => typeof value === "number")
-      .slice(0, 4)
+      .filter(([key]) => keys.includes(key))
       .map(([param, value]) => {
         const meta = MICRO_FX_CONTROL_META[param] || { label: param, min: 0, max: 1, step: 0.01 };
         return target(`params.${param}`, meta.label.toLowerCase(), `micro${param}`, meta.min ?? 0, meta.max ?? 1, value);
       });
     return [...entries, semanticTarget];
   }
-  if (node.fxType === "loop_doctor") {
-    return [
-      target("params.crossfadeSec", "crossfade", "fxCrossfade", 0.01, 0.5, params.crossfadeSec ?? 0.12),
-      target("params.variationStrength", "variation", "fxVariation", 0, 1, params.variationStrength ?? 0.28),
-      semanticTarget,
-    ];
-  }
-  if (node.fxType === "saturation") return [target("params.drive", "drive", "fxDrive", 0, 1, params.drive ?? 0.28), semanticTarget];
+  if (node.fxType === "loop_doctor") return [semanticTarget];
+  if (node.fxType === "saturation") return [
+    target("params.drive", "drive", "fxDrive", 0, 1, params.drive ?? 0.28),
+    target("params.tone", "tone", "fxTone", 0, 1, params.tone ?? 0.55), semanticTarget,
+  ];
   if (node.fxType === "gate") {
     return [
       target("params.threshold", "threshold", "fxThreshold", 0, 1, params.threshold ?? 0.18),
       target("params.release", "release", "fxRelease", 0.02, 1, params.release ?? 0.22),
+      ...extra,
       semanticTarget,
     ];
   }
@@ -4106,11 +4146,13 @@ function modulationTargets() {
 }
 
 function modulationTargetForRoute(route = {}) {
-  return modulationTargets().find((target) => target.nodeId === route.targetNodeId && target.path === route.targetPath) || null;
+  const node = canvasNodes.find(item => item.id === route.targetNodeId);
+  return modulationTargetsForNode(node).find(target => target.path === route.targetPath) || null;
 }
 
 function modulatorAcceptsTarget(modulatorType, target) {
   if (!target) return false;
+  if (target.modulationRate === "realtime" && !REALTIME_VALUE_MODULATOR_TYPES.has(modulatorType)) return false;
   if (PROMPT_MODULATOR_TYPES.has(modulatorType)) return ["prompt", "negative"].includes(target.type);
   if (modulatorType === "mutation_modulator") return target.type === "number" && target.modulationRate === "generation";
   if (modulatorType === "random_modulator") return target.type === "number" && ["generation", "clocked", "realtime"].includes(target.modulationRate);
@@ -4145,8 +4187,11 @@ function modulationDefaultRangeFor(modulatorType, target = {}) {
 
 function modulationTargetOptions(modulatorType, selectedRoute = {}) {
   const targets = modulationTargets().filter((target) => modulatorAcceptsTarget(modulatorType, target));
-  if (!targets.length) return `<option value="">No targets</option>`;
-  return targets.map((target) => {
+  const selectedPath = selectedRoute.targetPath;
+  const missing = selectedPath && !targets.some(t => t.nodeId === selectedRoute.targetNodeId && t.path === selectedPath);
+  const inactive = missing ? `<option value="" disabled selected>Inactive · ${escapeHtml(selectedPath)}</option>` : "";
+  if (!targets.length) return inactive || `<option value="">No targets</option>`;
+  return inactive + targets.map((target) => {
     const value = `${target.nodeId}|${target.path}`;
     const selected = target.nodeId === selectedRoute.targetNodeId && target.path === selectedRoute.targetPath ? " selected" : "";
     return `<option value="${escapeHtml(value)}"${selected}>${escapeHtml(target.label)}</option>`;
@@ -4406,6 +4451,8 @@ function cosmoauditionNodeProvenance(node) {
     module: node.modulatorType,
     mode: node.config?.mode || "fixture",
     generated_at: node.config?.generatedAt || null,
+    observed_at: node.config?.observedAt || null, unit: node.config?.signalUnit,
+    observed_value: node.config?.observedValue, stale_after_seconds: node.config?.staleAfterSeconds,
     signal_id: node.config?.signalId || null,
     signal_label: node.config?.signalLabel || null,
     source_id: node.config?.sourceId || null,
@@ -4416,15 +4463,21 @@ function cosmoauditionNodeProvenance(node) {
     signal_kind: node.config?.signalKind || null,
     normalization: node.config?.normalization || null,
     mapping_decision: node.config?.mappingDecision || null,
-    value: node.config?.available === true ? finiteNumberOrNull(node.config?.currentValue) : null,
-    available: node.config?.available === true,
+    value: observationFor(node)?.value ?? null,
+    available: !!observationFor(node),
   };
 }
 
+const observationReads = new WeakMap();
 async function refreshCosmoauditionNode(nodeId, { archive = false } = {}) {
   const index = canvasNodes.findIndex((item) => item.id === nodeId);
   const node = normalizeModulatorNode(canvasNodes[index]);
   if (!node || !COSMOAUDITION_MODULATOR_TYPES.has(node.modulatorType)) return;
+  const before = canvasNodes[index], token = {};
+  observationReads.set(before,token);
+  const snapshot = JSON.stringify(before.config);
+  const current = () => canvasNodes.includes(before) && observationReads.get(before)===token &&
+    JSON.stringify(before.config)===snapshot;
   beginWork(archive ? "Archiving Observation" : "Reading Observation", node.label);
   try {
     let payload;
@@ -4458,7 +4511,9 @@ async function refreshCosmoauditionNode(nodeId, { archive = false } = {}) {
         archiveId = saved.id || archiveId;
       }
     }
-    const signals = Array.isArray(payload.signals) ? payload.signals : [];
+    const mode = node.modulatorType==="cosmo_observation_archive" ? "archive" : node.config?.mode || "fixture";
+    const signals = (Array.isArray(payload.signals) ? payload.signals : []).filter(signal =>
+      signalFresh(signal,mode));
     const selected = cosmoauditionSelectedSignal(node, signals);
     let currentValue = cosmoauditionUnitFor(node, signals, selected, (signal) =>
       deterministicUnit(`${signal.label || ""}:${signal.notes || ""}:${signal.epistemicStatus || ""}`));
@@ -4489,7 +4544,9 @@ async function refreshCosmoauditionNode(nodeId, { archive = false } = {}) {
       });
       currentValue = finiteNumberOrNull(mappingDecision.outputValue);
     }
-    const available = finiteNumberOrNull(currentValue) !== null;
+    if (!current()) return;
+    const available = finiteNumberOrNull(currentValue) !== null && mode!=="archive" &&
+      (!selected || signalFresh(selected,mode));
     const boundedValue = available ? Math.min(1, Math.max(0, Number(currentValue))) : null;
     node.config = {
       ...(node.config || {}),
@@ -4500,6 +4557,10 @@ async function refreshCosmoauditionNode(nodeId, { archive = false } = {}) {
       available,
       status: mappingDecision?.status || (available ? "observed" : "unavailable"),
       generatedAt: payload.generatedAt || null,
+      observedAt: selected?.timestamp || null,
+      staleAfterSeconds: selected?.staleAfterSeconds,
+      observationMode: mode,
+      observedValue: selected?.value ?? null,
       signalId: selected?.id || node.config?.signalId || "",
       signalLabel: selected?.label || "No matching signal",
       signalUnit: selected?.unit || "",
@@ -4514,14 +4575,15 @@ async function refreshCosmoauditionNode(nodeId, { archive = false } = {}) {
       archiveId,
       mappingDecision,
     };
-    canvasNodes[index] = node;
+    canvasNodes[canvasNodes.indexOf(before)] = node;
     selectedCanvasNodeId = node.id;
     canvasSaveState();
     renderCanvas();
     finishWork(archive ? "Observation Archived" : "Observation Ready", available ? "ok" : "muted", selected?.label || node.config.status);
   } catch (error) {
+    if (!current()) return;
     node.config = { ...(node.config || {}), available: false, status: String(error?.message || error) };
-    canvasNodes[index] = node;
+    canvasNodes[canvasNodes.indexOf(before)] = node;
     canvasSaveState();
     renderCanvas();
     finishWork("Observation Unavailable", "bad", node.config.status);
@@ -4725,9 +4787,10 @@ function modulationSteppedValues(value = "") {
 }
 
 function modulationRouteRange(route = {}, target = {}) {
-  const fallback = modulationDefaultRangeFor("macro_modulator", target);
   const min = Number(route.config?.min);
   const max = Number(route.config?.max);
+  if (Number.isFinite(min) && Number.isFinite(max)) return { min, max };
+  const fallback = modulationDefaultRangeFor("macro_modulator", target);
   return {
     min: Number.isFinite(min) ? min : fallback.min,
     max: Number.isFinite(max) ? max : fallback.max,
@@ -4756,6 +4819,13 @@ function modulationClockPhase(modulator, context = {}) {
       return Number(context.tick) / Math.max(1, timeDivisionTicks(modulator.config.division));
     }
     return Number(context.tick) / totalTicks;
+  }
+  if (context.rate === "realtime" && canvasPlaybackAudioContext) {
+    const elapsed = Math.max(0, canvasPlaybackAudioContext.currentTime - transportOrigin);
+    if (modulator?.config?.sync && modulator.config.division) {
+      return elapsed * timeState.bpm * timeState.ppq / (60 * Math.max(1, timeDivisionTicks(modulator.config.division)));
+    }
+    return elapsed * Math.max(0.001, Number(modulator?.config?.rateHz) || 0.25);
   }
   const startedAt = window.__germinatorModStart || (window.__germinatorModStart = performance.now());
   const elapsed = Math.max(0, (performance.now() - startedAt) / 1000);
@@ -4787,9 +4857,30 @@ function modulationLexicalUnit(text = "", positive = [], negative = []) {
   return Math.min(1, Math.max(0, 0.5 + score / Math.max(4, positive.length + negative.length)));
 }
 
+function usesMetabolism(modulator) {
+  return modulator.modulatorType === "audio_to_control" &&
+    ["micro_envelope", "micro_onset"].includes(modulator.config?.feature);
+}
+
+function metabolismSignal(config) {
+  const source = realtimeNodes.get(config.metabolismId);
+  if (source?.fxType !== "metabolism" || source.bypassed || !currentMicro(source)) return NaN;
+  const sound = realtimeNodes.get(source.targetNodeId);
+  const unit = sound?.audioGraph?.fxUnitsById.get(source.id);
+  if (!unit?.status || sound.audio?.paused || sound.audioGraph.context.currentTime - unit.updated > .35) return NaN;
+  const value = config.feature === "micro_envelope" ? unit.status.envelope : unit.status.onset;
+  return Math.min(1, value * (config.sensitivity ?? .65) * 2);
+}
+
 function modulationAnalysisUnit(modulator, target, context = {}) {
-  const text = modulationContextText(target, context);
   const type = modulator?.modulatorType;
+  if (context.rate === "realtime") {
+    const feature = type === "envelope_follower" ? "envelope" : type === "transient_detector" ? "transient"
+      : type === "audio_to_control" ? modulator.config.feature : "spectral";
+    if (feature === "micro_envelope" || feature === "micro_onset") return metabolismSignal(modulator.config);
+    return realtimeFollower(target, feature) ?? 0;
+  }
+  const text = modulationContextText(target, context);
   if (type === "spectral_follower") {
     return modulationLexicalUnit(text, ["bright", "crisp", "glass", "metal", "sharp", "air", "spark", "high"], ["dark", "muffled", "muddy", "low", "soft", "dull"]);
   }
@@ -4827,17 +4918,22 @@ function modulationGestureUnit(modulator, context = {}) {
     const derived = timeClockDerived();
     t = Number(context.tick) / Math.max(1, derived.totalTicks || 1);
   } else {
-    const startedAt = window.__germinatorGestureStart || (window.__germinatorGestureStart = performance.now());
-    t = ((performance.now() - startedAt) / 1000) / duration;
+    if (context.rate === "realtime" && canvasPlaybackAudioContext) {
+      t = Math.max(0, canvasPlaybackAudioContext.currentTime - transportOrigin) / duration;
+    } else {
+      const startedAt = window.__germinatorGestureStart || (window.__germinatorGestureStart = performance.now());
+      t = ((performance.now() - startedAt) / 1000) / duration;
+    }
   }
   if (modulator?.config?.loop !== false) t = ((t % 1) + 1) % 1;
   else t = Math.min(1, Math.max(0, t));
-  const sorted = points
+  const sorted = context.rate === "realtime" ? points : points
     .map((point) => ({ t: Math.min(1, Math.max(0, Number(point.t ?? 0))), value: Math.min(1, Math.max(0, Number(point.value ?? 0.5))) }))
     .sort((a, b) => a.t - b.t);
   if (!sorted.length) return Math.min(1, Math.max(0, Number(modulator?.config?.gestureValue ?? 0.5)));
   const rightIndex = sorted.findIndex((point) => point.t >= t);
-  if (rightIndex <= 0) return sorted[rightIndex]?.value ?? sorted[0].value;
+  if (rightIndex < 0) return sorted.at(-1).value;
+  if (!rightIndex) return sorted[0].value;
   const left = sorted[rightIndex - 1];
   const right = sorted[rightIndex] || sorted[sorted.length - 1];
   const span = Math.max(0.0001, right.t - left.t);
@@ -5066,7 +5162,8 @@ function canvasApplyGenerationModulators(base = {}, context = {}) {
   };
   canvasModulatorNodes().map(normalizeModulatorNode).forEach((modulator) => {
     if (modulator.modulatorType === "mod_matrix") return;
-    if (COSMOAUDITION_MODULATOR_TYPES.has(modulator.modulatorType) && modulator.config?.available !== true) return;
+    if (usesMetabolism(modulator)) return;
+    if (COSMOAUDITION_MODULATOR_TYPES.has(modulator.modulatorType) && !observationFor(modulator)) return;
     (modulator.routes || []).forEach((route) => {
       if (!modulationRouteMatches(route, context)) return;
       const target = modulationTargetForRoute(route);
@@ -5151,7 +5248,7 @@ function canvasApplyGenerationModulators(base = {}, context = {}) {
   }
   result.lora = loraPayload().map((item) => ({
     ...item,
-    strength: Number.isFinite(Number(item.strength)) ? Number((Number(item.strength) * Number(result.loraStrength || 1)).toFixed(3)) : item.strength,
+    strength: Number.isFinite(Number(item.strength)) ? Number((Number(item.strength) * Number(result.loraStrength ?? 1)).toFixed(3)) : item.strength,
   }));
   return result;
 }
@@ -5382,6 +5479,7 @@ function lineageOperationName(operation) {
     texture_flatten: "texture_flatten",
     silence_cleaner: "silence_cleaner",
     spectral_freeze: "spectral_freeze",
+    region_hold: "region_hold",
     onset_splitter: "onset_splitter",
     region_quantizer: "region_quantizer",
     loudness_match: "loudness_match",
@@ -5915,6 +6013,7 @@ function canvasCreateAsset({ audioPath = "", objectUrl = "", file = null, metada
     localOnly: Boolean(file || objectUrl),
   };
   canvasAssets.push(asset);
+  if (file && !audioPath) keepLocalAudio(asset);
   return asset;
 }
 
@@ -6432,6 +6531,7 @@ function canvasSetZoom(nextZoom, focus = null) {
     board.scrollTop = worldY * canvasZoom - focusY;
   }
   applyCanvasViewport();
+  canvasSaveState();
   requestAnimationFrame(() => drawCanvasWaveforms());
 }
 
@@ -6707,7 +6807,7 @@ function normalizeGermNode(node = {}) {
     filterResonance: Number(node.filterResonance) || 0.7,
     filterEnvAmount: Number(node.filterEnvAmount) || 0,
     wavetableIndex: Number(node.wavetableIndex) || 0,
-    gain: Number(node.gain) || 0.7,
+    gain: Number.isFinite(Number(node.gain)) ? Number(node.gain) : 0.7,
     mutationPrompt: node.mutationPrompt || "more brittle glass harmonics",
     mutationDepth: Number(node.mutationDepth) || 0.42,
     variationCount: Number(node.variationCount) || 1,
@@ -7551,26 +7651,41 @@ function canvasCreateTimeNode(timeType = "colony_sequencer", { x = null, y = nul
   return node;
 }
 
+const fxControls = {
+  pan: { width: ["Width", 0, 2, 0.01, 1], balance: ["Balance", -1, 1, 0.01, 0] },
+  filter: { cutoff: ["Cut Hz", 20, 20000, 1, 4800], q: ["Q", 0.1, 8, 0.1, 0.7] },
+  space: { preDelay: ["Pre s", 0, 0.2, 0.001, 0.01], damping: ["Damp", 0, 1, 0.01, 0.3], early: ["Early", 0, 1, 0.01, 0.22] },
+  gate: {
+    attack: ["Atk s", 0.001, 0.1, 0.001, 0.003], hold: ["Hold s", 0, 0.5, 0.005, 0.03],
+    rangeDb: ["Range dB", 0, 90, 1, 60], hysteresis: ["Hyst dB", 0, 24, 1, 6],
+  },
+};
+
 function canvasDefaultFxParams(type, targetNode = null) {
+  const extra = Object.fromEntries(Object.entries(fxControls[type] || {}).map(([key, spec]) => [key, spec[4]]));
   if (type === "matter_analysis") return { fftSize: 1024, maxFrames: 32 };
-  if (MICRO_FX_TYPES.has(type)) return { ...MICRO_FX_DEFAULTS[type] };
+  if (Object.hasOwn(MICRO_SPECS, type)) return microDefaults(type);
   return {
     gain: { amount: 1 },
-    pan: { pan: 0 },
-    pitch: { semitones: 0, basePlaybackRate: Math.min(4, Math.max(0.25, Number(targetNode?.playbackRate ?? 1) || 1)) },
-    filter: { mode: "lowpass", curve: [0.82, 0.76, 0.62, 0.4, 0.22] },
-    granular: { density: 0.58, sizeMs: 70, jitter: 0.35, mix: 0.32 },
+    pan: { pan: 0, ...extra },
+    pitch: { semitones: 0, quality: "fine", basePlaybackRate: Math.min(4, Math.max(0.25, Number(targetNode?.playbackRate ?? 1) || 1)) },
+    filter: { ...extra, mode: "lowpass", curve: [0.82, 0.76, 0.62, 0.4, 0.22] },
     loop_doctor: { mode: "seam", crossfadeSec: 0.12, variationStrength: 0.28, inpaintSeam: true },
-    space: { mode: "room", mix: 0.28 },
+    space: { ...extra, mode: "room", mix: 0.28 },
     echo: { mode: "tape", time: 0.28, feedback: 0.32, mix: 0.25 },
-    saturation: { drive: 0.28, tone: 0.55 },
-    gate: { threshold: 0.18, release: 0.22 },
+    saturation: { mode: "warm", drive: 0.28, tone: 0.55, quality: "2x" },
+    gate: { ...extra, threshold: 0.18, release: 0.22 },
   }[type] || {};
 }
 
 function canvasSelectedSoundNode() {
   const node = canvasSelectedNode();
   return node?.type === "sound" ? node : null;
+}
+
+function microHeight(type) {
+  return 180 + Object.keys(MICRO_SPECS[type]).length * 30 +
+    (type === "microscope" || type === "cosmo_matter_modulator" ? 50 : 0);
 }
 
 function canvasCreateFxNode(type = "gain", { x = null, y = null, targetNode = null } = {}) {
@@ -7584,10 +7699,14 @@ function canvasCreateFxNode(type = "gain", { x = null, y = null, targetNode = nu
     projectId: activeCulture.id,
     type: "fx",
     fxType: type,
+    ...(Object.hasOwn(MICRO_SPECS, type) ? { microVersion: 2 } : {}),
+    independent: true,
     x: x ?? point.x + (target ? 16 : 0),
     y: y ?? point.y,
-    width: type === "filter" ? 300 : type === "granular" || type === "loop_doctor" || isMicroFx || isMatterAnalysis ? 284 : 236,
-    height: type === "filter" ? 226 : type === "granular" || type === "loop_doctor" || isMicroFx || isMatterAnalysis ? 240 : 178,
+    width: isMicroFx || type === "granular" ? 320 : type === "filter" ? 300 : type === "loop_doctor" || isMatterAnalysis ? 284 : 236,
+    height: Object.hasOwn(MICRO_SPECS, type) ? microHeight(type) :
+      ["filter", "gate", "space"].includes(type) ? 320 : ["pitch", "saturation", "echo", "pan"].includes(type) ? 260 :
+      type === "loop_doctor" || isMatterAnalysis ? 240 : 178,
     label: fx.label,
     params: canvasDefaultFxParams(type, target),
     semantic: { enabled: !isMatterAnalysis, amount: 1 },
@@ -7632,7 +7751,7 @@ function canvasFilterSemanticOpenness(fxNode) {
 }
 
 function canvasFxSemanticLayer(fxNode, { targetNode = null, overrides = {} } = {}) {
-  if (!fxNode || fxNode.type !== "fx") return null;
+  if (!fxNode || fxNode.type !== "fx" || fxNode.bypassed) return null;
   const profile = FX_SEMANTIC_PROFILES[fxNode.fxType];
   if (!profile) return null;
   const semantic = canvasNormalizeFxSemantic(fxNode);
@@ -7904,34 +8023,22 @@ async function canvasLoadSavedGroup(group) {
 function applyFxNodeToTarget(fxNode) {
   const target = canvasNodes.find((node) => node.id === fxNode?.targetNodeId);
   if (!target || target.type !== "sound") return;
-  const params = fxNode.params || {};
-  if (fxNode.fxType === "gain") {
-    target.volume = Math.min(2, Math.max(0, Number(params.amount) || 0));
-  }
-  if (fxNode.fxType === "pan") {
-    target.pan = Math.min(1, Math.max(-1, Number(params.pan) || 0));
-  }
-  if (fxNode.fxType === "pitch") {
-    const semitones = Math.min(24, Math.max(-24, Number(params.semitones) || 0));
-    const basePlaybackRate = Math.min(4, Math.max(0.25, Number(params.basePlaybackRate ?? 1) || 1));
-    target.playbackRate = Math.min(4, Math.max(0.25, Number((basePlaybackRate * Math.pow(2, semitones / 12)).toFixed(4))));
-  }
-  if (["gain", "pan", "pitch"].includes(fxNode.fxType)) {
-    const audio = canvasEnsureNodeAudio(target);
-    if (audio) canvasApplyNodeAudioParams(target);
-  } else if (target.audio) {
-    // Chain FX (filter/space/echo/granular/…): live in-place update, no rebuild.
-    canvasApplyFxNodeParams(fxNode);
+  if (target.audio) {
+    canvasEnsureNodeAudioGraph(target);
+    canvasApplyFxNodeParams(fxNode, target);
+    wakeRealtimeModulation();
   }
   canvasSaveState();
 }
 
 function applyMixerSoloMute() {
-  canvasSoundNodes().forEach((node) => {
+  const sounds = canvasSoundNodes();
+  realtimeSoloed = sounds.some(node => node.solo);
+  sounds.forEach((node) => {
     // Only touch modules that already have live audio; creating elements for
     // every silent node here wasted memory, and params apply at ensure-time
     // anyway.
-    if (node.audio) canvasApplyNodeAudioParams(node);
+    if (node.audio) canvasApplyNodeAudioParams(node, realtimeSoloed);
   });
   canvasSaveState();
 }
@@ -7979,7 +8086,6 @@ async function canvasAddUploadFiles(files, position = null) {
         file,
         metadata: {
           prompt: "Local upload",
-          output_audio_path: objectUrl,
           created_at: new Date().toISOString(),
           sound_id: `upload:${file.name}:${crypto.randomUUID().slice(0, 8)}`,
           parents: [],
@@ -8005,8 +8111,7 @@ async function canvasAddUploadFiles(files, position = null) {
 }
 
 function canvasSerializableGraph() {
-  const serializableAssets = canvasAssets
-    .map(({ file, objectUrl, ...asset }) => asset);
+  const serializableAssets = canvasAssets.map(serializedAsset);
   const serializableNodes = canvasNodes
     .map(({ audio, audioGraph, recorder, wavRecorder, stream, recordingStream, recordedChunks, meterLevel, reverseObjectUrl, audioMode, captureTimeout, _recAnalyser, _recAudioCtx, _recFrame, _recSource, _stopTimer, _waveLayer, ...node }) => ({
       ...node,
@@ -8039,7 +8144,7 @@ function pushUndo() {
 }
 
 function canvasUndo() {
-  if (!undoStack.length) return;
+  if (!undoStack.length || !canReplaceGraph()) return;
   try {
     redoStack.push(JSON.stringify(canvasSerializableGraph()));
   } catch (_) { /* skip */ }
@@ -8052,7 +8157,7 @@ function canvasUndo() {
 }
 
 function canvasRedo() {
-  if (!redoStack.length) return;
+  if (!redoStack.length || !canReplaceGraph()) return;
   try {
     undoStack.push(JSON.stringify(canvasSerializableGraph()));
   } catch (_) { /* skip */ }
@@ -8074,42 +8179,46 @@ function syncUndoRedoButtons() {
 let _canvasLocalSaveTimer = null;
 let _canvasLocalSavePending = false;
 
+function saveBrowserGraph(storageName, graph) {
+  const pending = resetPending || !sessionMirror?.matches(graph);
+  const envelope = { graph, pending, revision: sessionMirror?.revision, reset: resetPending };
+  try {
+    window[storageName].setItem("germ-session:" + sessionScope, JSON.stringify(envelope));
+  } catch {
+    sessionNotice("Browser graph storage unavailable. Check the shared session or save a named copy.");
+  }
+}
+
 function _canvasFlushLocalSave() {
   if (!_canvasLocalSavePending) return;
   _canvasLocalSavePending = false;
-  if (_canvasLocalSaveTimer) {
-    clearTimeout(_canvasLocalSaveTimer);
-    _canvasLocalSaveTimer = null;
-  }
-  try {
-    localStorage.setItem("germinator-canvas-graph", JSON.stringify(canvasSerializableGraph()));
-  } catch {
-    // Quota exceeded or storage unavailable — keep working in memory.
-  }
+  clearTimeout(_canvasLocalSaveTimer);
+  saveBrowserGraph("localStorage", canvasSerializableGraph());
 }
 
 function canvasSaveState() {
-  try {
-    const payload = JSON.stringify(canvasSerializableGraph());
-    sessionStorage.setItem("germinator-canvas-current-session", payload);
-  } catch {
-    // Storage can be full or unavailable in private windows; the graph still works in memory.
-  }
-  // Persistent (across browser restarts) save is debounced so rapid edits do
-  // not hammer localStorage. pagehide/beforeunload flush below catch close.
+  if (!sessionReady || sessionLoading) return;
+  const graph = canvasSerializableGraph();
+  if (graph.nodes.length || graph.assets.length) resetPending = false;
+  saveBrowserGraph("sessionStorage", graph);
   _canvasLocalSavePending = true;
-  if (_canvasLocalSaveTimer) clearTimeout(_canvasLocalSaveTimer);
-  _canvasLocalSaveTimer = setTimeout(() => {
-    _canvasLocalSaveTimer = null;
-    _canvasFlushLocalSave();
-  }, 600);
-  // The daemon mirrors the live graph so any surface (browser tab, macOS
-  // shell) can pick up exactly this session.
-  scheduleCurrentSessionSync();
+  clearTimeout(_canvasLocalSaveTimer);
+  _canvasLocalSaveTimer = setTimeout(_canvasFlushLocalSave, 600);
+  if (sessionMirror && !sessionMirror.blocked) scheduleCurrentSessionSync();
 }
 
 window.addEventListener("pagehide", _canvasFlushLocalSave);
-window.addEventListener("beforeunload", _canvasFlushLocalSave);
+window.addEventListener("beforeunload", event => {
+  _canvasFlushLocalSave();
+  if (captureInProgress() || pendingAudio.size || canvasAssets.some(a => a.localState === "failed")) {
+    event.preventDefault();
+    event.returnValue = "";
+  }
+});
+
+function snapshotKey(name) {
+  return localSnapshotScope ? name + ":" + localSnapshotScope : name;
+}
 
 function canvasSaveSnapshot() {
   const snapshot = canvasSerializableGraph();
@@ -8118,7 +8227,7 @@ function canvasSaveSnapshot() {
   const record = { id: canvasId("snapshot"), name, ...snapshot };
   snapshots.unshift(record);
   const trimmed = trimSnapshotRecords(snapshots);
-  localStorage.setItem("germinator-canvas-snapshots", JSON.stringify(trimmed.records));
+  localStorage.setItem(snapshotKey("germinator-canvas-snapshots"), JSON.stringify(trimmed.records));
   const blob = new Blob([JSON.stringify(record, null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
@@ -8140,7 +8249,7 @@ function canvasSaveSnapshot() {
 /* ── Snapshot Library ─────────────────────────────────────────────── */
 
 function getSnapshotRecords() {
-  try { return JSON.parse(localStorage.getItem("germinator-canvas-snapshots") || "[]"); }
+  try { return JSON.parse(localStorage.getItem(snapshotKey("germinator-canvas-snapshots")) || "[]"); }
   catch { return []; }
 }
 
@@ -8153,7 +8262,144 @@ function trimSnapshotRecords(records) {
 }
 
 function saveSnapshotRecords(records) {
-  localStorage.setItem("germinator-canvas-snapshots", JSON.stringify(trimSnapshotRecords(records).records));
+  localStorage.setItem(snapshotKey("germinator-canvas-snapshots"), JSON.stringify(trimSnapshotRecords(records).records));
+}
+
+let localAudio;
+let localSnapshotScope = "";
+const pendingAudio = new Map();
+const captureBusy = new Set();
+
+function sessionNotice(text = "") {
+  $("sessionWarning").hidden = !text;
+  $("sessionWarning").textContent = text ? "Check session" : "";
+  $("sessionWarning").title = text;
+  $("sessionSyncNotice").hidden = !text;
+  $("sessionSyncMessage").textContent = text;
+}
+
+function createWavRecorder(context, source, kind, onFailure) {
+  const format = $("captureFormat")?.value;
+  const bitDepth = format === "float32" ? format : format === "24" ? 24 : 16;
+  const store = localAudio;
+  return openRecorder(context, source, {
+    bitDepth, onFailure,
+    async savePart({ blob, info }, incomplete) {
+      const name = [kind, info.take, String(info.part).padStart(4, "0"), incomplete ? "incomplete" : "part"].join("_") + ".wav";
+      const file = new File([blob], name, { type: blob.type });
+      const id = crypto.randomUUID();
+      try {
+        await store.save(id, file, "recording", {
+          sound_id: "recording:" + id, operation: "recording", source_type: kind,
+          operation_params: { filename: name, capture: info, incomplete },
+        });
+      } catch {
+        await keepFailedCapture(blob, name, kind);
+        throw new Error("Local storage full. Download the recovered audio.");
+      }
+      sessionNotice(incomplete ? "Incomplete recording recovered in Local audio."
+        : "Long recording split into numbered WAV files. Earlier parts are in Local audio.");
+    },
+  });
+}
+
+function keepFailedCapture(blob, filename, sourceType) {
+  const file = new File([blob], filename, { type: blob.type });
+  const asset = canvasCreateAsset({
+    file, objectUrl: URL.createObjectURL(file), origin: "recording",
+    metadata: {
+      sound_id: "recording:" + crypto.randomUUID(), operation: "recording",
+      source_type: sourceType, operation_params: { filename, type: blob.type },
+    },
+  });
+  canvasCreateSoundNode({ asset, label: filename, ...canvasBoardDefaultPoint() });
+  return pendingAudio.get(asset.localId);
+}
+
+function keepLocalAudio(asset) {
+  const id = asset.localId = crypto.randomUUID();
+  asset.localState = "saving";
+  const store = localAudio;
+  const task = store.save(id, asset.file, asset.origin, serializedAsset(asset).metadata).then(() => {
+    asset.localState = "stored";
+    if (asset.origin === "recording") setState("Recording Saved Locally", "ok");
+  }).catch(() => {
+    asset.localState = "failed";
+    sessionNotice("Browser storage failed. Download unsaved takes under Local audio before leaving.");
+    if (asset.origin === "recording") downloadLocalFile(asset.file);
+  }).finally(() => {
+    pendingAudio.delete(id);
+    if (canvasAssets.includes(asset)) renderCanvas();
+    if (!$("snapshotLibraryModal").hidden) renderLocalAudioList();
+  });
+  pendingAudio.set(id, task);
+}
+
+async function restoreLocalAudio(asset) {
+  if (!asset.localId) return;
+  const file = await localAudio.read(asset.localId).catch(() => null);
+  if (!canvasAssets.includes(asset)) return;
+  if (file?.size) {
+    asset.file = file;
+    asset.objectUrl = URL.createObjectURL(file);
+    asset.storageUri = asset.objectUrl;
+    asset.localState = "stored";
+  } else {
+    asset.localState = "missing";
+  }
+  renderCanvas();
+}
+
+async function renderLocalAudioList() {
+  const list = $("localAudioList");
+  const rows = await localAudio.list().catch(() => null);
+  const unsaved = canvasAssets.filter(a => a.localState === "failed");
+  const items = [...unsaved.map(a => ({ id: a.localId, name: a.file.name, unsaved: true })),
+    ...(rows || []).sort((a, b) => b.time - a.time)];
+  list.innerHTML = items.map(row => {
+    const id = escapeHtml(row.id);
+    return `<div class="snapshot-card">
+      <div class="snapshot-card-info">
+        <div class="snapshot-card-name">${escapeHtml(row.name)}</div>
+        <div class="snapshot-card-meta">${row.unsaved ? "Unsaved · download now" : new Date(row.time).toLocaleString()}</div>
+      </div>
+      <div class="snapshot-card-actions">
+        <button type="button" data-action="local-download" data-local-id="${id}">Download</button>
+        ${row.unsaved ? "" : `<button type="button" data-action="local-recover" data-local-id="${id}">Add</button>
+        <button type="button" data-action="local-forget" data-local-id="${id}">Delete</button>`}
+      </div>
+    </div>`;
+  }).join("") || `<div class="snapshot-library-empty">${rows ? "Recordings and uploads stay in this browser. Download a backup before clearing site data." : "Browser audio storage unavailable."}</div>`;
+}
+
+async function localAudioAction(action, id) {
+  const active = canvasAssets.find(a => a.localId === id);
+  if (action === "local-forget") {
+    if (active) throw new Error("Remove this source from the graph before deleting its local copy.");
+    if (!confirm("Delete the browser copy? Saved sessions using this audio will show a missing source.")) return;
+    await localAudio.remove(id);
+    return renderLocalAudioList();
+  }
+  const file = active?.file || await localAudio.read(id);
+  if (!file) throw new Error("This audio is unavailable in this browser.");
+  if (action === "local-download") {
+    downloadLocalFile(file);
+    if (active?.localState === "failed") {
+      if (confirm("Check your downloads. Did the file save successfully?")) {
+        active.localState = "downloaded";
+        renderCanvas();
+        renderLocalAudioList();
+      }
+    }
+    return;
+  }
+  const row = (await localAudio.list()).find(item => item.id === id);
+  if (!row) throw new Error("The browser copy is no longer available.");
+  const asset = active || canvasCreateAsset({ objectUrl: URL.createObjectURL(file), origin: row.origin,
+    metadata: row.metadata || { operation: row.origin, operation_params: { filename: file.name } } });
+  Object.assign(asset, { file, localId: id, localState: "stored" });
+  canvasCreateSoundNode({ asset, label: file.name, ...canvasBoardDefaultPoint() });
+  closeSnapshotLibrary();
 }
 
 function openSnapshotLibrary() {
@@ -8161,6 +8407,7 @@ function openSnapshotLibrary() {
   if (!modal) return;
   renderSnapshotLibrary();
   renderSessionLibrary();
+  renderLocalAudioList();
   refreshCanvasSessions();
   modal.hidden = false;
 }
@@ -8178,7 +8425,7 @@ function renderSnapshotLibrary() {
     list.innerHTML = `<div class="snapshot-library-empty">No saved snapshots yet. Use the save button to create one.</div>`;
     return;
   }
-  const favSet = new Set(JSON.parse(localStorage.getItem("germinator-snapshot-favorites") || "[]"));
+  const favSet = new Set(JSON.parse(localStorage.getItem(snapshotKey("germinator-snapshot-favorites")) || "[]"));
   const sorted = [...records].sort((a, b) => {
     const af = favSet.has(a.id) ? 1 : 0;
     const bf = favSet.has(b.id) ? 1 : 0;
@@ -8215,9 +8462,8 @@ function loadSnapshot(snapshotId) {
   const record = records.find((r) => r.id === snapshotId);
   if (!record) { setState("Snapshot Error", "bad", "Snapshot not found."); return; }
   if (canvasNodes.length && !window.confirm("Load this snapshot? The current graph will be replaced.")) return;
-  canvasClearGraphInMemory();
-  canvasResetAutoState();
-  if (canvasHydrateGraph(record)) {
+  if (!canReplaceGraph()) return;
+  if (canvasHydrateGraph(record, true)) {
     renderCanvas();
     drawCanvasWaveforms();
     canvasSaveState();
@@ -8244,17 +8490,17 @@ function deleteSnapshot(snapshotId) {
   const records = getSnapshotRecords().filter((r) => r.id !== snapshotId);
   saveSnapshotRecords(records);
   // Remove from favorites too
-  const favs = JSON.parse(localStorage.getItem("germinator-snapshot-favorites") || "[]").filter((id) => id !== snapshotId);
-  localStorage.setItem("germinator-snapshot-favorites", JSON.stringify(favs));
+  const favs = JSON.parse(localStorage.getItem(snapshotKey("germinator-snapshot-favorites")) || "[]").filter((id) => id !== snapshotId);
+  localStorage.setItem(snapshotKey("germinator-snapshot-favorites"), JSON.stringify(favs));
   renderSnapshotLibrary();
   setState("Snapshot Deleted", "ok");
 }
 
 function toggleSnapshotFavorite(snapshotId) {
-  const favs = new Set(JSON.parse(localStorage.getItem("germinator-snapshot-favorites") || "[]"));
+  const favs = new Set(JSON.parse(localStorage.getItem(snapshotKey("germinator-snapshot-favorites")) || "[]"));
   if (favs.has(snapshotId)) favs.delete(snapshotId);
   else favs.add(snapshotId);
-  localStorage.setItem("germinator-snapshot-favorites", JSON.stringify([...favs]));
+  localStorage.setItem(snapshotKey("germinator-snapshot-favorites"), JSON.stringify([...favs]));
   renderSnapshotLibrary();
 }
 
@@ -8266,7 +8512,24 @@ function toggleSnapshotFavorite(snapshotId) {
 
 let canvasSessions = [];
 let _sessionSyncTimer = null;
-let _sessionSyncLastPayload = "";
+let sessionMirror = null;
+let sessionScope = "";
+let sessionReady = false;
+let sessionLoading = false;
+let sessionServer = "";
+let resetPending = false;
+const voices = voiceRegistry();
+const playbackRequests = new WeakMap();
+const decoding = new WeakMap();
+const padClocks = new Map();
+let previewRequest = 0;
+let transportRequest = 0;
+let transportOrigin = 0;
+const STREAM_AFTER = 120;
+const waveformRequests = new WeakSet();
+function needsWaveformRequest(asset) {
+  return Number(asset?.durationSec || asset?.metadata?.duration) > STREAM_AFTER && !waveformRequests.has(asset);
+}
 
 const SESSION_CLIENT_ID = (() => {
   try {
@@ -8315,12 +8578,17 @@ function renderSessionLibrary() {
 }
 
 async function canvasSaveSessionAs() {
-  const suggested = canvasSessions[0]?.name || "";
-  const name = window.prompt("Session name:", suggested);
+  if (!canReplaceGraph()) return;
+  const suggested = "";
+  const prompt = canvasAssets.some(asset => asset.localOnly)
+    ? "Local audio stays in this browser. Name the shared graph"
+    : "Session name";
+  const name = window.prompt(prompt, suggested);
   if (name === null) return;
   const trimmed = name.trim();
   if (!trimmed) { setState("Session Error", "bad", "A session needs a name."); return; }
   try {
+    if (canvasSessions.some(s => s.name === trimmed) && !confirm("Replace this named session?")) return;
     const result = await api("/sessions", {
       method: "POST",
       body: JSON.stringify({ name: trimmed, graph: canvasSerializableGraph() }),
@@ -8334,13 +8602,12 @@ async function canvasSaveSessionAs() {
 
 async function canvasLoadSession(sessionId) {
   try {
-    const result = await api(`/sessions/${encodeURIComponent(sessionId)}`);
+    const result = await api(`/sessions/named/${encodeURIComponent(sessionId)}`);
     const graph = result?.graph;
     if (!graph || typeof graph !== "object") throw new Error("Session graph is empty.");
     if (canvasNodes.length && !window.confirm("Load this session? The current graph will be replaced.")) return;
-    canvasClearGraphInMemory();
-    canvasResetAutoState();
-    if (canvasHydrateGraph(graph)) {
+    if (!canReplaceGraph()) return;
+    if (canvasHydrateGraph(graph, true)) {
       renderCanvas();
       drawCanvasWaveforms();
       canvasSaveState();
@@ -8357,7 +8624,7 @@ async function canvasLoadSession(sessionId) {
 async function canvasDeleteSession(sessionId) {
   if (!window.confirm("Delete this server session?")) return;
   try {
-    await api(`/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+    await api(`/sessions/named/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
     await refreshCanvasSessions();
     setState("Session Deleted", "ok");
   } catch (error) {
@@ -8365,63 +8632,113 @@ async function canvasDeleteSession(sessionId) {
   }
 }
 
-// Debounced autosave of the live graph to the daemon. Fire-and-forget: a
-// missing/offline server must never interrupt patching.
 function scheduleCurrentSessionSync() {
-  if (_sessionSyncTimer) clearTimeout(_sessionSyncTimer);
+  clearTimeout(_sessionSyncTimer);
   _sessionSyncTimer = setTimeout(() => {
-    _sessionSyncTimer = null;
-    pushCurrentSession();
+    if (!sessionMirror || sessionLoading || pendingAudio.size ||
+        canvasAssets.some(a => a.localState === "failed")) return;
+    const graph = canvasSerializableGraph();
+    if (!resetPending) sessionMirror.enqueue(graph);
   }, 1500);
 }
 
-async function pushCurrentSession() {
-  try {
-    const graph = canvasSerializableGraph();
-    const payload = JSON.stringify({ nodes: graph.nodes, edges: graph.edges, assets: graph.assets, timeState: graph.timeState });
-    if (payload === _sessionSyncLastPayload) return;
-    _sessionSyncLastPayload = payload;
-    await api("/sessions/current", {
-      method: "PUT",
-      body: JSON.stringify({ graph, client_id: SESSION_CLIENT_ID }),
-    });
-  } catch {
-    // Server unreachable — the local graph still works; retry on next edit.
-    _sessionSyncLastPayload = "";
-  }
+function captureInProgress() {
+  return canvasMasterRecording || oneBitDish?.capturing || captureBusy.size || canvasNodes.some(node =>
+    ["record", "audio_snapshot"].includes(node.type) && node.recording);
 }
 
-async function canvasRestoreCurrentSessionFromServer() {
-  try {
-    const result = await api("/sessions/current");
-    const graph = result?.graph;
-    if (result?.status !== "done" || !Array.isArray(graph?.nodes) || !graph.nodes.length) return false;
-    if (canvasNodes.length) return false;
-    if (!canvasHydrateGraph(graph)) return false;
-    _sessionSyncLastPayload = "";
-    renderCanvas();
-    drawCanvasWaveforms();
-    setState(
-      "Session Restored",
-      "ok",
-      `${graph.nodes.length} module(s) from the shared current session. Reset the graph to start empty.`,
-    );
-    return true;
-  } catch {
+if (window.__germNative) window.germCanLeave = () => canReplaceGraph();
+
+function canReplaceGraph() {
+  if (sessionLoading || captureInProgress() || pendingAudio.size) {
+    setState("Finish recording or saving first", "bad");
     return false;
   }
+  if (canvasNodes.some(node => node.promptRun?.active)) {
+    setState("Wait for generation to finish before replacing the graph", "muted");
+    return false;
+  }
+  if (canvasAssets.some(a => a.localState === "failed")) {
+    sessionNotice("Download unsaved audio before replacing the graph.");
+    return false;
+  }
+  return true;
 }
 
-async function canvasClearCurrentSessionOnServer() {
-  _sessionSyncLastPayload = "";
-  try { await api("/sessions/current", { method: "DELETE" }); } catch {}
+async function playTransient(audio) {
+  const forget = voices.own(audio, () => audio.pause());
+  audio.onended = audio.onerror = forget;
+  try {
+    await audio.play();
+  } catch (error) {
+    forget();
+    throw error;
+  }
+}
+
+function silenceAuxiliaryVoices() {
+  ++transportRequest;
+  ++previewRequest;
+  previewNodeId = null;
+  clearTimeout(canvasRealtimeTimer);
+  canvasRealtimeTimer = null;
+  voices.panic();
+  canvasTriggerPool?.stopAll(0);
+  germSynthEngine?.stop({ immediate: true });
+  oneBitDish?.stopVoices();
+  $("audioPlayer")?.pause();
+}
+
+function silencePlayback() {
+  silenceAuxiliaryVoices();
+  canvasSoundNodes().forEach(node => {
+    canvasStopNodeAudio(node, { immediate: true });
+    // Clear feedback and reverb tails without reattaching a media element.
+    if (node.audioGraph) {
+      canvasDisconnectAudioGraph(node.audioGraph);
+      node.audioGraph = { source: node.audioGraph.source, signature: "" };
+    }
+  });
+  canvasUpdateMasterHeadroom();
+}
+
+function releaseCanvasNode(node) {
+  cancelLinkedStart(node);
+  playbackRequests.delete(node);
+  padClocks.delete(node.id);
+  clearTimeout(node._stopTimer);
+  clearTimeout(node.captureTimeout);
+  if (node._recFrame) cancelAnimationFrame(node._recFrame);
+  canvasDisposeNodeAudio(node);
+  canvasReleaseRecordingAudio(node);
+  for (const stream of [node.stream, node.recordingStream]) {
+    stream?.getTracks().forEach(track => track.stop());
+  }
+  node.stream = node.recordingStream = null;
 }
 
 function canvasClearGraphInMemory() {
-  pushUndo();
-  canvasAssets.forEach((asset) => {
+  stopAllTimePadRecordings();
+  if (canvasTransportFrame) cancelAnimationFrame(canvasTransportFrame);
+  canvasTransportFrame = null;
+  canvasIsPlaying = false;
+  const play = $("canvasGlobalPlayBtn");
+  if (play) {
+    play.title = "Play all sound modules";
+    play.setAttribute("aria-label", play.title);
+    play.innerHTML = '<svg class="button-icon" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"/></svg>';
+  }
+  silenceAuxiliaryVoices();
+  canvasNodes.forEach(releaseCanvasNode);
+  canvasUpdateMasterHeadroom();
+  canvasAssets.forEach(asset => {
     if (asset.objectUrl) URL.revokeObjectURL(asset.objectUrl);
   });
+  canvasReverseAudioCache.forEach(url => URL.revokeObjectURL(url));
+  canvasReverseAudioCache.clear();
+  canvasAudioCache.clear();
+  canvasLayers.clear();
+  canvasGroupSelection.clear();
   canvasAssets = [];
   canvasNodes = [];
   canvasEdges = [];
@@ -8429,26 +8746,56 @@ function canvasClearGraphInMemory() {
   selectedCanvasNodeId = null;
   canvasLastSelectedSoundNodeId = null;
   timeState = createDefaultTimeState();
-  stopAllTimePadRecordings();
 }
 
-function canvasResetAutoState() {
-  localStorage.removeItem("germinator-canvas-graph");
-  sessionStorage.removeItem("germinator-canvas-current-session");
+function refreshAssetLocators() {
+  const bySound = new Map(libraryItems.filter(item => item.sound_id && item.audio_file && item.metadata_file)
+    .map(item => [item.sound_id, item]));
+  let changed = false;
+  for (const asset of canvasAssets) {
+    if (asset.localOnly) continue;
+    const item = bySound.get(asset.metadata?.sound_id);
+    if (!item || item.audio_file === asset.audioPath) continue;
+    for (const node of canvasNodes) {
+      if (node.assetId === asset.id) canvasDisposeNodeAudio(node);
+    }
+    asset.storageUri = asset.audioPath = item.audio_file;
+    asset.metadataPath = item.metadata_file;
+    asset.metadata.output_audio_path = item.audio_file;
+    asset.metadata.metadata_path = item.metadata_file;
+    delete asset.metadata.absolute_output_audio_path;
+    delete asset.metadata.absolute_metadata_path;
+    for (const candidate of canvasCandidates) {
+      if (candidate.assetId === asset.id) {
+        candidate.audioPath = item.audio_file;
+        candidate.metadataPath = item.metadata_file;
+      }
+    }
+    changed = true;
+  }
+  return changed;
 }
 
-function canvasHydrateGraph(graph) {
-  if (!graph || typeof graph !== "object") return false;
-  const assets = Array.isArray(graph.assets) ? graph.assets : [];
-  const usableAssets = assets
-    .filter((asset) => asset && typeof asset === "object")
-    .filter((asset) => asset.audioPath || (!asset.localOnly && asset.storageUri))
-    .map((asset) => ({ ...asset, file: null, objectUrl: "" }));
+function canvasHydrateGraph(graph, keepUndo = false) {
+  if (!validGraph(graph)) return false;
+  const usableAssets = graph.assets.map(raw => {
+    const asset = serializedAsset(raw);
+    const localOnly = !asset.audioPath && (asset.localOnly || asset.storageUri?.startsWith?.("blob:"));
+    return { ...asset, file: null, objectUrl: "", localOnly: !!localOnly,
+      localState: localOnly ? (asset.localId ? "loading" : "missing") : undefined };
+  });
+  // Old sessions may only have a node reference. Keep its position and edges.
+  for (const node of graph.nodes) {
+    if (node.type === "sound" && !usableAssets.some(asset => asset.id === node.assetId)) {
+      if (!node.assetId) return false;
+      usableAssets.push({ id: node.assetId, localOnly: true, localState: "missing" });
+    }
+  }
   const assetIds = new Set(usableAssets.map((asset) => asset.id));
   const nodes = (Array.isArray(graph.nodes) ? graph.nodes : [])
     .filter((node) => node && typeof node === "object")
     .filter((node) => node.type !== "sound" || assetIds.has(node.assetId))
-    .map(({ audio, recorder, wavRecorder, stream, recordingStream, recordedChunks, captureTimeout, _recAnalyser, _recAudioCtx, _recFrame, _recSource, _stopTimer, _waveLayer, ...node }) => {
+    .map(({ audio, audioGraph, audioMode, reverseObjectUrl, recorder, wavRecorder, stream, recordingStream, recordedChunks, captureTimeout, _recAnalyser, _recAudioCtx, _recFrame, _recSource, _stopTimer, _waveLayer, ...node }) => {
       const hydrated = {
         ...node,
         recording: false,
@@ -8464,6 +8811,13 @@ function canvasHydrateGraph(graph) {
           elapsedMs: canvasPromptRunElapsed(hydrated.promptRun),
         };
       }
+      if (hydrated.type === "fx" && Object.hasOwn(MICRO_SPECS, hydrated.fxType)) {
+        // Patches saved before v2 retain the previous processor until explicitly switched.
+        hydrated.microVersion = hydrated.microVersion === 2 ? 2 : 1;
+        if (hydrated.microVersion === 2) {
+          hydrated.params = { ...microDefaults(hydrated.fxType), ...hydrated.params };
+        }
+      }
       if (hydrated.type === "time") return normalizeTimeNode(hydrated);
       if (hydrated.type === "modulator") return normalizeModulatorNode(hydrated);
       if (hydrated.type === "germ") return normalizeGermNode(hydrated);
@@ -8471,59 +8825,152 @@ function canvasHydrateGraph(graph) {
       return hydrated;
     });
   const nodeIds = new Set(nodes.map((node) => node.id));
-  canvasAssets = usableAssets;
-  canvasNodes = nodes;
-  canvasEdges = (Array.isArray(graph.edges) ? graph.edges : [])
+  const edges = (Array.isArray(graph.edges) ? graph.edges : [])
     .filter((edge) => edge && nodeIds.has(edge.fromNodeId) && nodeIds.has(edge.toNodeId));
-  canvasCandidates = (Array.isArray(graph.candidates) ? graph.candidates : [])
+  const candidates = (Array.isArray(graph.candidates) ? graph.candidates : [])
     .filter((candidate) => candidate && assetIds.has(candidate.assetId))
     .map(normalizeCanvasCandidate)
     .filter(Boolean)
     .slice(0, 24);
+  const clock = normalizeTimeState(graph.timeState);
+  if (keepUndo) pushUndo();
+  canvasClearGraphInMemory();
+  canvasAssets = usableAssets;
+  canvasNodes = nodes;
+  // Legacy sessions sometimes stored the same trim twice. Only undo exact
+  // duplicates, respecting any later mixer edits and already migrated sessions.
+  for (const fx of nodes.filter(node => node.type === "fx" && !node.independent)) {
+    fx.independent = true;
+    const sound = nodes.find(node => node.id === fx.targetNodeId && node.type === "sound");
+    if (!sound) continue;
+    const params = fx.params || {};
+    if (fx.fxType === "gain" && sound.volume === params.amount) sound.volume = 1;
+    if (fx.fxType === "pan" && sound.pan === params.pan) sound.pan = 0;
+    if (fx.fxType === "pitch" && params.basePlaybackRate) {
+      const baked = Math.min(4, Math.max(0.25, Number((params.basePlaybackRate * 2 ** (params.semitones / 12)).toFixed(4))));
+      if (sound.playbackRate === baked) sound.playbackRate = params.basePlaybackRate;
+    }
+  }
+  canvasEdges = edges;
+  canvasCandidates = candidates;
+  refreshAssetLocators();
+  timeState = clock;
   selectedCanvasNodeId = nodeIds.has(graph.selectedNodeId) ? graph.selectedNodeId : canvasNodes[0]?.id || null;
   canvasLastSelectedSoundNodeId = canvasNodes.find((node) => node.id === selectedCanvasNodeId && node.type === "sound")?.id
     || canvasNodes.find((node) => node.type === "sound")?.id
     || null;
   canvasZoom = Math.min(2.5, Math.max(0.3, Number(graph.zoom) || 1));
-  timeState = normalizeTimeState(graph.timeState);
-  return Boolean(canvasAssets.length || canvasNodes.length || canvasEdges.length || canvasCandidates.length);
+  for (const asset of canvasAssets) {
+    if (asset.localState === "loading") void restoreLocalAudio(asset);
+  }
+  return true;
 }
 
-function canvasLoadState() {
-  canvasClearGraphInMemory();
-  const restoreMode = new URLSearchParams(window.location.search).get("restore");
-  if (restoreMode !== "canvas") {
-    canvasResetAutoState();
-    renderCanvas();
-    // Cross-surface continuity: if the daemon holds a live current session
-    // (saved by this browser earlier, another tab, or the macOS shell),
-    // restore it so every surface opens the same modules and connections.
-    canvasRestoreCurrentSessionFromServer();
+function browserRecovery(shared) {
+  const explicit = new URLSearchParams(location.search).get("restore") === "canvas";
+  for (const [storage, legacy] of [["sessionStorage", "germinator-canvas-current-session"],
+                                  ["localStorage", "germinator-canvas-graph"]]) {
+    try {
+      const saved = JSON.parse(window[storage].getItem("germ-session:" + sessionScope));
+      if (validGraph(saved?.graph) && (explicit || saved.pending || !shared)) return saved;
+      if (explicit && sessionScope === location.origin) {
+        const graph = JSON.parse(window[storage].getItem(legacy));
+        if (validGraph(graph)) return { graph };
+      }
+    } catch { /* retain unreadable data for manual recovery */ }
+  }
+  return null;
+}
+
+async function canvasLoadState(forceShared = false) {
+  if (sessionLoading) return;
+  if (sessionMirror?.busy) {
+    sessionNotice("Wait for the shared save to finish before reloading.");
     return;
   }
-  const keys = ["germinator-canvas-current-session", "germinator-canvas-graph"];
-  for (const key of keys) {
-    try {
-      const stored = key === "germinator-canvas-current-session"
-        ? sessionStorage.getItem(key)
-        : localStorage.getItem(key);
-      if (stored && canvasHydrateGraph(JSON.parse(stored))) break;
-    } catch {
-      if (key === "germinator-canvas-current-session") sessionStorage.removeItem(key);
-      else localStorage.removeItem(key);
+  sessionLoading = true;
+  $("workspace").inert = true;
+  clearTimeout(_sessionSyncTimer);
+  const base = baseUrl();
+  let shared = null;
+  try {
+    const owner = await workspaceOwner(base);
+    const scope = owner.mode === "workspace" ? owner.binding : base;
+    if (sessionScope && scope !== sessionScope) throw new Error("Workspace changed. Reload the page.");
+    sessionScope = scope;
+    localSnapshotScope = owner.mode === "workspace" ? (owner.audio_scope || scope) : "";
+    localAudio ||= audioStore(owner.audio_scope || scope);
+    shared = await api("/sessions/current", { signal: AbortSignal.timeout(5000) });
+    if (!shared?.revision || (shared.status !== "empty" && !validGraph(shared.graph))) {
+      throw new Error("Shared graph is unreadable. Save a named copy before reloading.");
+    }
+    sessionServer = base;
+  } catch (error) {
+    shared = null;
+    if (forceShared) {
+      sessionLoading = false;
+      $("workspace").inert = false;
+      sessionNotice(error.message);
+      canvasSaveState();
+      return;
     }
   }
-  renderCanvas();
-  if (!canvasNodes.length) canvasRestoreCurrentSessionFromServer();
+  sessionScope ||= base;
+  localAudio ||= audioStore(sessionScope);
+  const recovery = !forceShared && browserRecovery(shared);
+  const graph = recovery?.graph || (shared?.status === "done" ? shared.graph : null);
+  try {
+    if (graph && !canvasHydrateGraph(graph, forceShared)) throw new Error("Invalid session graph");
+    if (!graph && forceShared) {
+      pushUndo();
+      canvasClearGraphInMemory();
+    }
+    renderCanvas();
+    const current = canvasSerializableGraph();
+    resetPending = Boolean(recovery?.reset);
+    if (shared && (!recovery || recovery.revision === shared.revision)) {
+      const serverKey = recovery ? (shared.graph ? sessionKey(shared.graph) : null) : sessionKey(current);
+      sessionMirror = sessionWriter(async (path, options) => {
+        if (baseUrl() !== sessionServer) throw new Error("Server changed. Reload before syncing.");
+        return api(path, options);
+      }, SESSION_CLIENT_ID, shared.revision, serverKey, (error, cleared) => {
+        if (error) {
+          sessionNotice(error.message + " The shared graph was not updated.");
+          return;
+        }
+        if (cleared) resetPending = false;
+        if (!canvasAssets.some(a => a.localState === "failed")) sessionNotice();
+        const graph = canvasSerializableGraph();
+        saveBrowserGraph("sessionStorage", graph);
+        saveBrowserGraph("localStorage", graph);
+      });
+      sessionNotice();
+      if (resetPending) sessionMirror.enqueue(current, true);
+    } else {
+      sessionMirror = null;
+      sessionNotice(shared ? "Recovered local edits. Shared session changed. Save a named copy before reloading."
+        : "Local session only. Shared session unavailable. Save a copy before reloading.");
+    }
+  } catch (error) {
+    sessionMirror = null;
+    sessionNotice(error.message);
+    return;
+  } finally {
+    sessionLoading = false;
+    $("workspace").inert = false;
+    sessionReady = true;
+  }
+  canvasSaveState();
 }
 
 function canvasResetGraph() {
-  if (canvasNodes.length && !window.confirm("Reset the graph? Generated files remain in the library.")) return;
+  if (!canReplaceGraph()) return;
+  if (canvasNodes.length && !window.confirm("Reset the graph? Generated files and browser audio will remain available.")) return;
+  pushUndo();
   canvasClearGraphInMemory();
-  canvasResetAutoState();
-  // An explicit reset also clears the shared current session, so the other
-  // surface does not resurrect what the user just discarded.
-  canvasClearCurrentSessionOnServer();
+  resetPending = true;
+  clearTimeout(_sessionSyncTimer);
+  sessionMirror?.enqueue(canvasSerializableGraph(), true);
   closeCanvasSourceMenu();
   renderCanvas();
 }
@@ -8550,8 +8997,9 @@ function canvasFxSemanticControlsMarkup(node) {
 }
 
 function canvasMicroFxControlsMarkup(node) {
-  const params = node.params || canvasDefaultFxParams(node.fxType);
+  const params = { ...MICRO_FX_DEFAULTS[node.fxType], ...node.params };
   return Object.entries(params)
+    .filter(([key]) => Object.hasOwn(MICRO_FX_DEFAULTS[node.fxType], key))
     .map(([param, value]) => {
       const meta = MICRO_FX_CONTROL_META[param] || { label: param, min: 0, max: 1, step: 0.01 };
       if (meta.type === "checkbox" || typeof value === "boolean") {
@@ -8568,15 +9016,25 @@ function canvasMicroFxControlsMarkup(node) {
     .join("");
 }
 
+function fxGainLabel(amount) {
+  return amount > 0 ? `${(20 * Math.log10(amount)).toFixed(1)} dB` : "−∞ dB";
+}
+
 function canvasFxControlsMarkup(node) {
-  const params = node.params || canvasDefaultFxParams(node.fxType);
+  const params = { ...canvasDefaultFxParams(node.fxType), ...node.params };
+  const slider = (key, [name, min, max, step]) => `<label class="fx-mini-slider"><span>${name}</span>
+    <input class="canvas-fx-param" data-node-id="${escapeHtml(node.id)}" data-param="${key}" type="range" min="${min}" max="${max}" step="${step}" value="${escapeHtml(params[key])}" /></label>`;
+  const extra = Object.entries(fxControls[node.fxType] || {}).map(([key, spec]) => slider(key, spec)).join("");
+  const quality = choices => `<label class="fx-mini-slider"><span>Quality</span>
+    <select class="canvas-fx-param" data-node-id="${escapeHtml(node.id)}" data-param="quality">${choices.map(value =>
+      `<option value="${value}" ${params.quality === value ? "selected" : ""}>${value}</option>`).join("")}</select></label>`;
   if (node.fxType === "gain") {
     const amount = Number(params.amount ?? 1);
     const deg = Math.round(35 + amount * 145);
     return `
       <div class="fx-pot" style="--pot-angle:${deg}deg">
         <input class="canvas-fx-param" data-node-id="${escapeHtml(node.id)}" data-param="amount" type="range" min="0" max="2" step="0.01" value="${escapeHtml(amount)}" aria-label="Gain amount" />
-        <span>${escapeHtml(amount.toFixed(2))}x</span>
+        <span>${fxGainLabel(amount)}</span>
       </div>
     `;
   }
@@ -8588,6 +9046,7 @@ function canvasFxControlsMarkup(node) {
         <input class="canvas-fx-param" data-node-id="${escapeHtml(node.id)}" data-param="pan" type="range" min="-1" max="1" step="0.01" value="${escapeHtml(pan)}" aria-label="Pan" />
         <span>R</span>
       </div>
+      ${extra}
     `;
   }
   if (node.fxType === "pitch") {
@@ -8595,16 +9054,21 @@ function canvasFxControlsMarkup(node) {
     return `
       <div class="fx-mini-slider"><span>Pitch</span><input class="canvas-fx-param" data-node-id="${escapeHtml(node.id)}" data-param="semitones" type="range" min="-24" max="24" step="0.01" value="${escapeHtml(semitones)}" /></div>
       <div class="fx-readout">${escapeHtml(semitones.toFixed(2))} st | realtime audition</div>
+      ${quality(["fast", "fine"])}
     `;
   }
   if (node.fxType === "filter") {
     return `
       <div class="fx-mode-row">
+        ${fxModeButton(node, "eq", "EQ")}
         ${fxModeButton(node, "lowpass", "Low")}
         ${fxModeButton(node, "bandpass", "Band")}
         ${fxModeButton(node, "highpass", "High")}
+        <button type="button" class="fx-mode" data-action="canvas-fx-mode" data-mode="flat" data-node-id="${escapeHtml(node.id)}">Flat</button>
       </div>
-      <canvas class="fx-filter-canvas" data-node-id="${escapeHtml(node.id)}" width="520" height="190" aria-label="Drawable filter curve"></canvas>
+      <canvas class="fx-filter-canvas" data-node-id="${escapeHtml(node.id)}" width="520" height="190" aria-label="Five band EQ from −12 to +12 dB"></canvas>
+      <div class="fx-readout">80 · 300 · 1.1k · 3.9k · 12.5k Hz</div>
+      ${params.mode === "eq" ? "" : extra}
     `;
   }
   if (node.fxType === "space") {
@@ -8615,6 +9079,7 @@ function canvasFxControlsMarkup(node) {
         ${fxModeButton(node, "hall", "Hall")}
       </div>
       <div class="fx-mini-slider"><span>Mix</span><input class="canvas-fx-param" data-node-id="${escapeHtml(node.id)}" data-param="mix" type="range" min="0" max="1" step="0.01" value="${escapeHtml(params.mix ?? 0.28)}" /></div>
+      ${extra}
     `;
   }
   if (node.fxType === "echo") {
@@ -8626,10 +9091,15 @@ function canvasFxControlsMarkup(node) {
       </div>
       <div class="fx-mini-slider"><span>Time</span><input class="canvas-fx-param" data-node-id="${escapeHtml(node.id)}" data-param="time" type="range" min="0.04" max="1.2" step="0.01" value="${escapeHtml(params.time ?? 0.28)}" /></div>
       <div class="fx-mini-slider"><span>Feed</span><input class="canvas-fx-param" data-node-id="${escapeHtml(node.id)}" data-param="feedback" type="range" min="0" max="0.85" step="0.01" value="${escapeHtml(params.feedback ?? 0.32)}" /></div>
+      ${slider("mix", ["Mix", 0, 1, 0.01])}
     `;
   }
+  const microHeader = Object.hasOwn(MICRO_SPECS, node.fxType) ? microControls(node,
+    canvasNodes.filter(item => item.type === "modulator" && COSMOAUDITION_MODULATOR_TYPES.has(item.modulatorType)),
+    Boolean(canvasPlaybackAudioContext && !canvasWorkletsReady)) : "";
+  if (currentMicro(node)) return microHeader;
   if (node.fxType === "granular") {
-    return `
+    return microHeader + `
       <div class="fx-mini-slider"><span>Density</span><input class="canvas-fx-param" data-node-id="${escapeHtml(node.id)}" data-param="density" type="range" min="0" max="1" step="0.01" value="${escapeHtml(params.density ?? 0.58)}" /></div>
       <div class="fx-mini-slider"><span>Size</span><input class="canvas-fx-param" data-node-id="${escapeHtml(node.id)}" data-param="sizeMs" type="range" min="15" max="220" step="1" value="${escapeHtml(params.sizeMs ?? 70)}" /></div>
       <div class="fx-mini-slider"><span>Jitter</span><input class="canvas-fx-param" data-node-id="${escapeHtml(node.id)}" data-param="jitter" type="range" min="0" max="1" step="0.01" value="${escapeHtml(params.jitter ?? 0.35)}" /></div>
@@ -8659,7 +9129,7 @@ function canvasFxControlsMarkup(node) {
       </div>
     `;
   }
-  if (MICRO_FX_TYPES.has(node.fxType)) return canvasMicroFxControlsMarkup(node);
+  if (MICRO_FX_TYPES.has(node.fxType)) return microHeader + canvasMicroFxControlsMarkup(node);
   if (node.fxType === "loop_doctor") {
     return `
       <div class="fx-mode-row">
@@ -8668,8 +9138,8 @@ function canvasFxControlsMarkup(node) {
         ${fxModeButton(node, "variation", "Variant")}
       </div>
       <div class="fx-mini-slider"><span>Cross</span><input class="canvas-fx-param" data-node-id="${escapeHtml(node.id)}" data-param="crossfadeSec" type="range" min="0.01" max="0.5" step="0.01" value="${escapeHtml(params.crossfadeSec ?? 0.12)}" /></div>
-      <div class="fx-mini-slider"><span>Var</span><input class="canvas-fx-param" data-node-id="${escapeHtml(node.id)}" data-param="variationStrength" type="range" min="0" max="1" step="0.01" value="${escapeHtml(params.variationStrength ?? 0.28)}" /></div>
-      <label class="modulator-inline-check fx-inline-check"><input class="canvas-fx-param" data-node-id="${escapeHtml(node.id)}" data-param="inpaintSeam" type="checkbox" ${params.inpaintSeam !== false ? "checked" : ""} /> Inpaint seam</label>
+      ${params.mode === "variation" ? slider("variationStrength", ["Var", 0, 1, 0.01]) : ""}
+      <label class="modulator-inline-check fx-inline-check"><input class="canvas-fx-param" data-node-id="${escapeHtml(node.id)}" data-param="inpaintSeam" type="checkbox" ${params.inpaintSeam !== false ? "checked" : ""} /> Use selected region</label>
     `;
   }
   if (node.fxType === "saturation") {
@@ -8680,18 +9150,21 @@ function canvasFxControlsMarkup(node) {
         ${fxModeButton(node, "hard", "Hard")}
       </div>
       <div class="fx-mini-slider"><span>Drive</span><input class="canvas-fx-param" data-node-id="${escapeHtml(node.id)}" data-param="drive" type="range" min="0" max="1" step="0.01" value="${escapeHtml(params.drive ?? 0.28)}" /></div>
+      ${slider("tone", ["Tone", 0, 1, 0.01])}
+      ${quality(["none", "2x", "4x"])}
     `;
   }
   return `
     <div class="fx-mini-slider"><span>Gate</span><input class="canvas-fx-param" data-node-id="${escapeHtml(node.id)}" data-param="threshold" type="range" min="0" max="1" step="0.01" value="${escapeHtml(params.threshold ?? 0.18)}" /></div>
     <div class="fx-mini-slider"><span>Rel</span><input class="canvas-fx-param" data-node-id="${escapeHtml(node.id)}" data-param="release" type="range" min="0.02" max="1" step="0.01" value="${escapeHtml(params.release ?? 0.22)}" /></div>
+    ${extra}
   `;
 }
 
 function canvasFxNodeMarkup(node, selected, style) {
   const fx = FX_MODULES[node.fxType] || FX_MODULES.gain;
   const renderPitchButton = node.fxType === "pitch"
-    ? `<button class="time-action" type="button" data-action="canvas-fx-render-pitch" data-node-id="${escapeHtml(node.id)}">Render</button>`
+    ? `<button class="time-action" type="button" ${node.bypassed ? "disabled" : ""} data-action="canvas-fx-render-pitch" data-node-id="${escapeHtml(node.id)}">Render</button>`
     : "";
   const renderLoopDoctorButton = node.fxType === "loop_doctor"
     ? `<button class="time-action primary" type="button" data-action="canvas-fx-loop-doctor" data-node-id="${escapeHtml(node.id)}">Repair</button>`
@@ -8705,8 +9178,10 @@ function canvasFxNodeMarkup(node, selected, style) {
       <div class="fx-node-head">
         <div><strong>${escapeHtml(fx.label)}</strong></div>
         <div class="time-node-actions">
+          ${["matter_analysis", "loop_doctor"].includes(node.fxType) ? "" : `<button class="time-action" type="button" data-action="canvas-fx-bypass" aria-pressed="${!!node.bypassed}" title="Toggle bypass" data-node-id="${escapeHtml(node.id)}">${node.bypassed ? "Bypassed" : "Bypass"}</button>`}
           ${renderLoopDoctorButton}
           ${renderPitchButton}
+          ${currentMicro(node) ? `<button type="button" class="time-action" data-action="canvas-micro-render" title="Render this effect alone on the full source as local float32 WAV" data-node-id="${escapeHtml(node.id)}" ${node.bypassed ? "disabled" : ""}>Render</button>` : ""}
           ${analyzeMatterButton}
           <button class="prompt-node-icon delete" type="button" data-action="canvas-delete-node" data-node-id="${escapeHtml(node.id)}" title="Delete" aria-label="Delete"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="M6 6l12 12"/></svg></button>
         </div>
@@ -9556,7 +10031,9 @@ function modulationArrayOptionsMarkup(options, selected) {
 function modulationPreview(node, route) {
   const target = modulationTargetForRoute(route);
   const targetNode = target ? canvasNodes.find((item) => item.id === target.nodeId) : null;
-  if (!target || !targetNode) return { base: "", final: "Choose a target.", detail: "" };
+  if (!target || !targetNode || !modulatorAcceptsTarget(node.modulatorType, target)) {
+    return { base: "", final: route.targetPath ? "Inactive" : "Choose a target.", detail: route.targetPath || "" };
+  }
   const base = modulationTargetValue(targetNode, target.path);
   if (COSMOAUDITION_MODULATOR_TYPES.has(node.modulatorType) && node.config?.available !== true) {
     return { base: String(base ?? ""), final: "Unavailable", detail: "No observed value is routed." };
@@ -9848,10 +10325,16 @@ function canvasModulatorConfigMarkup(node) {
         </label>
         <label>Sense <input class="modulator-setting" data-node-id="${escapeHtml(node.id)}" data-field="sensitivity" type="range" min="0" max="1" step="0.01" value="${escapeHtml(node.config.sensitivity ?? 0.65)}" /></label>
       </div>
-      <div class="time-control-row">
-        <label>Smooth <input class="modulator-setting" data-node-id="${escapeHtml(node.id)}" data-field="smooth" type="range" min="0" max="1" step="0.01" value="${escapeHtml(node.config.smooth ?? 0.35)}" /></label>
-        <label>Seed <input class="modulator-setting" data-node-id="${escapeHtml(node.id)}" data-field="seed" type="number" step="1" value="${escapeHtml(node.config.seed ?? 1)}" /></label>
-      </div>
+      ${["micro_envelope", "micro_onset"].includes(node.config.feature) ?
+        `<label class="fx-mini-slider">Live source<select class="modulator-setting" data-node-id="${escapeHtml(node.id)}" data-field="metabolismId">
+          <option value="">Select Metabolism</option>
+          ${canvasNodes.filter(fx => currentMicro(fx) && fx.fxType === "metabolism").map(fx =>
+            `<option value="${escapeHtml(fx.id)}" ${node.config.metabolismId === fx.id ? "selected" : ""}>${escapeHtml(fx.label || "Metabolism")} · ${escapeHtml(canvasNodes.find(s => s.id === fx.targetNodeId)?.label || "unlinked")}</option>`).join("")}
+        </select></label>` :
+        `<div class="time-control-row">
+          <label>Smooth <input class="modulator-setting" data-node-id="${escapeHtml(node.id)}" data-field="smooth" type="range" min="0" max="1" step="0.01" value="${escapeHtml(node.config.smooth ?? 0.35)}" /></label>
+          <label>Seed <input class="modulator-setting" data-node-id="${escapeHtml(node.id)}" data-field="seed" type="number" step="1" value="${escapeHtml(node.config.seed ?? 1)}" /></label>
+        </div>`}
     `;
   }
   if (node.modulatorType === "gesture_recorder") {
@@ -10131,7 +10614,7 @@ function canvasPromptStackMarkup(node) {
 
 function canvasNodeMarkup(node) {
   const selected = node.id === selectedCanvasNodeId ? " selected" : "";
-  const style = `left:${node.x}px;top:${node.y}px;width:${node.width}px;`;
+  const style = nodeStyle(node);
   if (node.type === "fx") return canvasFxNodeMarkup(node, selected, style);
   if (node.type === "mixer") return canvasMixerNodeMarkup(node, selected, style);
   if (node.type === "time") return canvasTimeNodeMarkup(node, selected, style);
@@ -10219,6 +10702,9 @@ function canvasNodeMarkup(node) {
               <option value="spectrogram"${mode === "spectrogram" ? " selected" : ""}>Spectrogram</option>
             </select>
           </label>
+          <label>Grid<select class="canvas-image-setting" data-node-id="${escapeHtml(node.id)}" data-field="imageGrid">
+            ${["fast","standard","fine"].map((key,i)=>`<option value="${key}" ${(node.imageGrid||"standard")===key?"selected":""}>${["56×18","112×36","224×72"][i]}</option>`).join("")}
+          </select></label>
           <label data-help="Output duration in seconds.">Length
             <input class="canvas-image-setting" data-node-id="${escapeHtml(node.id)}" data-field="durationSec" type="number" min="0.5" max="60" step="0.5" value="${escapeHtml(node.durationSec || 6)}" />
           </label>
@@ -10292,6 +10778,8 @@ function canvasNodeMarkup(node) {
   }
 
   const asset = canvasAssetById(node.assetId);
+  const localLabel = { missing: "Missing local audio", saving: "Saving locally…",
+    loading: "Opening local audio…", stored: "This browser only", downloaded: "Backup downloaded", failed: "Unsaved · download now" }[asset?.localState];
   const duration = canvasNodeDuration(node);
   const loopShellActive = node.loop ? " loop-active" : "";
   const reverseActive = node.reversePlayback ? " active" : "";
@@ -10368,6 +10856,8 @@ function canvasNodeMarkup(node) {
         </div>
       </div>
       <div class="wave-info-row">
+        ${localLabel ? `<button type="button" data-action="local-library">${localLabel}</button>` : ""}
+        ${needsWaveformRequest(asset) ? `<button type="button" data-action="canvas-load-waveform" data-node-id="${escapeHtml(node.id)}" title="Decode this entire file to draw the waveform">Load waveform</button>` : ""}
         <span class="wave-help-readout canvas-node-help" data-node-id="${escapeHtml(node.id)}"></span>
         <span class="wave-time-readout canvas-node-time" data-node-id="${escapeHtml(node.id)}">0:00.00 / ${escapeHtml(formatPreciseTime(duration))}</span>
       </div>
@@ -10380,8 +10870,8 @@ function renderCanvasEdges() {
   const svg = $("canvasEdges");
   const board = $("canvasBoard");
   if (!svg || !board) return;
-  const maxNodeX = canvasNodes.reduce((max, node) => Math.max(max, node.x + node.width + 80), 0);
-  const maxNodeY = canvasNodes.reduce((max, node) => Math.max(max, node.y + node.height + 80), 0);
+  const maxNodeX = canvasNodes.reduce((max, node) => Math.max(max, coordinate(node.x) + coordinate(node.width) + 80), 0);
+  const maxNodeY = canvasNodes.reduce((max, node) => Math.max(max, coordinate(node.y) + coordinate(node.height) + 80), 0);
   const width = Math.max(board.clientWidth / canvasZoom, maxNodeX, 1800);
   const height = Math.max(board.clientHeight / canvasZoom, maxNodeY, 1200);
   const space = $("canvasSpace");
@@ -10392,22 +10882,7 @@ function renderCanvasEdges() {
   svg.style.width = `${width}px`;
   svg.style.height = `${height}px`;
   svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
-  svg.innerHTML = canvasEdges
-    .map((edge) => {
-      const from = canvasNodes.find((node) => node.id === edge.fromNodeId);
-      const to = canvasNodes.find((node) => node.id === edge.toNodeId);
-      if (!from || !to) return "";
-      const fromSize = canvasNodeVisualSize(from);
-      const toSize = canvasNodeVisualSize(to);
-      const x1 = from.x + fromSize.width;
-      const y1 = from.y + fromSize.height / 2;
-      const x2 = to.x;
-      const y2 = to.y + toSize.height / 2;
-      const mid = Math.max(60, Math.abs(x2 - x1) / 2);
-      const path = `M ${x1} ${y1} C ${x1 + mid} ${y1}, ${x2 - mid} ${y2}, ${x2} ${y2}`;
-      return `<path class="canvas-edge edge-${escapeHtml(edge.type)}" d="${path}" />`;
-    })
-    .join("");
+  drawEdges(svg, canvasNodes, canvasEdges, canvasNodeVisualSize);
   applyCanvasViewport();
 }
 
@@ -10418,8 +10893,8 @@ function renderCanvasChainControls() {
     .filter((node) => node.attachedToNodeId && canvasNodes.some((item) => item.id === node.attachedToNodeId))
     .map((node) => {
       const source = canvasNodes.find((item) => item.id === node.attachedToNodeId);
-      const left = Math.min(source.x + source.width - 56, node.x + 16);
-      const top = Math.max(8, Math.min(source.y, node.y) - 36);
+      const left = Math.min(coordinate(source.x) + coordinate(source.width) - 56, coordinate(node.x) + 16);
+      const top = Math.max(8, Math.min(coordinate(source.y), coordinate(node.y)) - 36);
       const active = node.linkedPlayback ? " active" : "";
       const label = node.linkedPlayback ? "Linked playback" : "Link playback";
       return `<button class="canvas-chain-link${active}" type="button" data-action="canvas-toggle-chain" data-node-id="${escapeHtml(node.id)}" style="left:${left}px;top:${top}px;">${label}</button>`;
@@ -10519,7 +10994,7 @@ function wavetableProviderModel(node) {
   };
 }
 
-async function ensureNodeWavetable(node) {
+async function ensureNodeWavetable(node, request) {
   await refreshWavetables();
   let table = wavetableById(node.wavetableId);
   if (!table && wavetableItems.length) {
@@ -10528,6 +11003,7 @@ async function ensureNodeWavetable(node) {
   }
   if (!table) throw new Error("No wavetable available.");
   const frames = await fetchWavetableData(table.id);
+  if (request !== previewRequest) return;
   if (!germSynthEngine) {
     // Wavetable voices share the Chamber's context and master bus so they
     // obey master volume, limiting, and recording instead of bypassing them.
@@ -10543,30 +11019,27 @@ async function ensureNodeWavetable(node) {
 async function canvasPreviewWavetableNode(nodeId, mode = "preview") {
   const node = canvasNodes.find((item) => item.id === nodeId);
   if (!node || !["germ", "wavetable_forge"].includes(node.type)) return;
+  const request = ++previewRequest;
   try {
     const normalized = node.type === "germ" ? normalizeGermNode(node) : normalizeWavetableForgeNode(node);
-    await ensureNodeWavetable(normalized);
-    if (mode === "hold") {
-      await germSynthEngine.holdNote({
-        position: normalized.tablePosition || 0,
-        note: normalized.note || normalized.rootNote || "C3",
-        gain: normalized.gain || 0.5,
-      });
-      setState("Holding Wavetable", "ok", wavetableById(normalized.wavetableId)?.name || normalized.wavetableId);
-    } else {
-      await germSynthEngine.previewFrame({
-        position: normalized.tablePosition || 0,
-        note: normalized.note || normalized.rootNote || "C3",
-        gain: normalized.gain || 0.5,
-      });
-      setState("Previewing Wavetable", "ok", wavetableById(normalized.wavetableId)?.name || normalized.wavetableId);
-    }
+    await ensureNodeWavetable(normalized, request);
+    if (request !== previewRequest || !canvasNodes.some(item => item.id === nodeId)) return;
+    previewNodeId = nodeId;
+    const active = realtimeNodes.get(nodeId) || normalized;
+    const params = { ...effectiveParams(active), note: active.note || active.rootNote || "C3", gain: active.gain ?? 0.5 };
+    if (mode === "hold") await germSynthEngine.holdNote(params);
+    else await germSynthEngine.previewFrame(params);
+    if (request !== previewRequest) return;
+    wakeRealtimeModulation();
+    setState(mode === "hold" ? "Holding Wavetable" : "Previewing Wavetable", "ok", wavetableById(normalized.wavetableId)?.name || normalized.wavetableId);
   } catch (error) {
-    finishWork("Wavetable Preview Error", "bad", error.message);
+    if (request === previewRequest) finishWork("Wavetable Preview Error", "bad", error.message);
   }
 }
 
 function canvasStopWavetablePreview() {
+  ++previewRequest;
+  previewNodeId = null;
   germSynthEngine?.stop();
   setState("Wavetable Stopped", "ok", "Preview stopped.");
 }
@@ -11030,7 +11503,7 @@ function renderCanvasLibraryList() {
   if (prevBtn) prevBtn.disabled = canvasLibraryPage === 0;
   if (nextBtn) nextBtn.disabled = canvasLibraryPage >= totalPages - 1;
   requestAnimationFrame(() => {
-    target.querySelectorAll(".petri-canvas[data-audio]").forEach(drawPetriCanvas);
+    target.querySelectorAll(".petri-canvas[data-audio]").forEach(petriPaint);
   });
 }
 
@@ -11134,6 +11607,7 @@ function renderCanvasCandidates() {
             <strong>${escapeHtml(candidate.label || displayNameFromPath(candidate.audioPath))}</strong>
           </div>
           <small>parent ${escapeHtml(ecology.parent)} · ${escapeHtml(candidate.operation)} · seed ${escapeHtml(candidate.seed ?? "-")} · ${escapeHtml(candidate.model || $("model").value || "-")}</small>
+          <small>Estimated traits${ecology.evidence?.brightness==="measured" ? " · brightness measured on excerpts" : ""}${ecology.evidence?.evaluation ? " · evaluated by "+escapeHtml(ecology.evidence.evaluation) : ""}</small>
           <div class="candidate-eco-tags">
             ${(ecology.tags || []).map((tag) => `<span>${escapeHtml(tag)}</span>`).join("")}
           </div>
@@ -11230,14 +11704,17 @@ function updateCanvasCompilerPreview(operation = "") {
   preview.textContent = JSON.stringify(compiled, null, 2);
 }
 
-async function fetchCanvasAudioBuffer(asset) {
-  if (!asset) return null;
-  if (canvasAudioCache.has(asset.id)) {
-    const cached = canvasAudioCache.get(asset.id);
-    canvasAudioCache.delete(asset.id);
-    canvasAudioCache.set(asset.id, cached);
-    return cached;
+function fetchCanvasAudioBuffer(asset) {
+  if (!asset) return Promise.resolve(null);
+  if (!decoding.has(asset)) {
+    decoding.set(asset, decodeCanvasAsset(asset).finally(() => decoding.delete(asset)));
   }
+  return decoding.get(asset);
+}
+
+async function decodeCanvasAsset(asset) {
+  if (!asset || (asset.localOnly && !asset.file && !asset.objectUrl)) return null;
+  if (canvasAudioCache.has(asset.id)) return canvasAudioCache.get(asset.id);
   try {
     const source = asset.file
       ? await asset.file.arrayBuffer()
@@ -11246,13 +11723,11 @@ async function fetchCanvasAudioBuffer(asset) {
           return response.arrayBuffer();
         });
     const decoded = await decodeAudioArrayBuffer(source);
+    if (!canvasAssets.includes(asset)) return null;
     asset.durationSec = asset.durationSec || decoded.duration;
     asset.sampleRate = asset.sampleRate || decoded.sampleRate;
     asset.channels = asset.channels || decoded.numberOfChannels;
     canvasAudioCache.set(asset.id, decoded);
-    while (canvasAudioCache.size > CANVAS_AUDIO_CACHE_MAX) {
-      canvasAudioCache.delete(canvasAudioCache.keys().next().value);
-    }
     return decoded;
   } catch (error) {
     console.warn("Canvas audio decode failed:", asset.audioPath || asset.id, error);
@@ -11263,8 +11738,11 @@ async function fetchCanvasAudioBuffer(asset) {
 function canvasPrepareWaveformCanvas(canvas) {
   const zoomBoost = canvas.closest("#canvasSpace") ? Math.max(1, canvasZoom) : 1;
   const ratio = Math.min(4, Math.max(1, (window.devicePixelRatio || 1) * zoomBoost));
-  const width = Math.max(1, Math.round((canvas.clientWidth || canvas.width || 1) * ratio));
-  const height = Math.max(1, Math.round((canvas.clientHeight || canvas.height || 1) * ratio));
+  // Hidden nodes have no CSS size. Their backing dimensions are already
+  // scaled, so multiplying them again on every animation tick is unbounded.
+  const scaled = (css, pixels) => Math.min(4096, Math.max(1, css ? Math.round(css * ratio) : pixels));
+  const width = scaled(canvas.clientWidth, canvas.width);
+  const height = scaled(canvas.clientHeight, canvas.height);
   if (canvas.width !== width || canvas.height !== height) {
     canvas.width = width;
     canvas.height = height;
@@ -11340,7 +11818,7 @@ function drawCanvasRegionOverlay(ctx, region, rect, { isDark = false, vertical =
   ctx.restore();
 }
 
-function drawCanvasBuffer(canvas, buffer, node, asset) {
+function drawCanvasBuffer(canvas, buffer, node, asset, ready = null) {
   canvasPrepareWaveformCanvas(canvas);
   const ctx = canvas.getContext("2d");
   const width = canvas.width;
@@ -11359,15 +11837,36 @@ function drawCanvasBuffer(canvas, buffer, node, asset) {
   // an offscreen layer that is blitted per frame; only the playhead is drawn
   // per tick. The old path rescanned every visible sample of the buffer at
   // 60 fps for each playing module — the main Chamber frame-loop cost.
+  const owner = layerKey(node || canvas);
+  let layer = canvasLayers.get(owner);
   const key = [
-    asset?.id || "none", buffer ? buffer.length : 0, canvasVisualMode,
+    asset?.id || "none", buffer === undefined ? layer?.frames : buffer?.length || 0, canvasVisualMode, currentAccentColor(),
     width, height, isDark ? 1 : 0, isVertical ? 1 : 0,
     viewStart.toFixed(4), viewEnd.toFixed(4), totalDuration.toFixed(4), sourceDuration.toFixed(4),
     asset?.localOnly ? 1 : 0,
     JSON.stringify(node?.regions || []),
   ].join("|");
-  let layer = node?._waveLayer;
+  if (ready && key !== ready.key) return false;
   if (!layer || layer.key !== key) {
+    if (buffer === undefined) return false;
+    if (buffer && !ready) {
+      if (layerRequests.get(canvas)?.key === key) return;
+      const request = { key };
+      layerRequests.set(canvas, request);
+      const current = () => canvas.isConnected && layerRequests.get(canvas) === request;
+      const spectrum = canvasVisualMode === "spectrogram";
+      const columns = Math.max(1, Math.floor((sourceDuration / totalDuration) * (isVertical ? height : width)));
+      return waveform(buffer, { columns: spectrum ? 0 : columns, spectrum, width, isDark, start: viewStart, end: viewEnd }, current)
+        .then(analysis => {
+          if (analysis && current()) drawCanvasBuffer(canvas, buffer, node, asset, { key, analysis });
+        }).catch(() => {
+          if (current()) drawCanvasBuffer(canvas, null, node, asset);
+        }).finally(() => {
+          if (layerRequests.get(canvas) === request) layerRequests.delete(canvas);
+        });
+      return;
+    }
+    metrics.analysis = ready?.analysis;
     const surface = document.createElement("canvas");
     surface.width = width;
     surface.height = height;
@@ -11379,9 +11878,10 @@ function drawCanvasBuffer(canvas, buffer, node, asset) {
     } else {
       canvasPaintWaveformLayer(layerCtx, buffer, node, asset, metrics);
     }
-    layer = { key, surface };
-    if (node) node._waveLayer = layer;
+    layer = { key, surface, frames: buffer?.length || 0 };
+    canvasLayers.set(owner, layer, width * height * 4);
   }
+  layerRequests.delete(canvas);
   ctx.clearRect(0, 0, width, height);
   ctx.drawImage(layer.surface, 0, 0);
 
@@ -11426,25 +11926,18 @@ function canvasPaintWaveformLayer(ctx, buffer, node, asset, metrics) {
       ctx.save();
       ctx.translate(width / 2, height / 2);
       ctx.rotate(-Math.PI / 2);
-      ctx.fillText(asset?.localOnly ? "Local audio pending decode" : "Waveform unavailable", -60, 4);
+      ctx.fillText(needsWaveformRequest(asset) ? "Streaming" : asset?.localOnly ? "Local audio pending decode" : "Waveform unavailable", -60, 4);
       ctx.restore();
       return;
     }
-    const data = buffer.getChannelData(0);
-    const sampleStart = Math.max(0, Math.floor((viewStart / Math.max(buffer.duration, 0.01)) * data.length));
-    const sampleEnd = Math.min(data.length, Math.max(sampleStart + 1, Math.ceil((viewEnd / Math.max(buffer.duration, 0.01)) * data.length)));
-    const drawableHeight = Math.max(1, Math.floor(sourceHeight));
-    const step = Math.max(1, Math.floor((sampleEnd - sampleStart) / drawableHeight));
+    const { peaks } = metrics.analysis;
+    const drawableHeight = peaks.length / 2;
     ctx.strokeStyle = currentAccentColor();
     ctx.lineWidth = Math.max(1.2, height / Math.max(760, height));
     ctx.beginPath();
     for (let y = 0; y < drawableHeight; y += 1) {
-      let min = 1, max = -1;
-      const offset = sampleStart + y * step;
-      for (let i = 0; i < step && offset + i < sampleEnd; i += 1) {
-        min = Math.min(min, data[offset + i]);
-        max = Math.max(max, data[offset + i]);
-      }
+      const min = peaks[2 * y];
+      const max = peaks[2 * y + 1];
       const plotY = height - 1 - y; // bottom to top
       const x1 = ((1 - max) * width) / 2;
       const x2 = ((1 - min) * width) / 2;
@@ -11486,25 +11979,17 @@ function canvasPaintWaveformLayer(ctx, buffer, node, asset, metrics) {
     if (!buffer) {
       ctx.fillStyle = isDark ? "#777" : "#999";
       ctx.font = "12px system-ui";
-      ctx.fillText(asset?.localOnly ? "Local audio pending decode" : "Waveform unavailable", 12, height / 2);
+      ctx.fillText(needsWaveformRequest(asset) ? "Streaming" : asset?.localOnly ? "Local audio pending decode" : "Waveform unavailable", 12, height / 2);
       return;
     }
-    const data = buffer.getChannelData(0);
-    const sampleStart = Math.max(0, Math.floor((viewStart / Math.max(buffer.duration, 0.01)) * data.length));
-    const sampleEnd = Math.min(data.length, Math.max(sampleStart + 1, Math.ceil((viewEnd / Math.max(buffer.duration, 0.01)) * data.length)));
-    const drawableWidth = Math.max(1, Math.floor(sourceWidth));
-    const step = Math.max(1, Math.floor((sampleEnd - sampleStart) / drawableWidth));
+    const { peaks } = metrics.analysis;
+    const drawableWidth = peaks.length / 2;
     ctx.strokeStyle = currentAccentColor();
     ctx.lineWidth = Math.max(1.2, width / Math.max(760, width));
     ctx.beginPath();
     for (let x = 0; x < drawableWidth; x += 1) {
-      let min = 1;
-      let max = -1;
-      const offset = sampleStart + x * step;
-      for (let i = 0; i < step && offset + i < sampleEnd; i += 1) {
-        min = Math.min(min, data[offset + i]);
-        max = Math.max(max, data[offset + i]);
-      }
+      const min = peaks[2 * x];
+      const max = peaks[2 * x + 1];
       ctx.moveTo(x, ((1 - max) * height) / 2);
       ctx.lineTo(x, ((1 - min) * height) / 2);
     }
@@ -11534,8 +12019,15 @@ async function drawCanvasWaveforms({ activeOnly = false } = {}) {
     const node = canvasNodes.find((item) => item.id === canvas.dataset.nodeId);
     if (activeOnly && !(node?.audio && !node.audio.paused)) continue;
     const asset = canvasAssetById(node?.assetId);
-    const buffer = await fetchCanvasAudioBuffer(asset);
-    drawCanvasBuffer(canvas, buffer, node, asset);
+    // An evicted audio buffer does not invalidate its painted waveform.
+    if (!node) continue;
+    if (canvasLayers.get(layerKey(node))?.frames && drawCanvasBuffer(canvas, undefined, node, asset) !== false) continue;
+    if (activeOnly && layerRequests.has(canvas)) continue;
+    const buffer = canvasAudioCache.get(asset?.id) || (needsWaveformRequest(asset) || activeOnly
+      ? null : await fetchCanvasAudioBuffer(asset));
+    if (canvas.isConnected && canvasNodes.includes(node) && canvasAssetById(node.assetId) === asset) {
+      await drawCanvasBuffer(canvas, buffer, node, asset);
+    }
   }
 }
 
@@ -11614,102 +12106,11 @@ function drawCanvasSpectrogramView(ctx, audioBuffer, node, asset, metrics) {
   if (!audioBuffer) {
     ctx.fillStyle = isDark ? "#777" : "#999";
     ctx.font = "12px system-ui";
-    ctx.fillText(asset?.localOnly ? "Local audio pending decode" : "Spectrogram unavailable", 12, h / 2);
+    ctx.fillText(needsWaveformRequest(asset) ? "Streaming" : asset?.localOnly ? "Local audio pending decode" : "Spectrogram unavailable", 12, h / 2);
     return;
   }
-  const source = audioBuffer.getChannelData(0);
-  const sampleStart = Math.max(0, Math.floor((viewStart / Math.max(audioBuffer.duration, 0.01)) * source.length));
-  const sampleEnd = Math.min(source.length, Math.max(sampleStart + 1, Math.ceil((viewEnd / Math.max(audioBuffer.duration, 0.01)) * source.length)));
-  const data = source.subarray(sampleStart, sampleEnd);
-  const fftSize = Math.max(64, Math.min(512, 2 ** Math.floor(Math.log2(Math.max(64, data.length)))));
-  const bins = fftSize / 2;
-  const cols = Math.max(1, Math.min(360, Math.floor(w), Math.floor(data.length / Math.max(1, fftSize / 5))));
-  const hopSize = cols > 1 ? Math.max(1, Math.floor((data.length - fftSize) / (cols - 1))) : fftSize;
-  const img = ctx.createImageData(cols, bins);
-  const rowEnergy = new Float32Array(bins);
-  const re = new Float32Array(fftSize);
-  const im = new Float32Array(fftSize);
-
-  function fftFrame(offset) {
-    re.fill(0);
-    im.fill(0);
-    for (let i = 0; i < fftSize; i += 1) {
-      const sample = data[offset + i] || 0;
-      re[i] = sample * (0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (fftSize - 1)));
-    }
-    for (let i = 1, j = 0; i < fftSize; i += 1) {
-      let bit = fftSize >> 1;
-      for (; j & bit; bit >>= 1) j ^= bit;
-      j ^= bit;
-      if (i < j) {
-        const tr = re[i];
-        re[i] = re[j];
-        re[j] = tr;
-      }
-    }
-    for (let len = 2; len <= fftSize; len <<= 1) {
-      const angle = (-2 * Math.PI) / len;
-      const wLenR = Math.cos(angle);
-      const wLenI = Math.sin(angle);
-      for (let i = 0; i < fftSize; i += len) {
-        let wr = 1;
-        let wi = 0;
-        const half = len >> 1;
-        for (let j = 0; j < half; j += 1) {
-          const uR = re[i + j];
-          const uI = im[i + j];
-          const vR = re[i + j + half] * wr - im[i + j + half] * wi;
-          const vI = re[i + j + half] * wi + im[i + j + half] * wr;
-          re[i + j] = uR + vR;
-          im[i + j] = uI + vI;
-          re[i + j + half] = uR - vR;
-          im[i + j + half] = uI - vI;
-          const nextWr = wr * wLenR - wi * wLenI;
-          wi = wr * wLenI + wi * wLenR;
-          wr = nextWr;
-        }
-      }
-    }
-  }
-
-  for (let col = 0; col < cols; col += 1) {
-    const offset = Math.max(0, Math.min(Math.max(0, data.length - fftSize), col * hopSize));
-    fftFrame(offset);
-    for (let row = 0; row < bins; row += 1) {
-      const normalized = 1 - row / Math.max(1, bins - 1);
-      const bin = Math.min(bins - 1, Math.floor((bins - 1) * normalized * normalized));
-      const mag = Math.sqrt(re[bin] * re[bin] + im[bin] * im[bin]) / fftSize;
-      const energy = Math.max(0, Math.min(1, (20 * Math.log10(mag + 1e-7) + 84) / 56));
-      const v = Math.pow(energy, 0.68);
-      const idx = (row * cols + col) * 4;
-      rowEnergy[row] = Math.max(rowEnergy[row], energy);
-      if (isDark) {
-        img.data[idx] = Math.round(18 + 118 * v);
-        img.data[idx + 1] = Math.round(24 + 154 * v);
-        img.data[idx + 2] = Math.round(22 + 114 * v);
-      } else {
-        img.data[idx] = Math.round(250 - 176 * v);
-        img.data[idx + 1] = Math.round(250 - 92 * v);
-        img.data[idx + 2] = Math.round(246 - 160 * v);
-      }
-      img.data[idx + 3] = 255;
-    }
-  }
-  const tmpCanvas = document.createElement("canvas");
-  tmpCanvas.width = cols;
-  tmpCanvas.height = bins;
-  tmpCanvas.getContext("2d").putImageData(img, 0, 0);
-  const maxEnergy = Math.max(...rowEnergy);
-  let cropTop = 0;
-  let cropBottom = bins - 1;
-  if (maxEnergy > 0.04) {
-    const threshold = Math.max(0.035, maxEnergy * 0.14);
-    while (cropTop < cropBottom && rowEnergy[cropTop] < threshold) cropTop += 1;
-    while (cropBottom > cropTop && rowEnergy[cropBottom] < threshold) cropBottom -= 1;
-    const pad = Math.max(4, Math.round((cropBottom - cropTop + 1) * 0.18));
-    cropTop = Math.max(0, cropTop - pad);
-    cropBottom = Math.min(bins - 1, cropBottom + pad);
-  }
+  const { cols, cropTop, cropBottom } = metrics.analysis;
+  const tmpCanvas = spectrumCanvas(metrics.analysis);
   const sourceWidth = Math.max(1, (sourceDuration / totalDuration) * w);
   ctx.imageSmoothingEnabled = true;
   ctx.drawImage(tmpCanvas, 0, cropTop, cols, Math.max(1, cropBottom - cropTop + 1), 0, 0, sourceWidth, h);
@@ -11748,7 +12149,7 @@ async function drawCanvasCandidateWaveforms() {
     const candidate = canvasCandidates.find((item) => item.id === canvas.dataset.candidateId);
     const asset = candidate ? canvasAssetById(candidate.assetId) : null;
     const buffer = await fetchCanvasAudioBuffer(asset);
-    drawCanvasBuffer(canvas, buffer, { regions: [] }, asset);
+    if (canvas.isConnected) await drawCanvasBuffer(canvas, buffer, { regions: [] }, asset);
   }
 }
 
@@ -11778,43 +12179,8 @@ function canvasNodeDuration(node) {
 }
 
 function audioBufferToWavBlob(buffer, { reverse = false } = {}) {
-  const channels = Math.min(2, Math.max(1, buffer.numberOfChannels || 1));
-  const frameCount = buffer.length;
-  const bytesPerSample = 2;
-  const blockAlign = channels * bytesPerSample;
-  const dataSize = frameCount * blockAlign;
-  const arrayBuffer = new ArrayBuffer(44 + dataSize);
-  const view = new DataView(arrayBuffer);
-
-  function writeString(offset, value) {
-    for (let i = 0; i < value.length; i += 1) view.setUint8(offset + i, value.charCodeAt(i));
-  }
-
-  writeString(0, "RIFF");
-  view.setUint32(4, 36 + dataSize, true);
-  writeString(8, "WAVE");
-  writeString(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, channels, true);
-  view.setUint32(24, buffer.sampleRate, true);
-  view.setUint32(28, buffer.sampleRate * blockAlign, true);
-  view.setUint16(32, blockAlign, true);
-  view.setUint16(34, 16, true);
-  writeString(36, "data");
-  view.setUint32(40, dataSize, true);
-
-  const channelData = Array.from({ length: channels }, (_, index) => buffer.getChannelData(Math.min(index, buffer.numberOfChannels - 1)));
-  let offset = 44;
-  for (let frame = 0; frame < frameCount; frame += 1) {
-    const sourceFrame = reverse ? frameCount - frame - 1 : frame;
-    for (let channel = 0; channel < channels; channel += 1) {
-      const sample = Math.max(-1, Math.min(1, channelData[channel][sourceFrame] || 0));
-      view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
-      offset += 2;
-    }
-  }
-  return new Blob([arrayBuffer], { type: "audio/wav" });
+  const channels = Array.from({ length: buffer.numberOfChannels }, (_, i) => buffer.getChannelData(i));
+  return encodeWavBlob(channels, buffer.sampleRate, { reverse, bitDepth: reverse ? "float32" : 16 });
 }
 
 function canvasDisposeNodeAudio(node) {
@@ -11822,7 +12188,10 @@ function canvasDisposeNodeAudio(node) {
   try { node.audio.pause(); } catch {}
   canvasDisconnectAudioGraph(node.audioGraph);
   node.audioGraph = null;
-  node.audio.src = "";
+  clearTimeout(node._stopTimer);
+  node._stopTimer = null;
+  node.audio.removeAttribute?.("src");
+  node.audio.load?.();
   node.audio = null;
 }
 
@@ -11838,7 +12207,7 @@ async function canvasPrepareReverseAudio(node) {
     return;
   }
   const buffer = await fetchCanvasAudioBuffer(asset);
-  if (!buffer) return;
+  if (!buffer || !canvasNodes.includes(node)) return;
   const blob = audioBufferToWavBlob(buffer, { reverse: true });
   node.reverseObjectUrl = URL.createObjectURL(blob);
   canvasReverseAudioCache.set(asset.id, node.reverseObjectUrl);
@@ -11864,9 +12233,136 @@ function trimCanvasReverseAudioCache() {
   }
 }
 
-async function canvasEnsurePlaybackAudio(node) {
-  if (node?.reversePlayback) await canvasPrepareReverseAudio(node);
-  return canvasEnsureNodeAudio(node);
+function playbackRange(node) {
+  const { start, end } = canvasNodePlaybackRange(node);
+  const from = canvasAudioStartTimeForRange(node, start, end);
+  return {
+    start: from, end: from + end - start,
+    loop: !!node.loop && !canvasLinkedContinuationForSource(node) && !canvasLinkedSourceForContinuation(node),
+  };
+}
+
+// Look one clip ahead. A fixed-rate decoded continuation can start on the
+// exact end frame even while the UI thread is busy. Streams, late decodes and
+// varying rates use the source's ended callback.
+const linkedStarts = new WeakMap();
+function cancelLinkedStart(node) {
+  const next = linkedStarts.get(node);
+  linkedStarts.delete(node);
+  if (next?.scheduled && next.prepared.valid()) canvasStopNodeAudio(next.partner, { immediate: true });
+}
+
+async function scheduleLinkedStart(node) {
+  const end = node.audio?.scheduledEnd;
+  if (end == null) return;
+  const partner = canvasLinkedContinuationForSource(node) || canvasLinkedSourceForContinuation(node);
+  if (!partner || partner === node || (partner.audio && !partner.audio.paused)) return;
+  const asset = canvasAssetById(partner.assetId);
+  if (!asset || Number(asset.durationSec || asset.metadata?.duration) > STREAM_AFTER) return;
+  const next = { partner };
+  linkedStarts.set(node, next);
+  try {
+    const prepared = await preparePlayback(partner);
+    if (linkedStarts.get(node) !== next || !prepared?.valid() || !prepared.audio.output ||
+        node.audio.scheduledEnd !== end || end <= prepared.audio.output.context.currentTime) return;
+    next.prepared = prepared;
+    next.scheduled = true;
+    await startPlayback(prepared, end, canvasPlaybackResetTime(partner), { queued: true });
+  } catch {
+    // Preserve ordinary onended handoff and surface any error on that path.
+    if (linkedStarts.get(node) === next) cancelLinkedStart(node);
+  }
+}
+
+function playbackEnded(node, player) {
+  if (node.audio !== player || !canvasNodes.includes(node)) return;
+  const request = transportRequest;
+  canvasHandlePlaybackRangeEnd(node).catch(error => setState("Playback Error", "bad", error.message)).finally(() => {
+    if (request === transportRequest && !canvasAnyAudioPlaying()) showTransport(false);
+  });
+  updateCanvasTimeReadouts();
+  updateCanvasPlayPauseIcons();
+  canvasUpdateMasterHeadroom();
+}
+
+async function preparePlayback(node, allowBuffer = true) {
+  cancelLinkedStart(node);
+  const ticket = {};
+  playbackRequests.set(node, ticket);
+  const epoch = voices.epoch;
+  const valid = () => epoch === voices.epoch && playbackRequests.get(node) === ticket && canvasNodes.includes(node);
+  const asset = canvasAssetById(node.assetId);
+  if (!asset) throw new Error("Missing audio source.");
+  const context = canvasPlaybackContext();
+  if (context?.state === "suspended") await context.resume();
+  if (context?.audioWorklet && !canvasWorkletsReady) await ensureWorklets(context);
+  if (!valid()) return null;
+  const mode = node.reversePlayback ? "reverse" : "forward";
+  if (allowBuffer && context && !(Number(asset.durationSec || asset.metadata?.duration) > STREAM_AFTER)) {
+    const buffer = await fetchCanvasAudioBuffer(asset);
+    if (!valid()) return null;
+    if (buffer && buffer.duration <= STREAM_AFTER && buffer.length * buffer.numberOfChannels * 4 <= MAX_DECODE_BYTES) {
+      if (!node.audio?.output || node.audioMode !== mode || node.audio.output.context !== context) {
+        const position = node.audio?.currentTime;
+        let decoded = buffer;
+        if (node.reversePlayback) {
+          decoded = context.createBuffer(buffer.numberOfChannels, buffer.length, buffer.sampleRate);
+          for (let i = 0; i < buffer.numberOfChannels; ++i) {
+            decoded.getChannelData(i).set(buffer.getChannelData(i));
+            decoded.getChannelData(i).reverse();
+          }
+        }
+        canvasDisposeNodeAudio(node);
+        const player = bufferPlayer(context, decoded, () => playbackRange(node),
+          () => playbackEnded(node, player), () => cancelLinkedStart(node));
+        node.audio = player;
+        node.audioMode = mode;
+        if (Number.isFinite(position)) player.currentTime = position;
+      }
+      canvasEnsureNodeAudioGraph(node);
+      if (!node.audioGraph?.gain) throw new Error("Could not connect audio graph.");
+      canvasApplyNodeAudioParams(node);
+      return { node, audio: node.audio, valid };
+    }
+  }
+  if (node.audio?.output) canvasDisposeNodeAudio(node);
+  if (node.reversePlayback) {
+    await canvasPrepareReverseAudio(node);
+    if (valid() && !node.reverseObjectUrl) throw new Error("Reverse audio unavailable.");
+  }
+  if (!valid()) return null;
+  const audio = canvasEnsureNodeAudio(node);
+  if (!audio) throw new Error("Audio unavailable in this workspace.");
+  return { node, audio, valid };
+}
+
+async function startPlayback({ node, audio, valid }, when, offset, { queued = false, group = false } = {}) {
+  if (!valid() || node.audio !== audio) return false;
+  const range = playbackRange(node);
+  const resumeAt = offset ?? audio.currentTime;
+  if (audio.output) audio.pause();
+  audio.currentTime = resumeAt < range.start || resumeAt >= range.end ? range.start : resumeAt;
+  // A route may have changed or been disconnected while the voice was idle.
+  for (const fx of node.audioGraph?.effects || []) {
+    if (fx.fxType !== "pitch") canvasApplyFxNodeParams(fx, node);
+  }
+  const graph = node.audioGraph;
+  for (const fx of graph?.effects || []) {
+    const unit = graph.fxUnitsById.get(fx.id);
+    if (unit?.startMicro) unit.startMicro(when, liveFxParams(fx));
+  }
+  canvasFadeInNode(node, when);
+  if (audio.output) audio.play(when);
+  else await audio.play();
+  if (!valid() || node.audio !== audio) return false;
+  if (!queued && canvasMasterRecording) canvasMasterRecording.nodeIds.add(node.id);
+  if (!queued) {
+    if (!group) canvasUpdateMasterHeadroom(true);
+    void scheduleLinkedStart(node);
+  }
+  startCanvasPlaybackFrame();
+  wakeRealtimeModulation();
+  return true;
 }
 
 // The media element may only loop natively when no loop region and no
@@ -11874,6 +12370,7 @@ async function canvasEnsurePlaybackAudio(node) {
 function canvasNativeLoopFlag(node, loop = node?.loop) {
   return Boolean(
     loop
+    && !node.playbackStartSec && !node.playbackEndSec
     && !canvasLoopRegion(node)
     && !canvasLinkedContinuationForSource(node)
     && !canvasLinkedSourceForContinuation(node),
@@ -11882,8 +12379,8 @@ function canvasNativeLoopFlag(node, loop = node?.loop) {
 
 function canvasEnsureNodeAudio(node) {
   const asset = canvasAssetById(node?.assetId);
-  if (!node || node.type !== "sound" || !asset) return null;
-  const mode = node.reversePlayback && node.reverseObjectUrl ? "reverse" : "forward";
+  if (!node || node.type !== "sound" || !asset || (asset.localOnly && !asset.objectUrl)) return null;
+  const mode = node.reversePlayback && (node.reverseObjectUrl || node.audio?.output) ? "reverse" : "forward";
   const sourceUrl = mode === "reverse"
     ? node.reverseObjectUrl
     : (asset.objectUrl || outputUrl(asset.audioPath || asset.storageUri));
@@ -11893,16 +12390,14 @@ function canvasEnsureNodeAudio(node) {
   if (!node.audio) {
     node.audio = new Audio(sourceUrl);
     node.audioMode = mode;
-    node.audio.addEventListener("ended", async () => {
-      await canvasHandlePlaybackRangeEnd(node);
-      if (!node.loop) {
-        drawCanvasWaveforms();
-        updateCanvasTimeReadouts();
-      }
+    const player = node.audio;
+    player.preservesPitch = true;
+    player.addEventListener("ended", () => playbackEnded(node, player));
+    player.addEventListener("timeupdate", () => {
+      if (node.audio === player && !player.paused) canvasCheckStreamBoundary(node);
     });
   }
   node.audio.loop = canvasNativeLoopFlag(node);
-  node.audio.playbackRate = Number(node.playbackRate) || 1;
   canvasEnsureNodeAudioGraph(node);
   canvasApplyNodeAudioParams(node);
   return node.audio;
@@ -11930,8 +12425,7 @@ function canvasPlaybackContext() {
 // Shared master bus: every voice (Chamber nodes AND Microcosmos germs) routes
 // through one smoothed gain stage, an automatic voice-count headroom trim, a
 // glue compressor, and a soft-clip safety stage before the speakers. One tap
-// point (bus.output) feeds master recording and dish harvest, so what you
-// record is exactly what you hear.
+// point (bus.output) feeds master recording. Dish harvest uses a separate bus.
 function canvasEnsureMasterBus() {
   const context = canvasPlaybackContext();
   if (!context) return null;
@@ -11967,11 +12461,13 @@ function canvasEnsureMasterBus() {
 // Gentle master headroom: as simultaneous voices stack up, trim the bus by
 // 1/sqrt(n/3) so the compressor glues instead of pumping. Slow smoothing keeps
 // the move inaudible.
-function canvasUpdateMasterHeadroom() {
+function canvasUpdateMasterHeadroom(includeScheduled = false) {
   if (!canvasMasterBus?.headroom) return;
-  const playing = canvasSoundNodes().filter((node) => node.audio && !node.audio.paused).length
+  const playing = canvasSoundNodes().filter(node => node.audio && !node.audio.paused && (includeScheduled || !node.audio.pending)).length
     + (canvasTriggerPool?.activeCount || 0);
   const target = playing > 3 ? 1 / Math.sqrt(playing / 3) : 1;
+  if (canvasMasterBus.target === target) return;
+  canvasMasterBus.target = target;
   smoothSet(canvasMasterBus.headroom.gain, target, canvasMasterBus.context, 0.25);
 }
 
@@ -11979,7 +12475,7 @@ function canvasEnsureTriggerPool() {
   const context = canvasPlaybackContext();
   if (!context) return null;
   if (!canvasTriggerPool || canvasTriggerPool.context !== context) {
-    const pool = createVoicePool(context, canvasMasterBusInput() || context.destination, { maxVoices: 32 });
+    const pool = createVoicePool(context, canvasMasterBusInput() || context.destination, { maxVoices: 32, onEnded: canvasUpdateMasterHeadroom });
     pool.context = context;
     canvasTriggerPool = pool;
   }
@@ -12005,112 +12501,147 @@ function canvasAudioGraphSignature(node) {
     fx: canvasFxNodesForTarget(node).map((fxNode) => ({
       id: fxNode.id,
       type: fxNode.fxType,
+      microVersion: fxNode.microVersion,
     })),
   });
 }
 
-function canvasRealtimeRoutesForTarget(node, path) {
-  if (!node?.id) return [];
-  return canvasModulatorNodes()
-    .map(normalizeModulatorNode)
-    .flatMap((modulator) => (modulator.routes || []).map((route) => ({ modulator, route })))
-    .filter(({ modulator, route }) => {
-      if (route?.enabled === false || route.targetNodeId !== node.id || route.targetPath !== path) return false;
-      if (COSMOAUDITION_MODULATOR_TYPES.has(modulator.modulatorType) && modulator.config?.available !== true) return false;
-      const target = modulationTargetForRoute(route);
-      return target?.modulationRate === "realtime" && REALTIME_VALUE_MODULATOR_TYPES.has(modulator.modulatorType);
-    });
-}
+// Bind once per graph edit. The control tick only visits connected destinations.
+let realtimeBindings = new Map();
+let realtimeNodes = new Map();
+let realtimeSounds = [];
+let realtimeSoloed = false;
+let previewNodeId = null;
+let modulationTime = -1;
 
 function canvasRealtimeModulatedValue(node, path, baseValue) {
-  const target = modulationTargetsForNode(node).find((item) => item.path === path);
-  if (!target) return baseValue;
-  return canvasRealtimeRoutesForTarget(node, path).reduce((value, { modulator, route }) =>
-    modulationNumericValue(modulator, route, target, value, { rate: "realtime", targetNodeId: node.id }), baseValue);
+  const pipeline = realtimeBindings.get(node)?.get(path);
+  if (!pipeline) return baseValue;
+  return pipeline.reduce((value, { modulator, route, target }) => {
+    if (COSMOAUDITION_MODULATOR_TYPES.has(modulator.modulatorType) && !observationFor(modulator)) return value;
+    const next = modulationNumericValue(modulator, route, target, value, { rate: "realtime", targetNodeId: node.id });
+    return Number.isFinite(next) ? next : value;
+  }, baseValue);
 }
 
-function canvasHasRealtimeModulationRoutes() {
-  return canvasModulatorNodes().some((node) => {
-    const modulator = normalizeModulatorNode(node);
-    if (!REALTIME_VALUE_MODULATOR_TYPES.has(modulator.modulatorType)) return false;
-    if (COSMOAUDITION_MODULATOR_TYPES.has(modulator.modulatorType) && modulator.config?.available !== true) return false;
-    return (modulator.routes || []).some((route) => {
-      const target = modulationTargetForRoute(route);
-      return route.enabled !== false && target?.modulationRate === "realtime";
-    });
-  });
+function effectiveParams(node) {
+  const params = node.type === "fx" ? node.params : node;
+  const paths = realtimeBindings.get(node);
+  if (!paths) return params;
+  const result = { ...params };
+  for (const [path, entries] of paths) {
+    const key = node.type === "fx" ? path.slice(7) : path;
+    result[key] = canvasRealtimeModulatedValue(node, path, params[key] ?? entries[0].target.defaultValue);
+  }
+  return result;
+}
+
+function realtimeFollower(target, feature) {
+  const node = realtimeNodes.get(target.nodeId);
+  const sound = node?.type === "fx" ? realtimeNodes.get(node.targetNodeId) : node;
+  const graph = sound?.type === "germ" ? germSynthEngine?.voice : sound?.audioGraph;
+  if (!graph?.source || !graph.context?.createAnalyser) return null;
+  // Pre-gain analysis prevents a gain follower from feeding itself.
+  if (!graph.analysis) {
+    const analyser = graph.context.createAnalyser();
+    analyser.fftSize = 512;
+    analyser.smoothingTimeConstant = 0.5;
+    graph.source.connect(analyser);
+    graph.analysis = { analyser, samples: new Float32Array(512), bins: new Uint8Array(256), rms: 0 };
+  }
+  const data = graph.analysis;
+  if (data.time !== graph.context.currentTime) {
+    data.time = graph.context.currentTime;
+    data.analyser.getFloatTimeDomainData(data.samples);
+    let sum = 0;
+    for (const value of data.samples) sum += value * value;
+    const rms = Math.min(1, Math.sqrt(sum / data.samples.length));
+    data.transient = Math.min(1, Math.max(0, rms - data.rms) * 4);
+    data.rms = rms;
+  }
+  if (feature === "envelope") return data.rms;
+  if (feature === "transient" || feature === "rhythm") return data.transient;
+  if (data.spectralTime !== data.time) {
+    data.spectralTime = data.time;
+    data.analyser.getByteFrequencyData(data.bins);
+    let weight = 0, total = 0;
+    for (let i = 0; i < data.bins.length; ++i) {
+      weight += i * data.bins[i];
+      total += data.bins[i];
+    }
+    data.spectral = total ? weight / total / (data.bins.length - 1) : 0;
+  }
+  return data.spectral;
+}
+
+function updateRealtimeDestination(node, soloed) {
+  if (node.type === "sound") {
+    if (!node.audio || node.audio.paused || node._stopTimer) return false;
+    canvasApplyNodeAudioParams(node, soloed);
+  } else if (node.type === "fx") {
+    const sound = realtimeNodes.get(node.targetNodeId);
+    if (!sound?.audio || sound.audio.paused || sound._stopTimer || node.bypassed) return false;
+    canvasApplyFxNodeParams(node, sound, soloed);
+  } else return false;
+  return true;
 }
 
 function canvasRealtimeModulationFrame() {
-  canvasRealtimeModulationRaf = null;
-  if (!canvasHasRealtimeModulationRoutes()) return;
-  canvasSoundNodes().forEach((node) => {
-    if (node.audio) canvasApplyNodeAudioParams(node);
-  });
-  canvasRealtimeModulationRaf = requestAnimationFrame(canvasRealtimeModulationFrame);
+  canvasRealtimeTimer = null;
+  const context = canvasPlaybackAudioContext;
+  if (!context || context.state === "closed") return;
+  const preview = previewNodeId && realtimeNodes.get(previewNodeId);
+  let running = false;
+  if (context.state === "running" && context.currentTime !== modulationTime) {
+    modulationTime = context.currentTime;
+    for (const node of realtimeBindings.keys()) {
+      if (updateRealtimeDestination(node, realtimeSoloed)) running = true;
+    }
+    if (preview && germSynthEngine?.voice) {
+      germSynthEngine.update(effectiveParams(preview));
+      running ||= Boolean(preview.scanSpeed || preview.filterEnvAmount || realtimeBindings.has(preview));
+    }
+  } else {
+    running = Boolean(germSynthEngine?.voice || realtimeSounds.some(node => node.audio && !node.audio.paused));
+  }
+  if (running) canvasRealtimeTimer = setTimeout(canvasRealtimeModulationFrame, context.state === "running" ? 20 : 250);
+}
+
+function wakeRealtimeModulation() {
+  if (!canvasRealtimeTimer && (realtimeBindings.size || previewNodeId)) {
+    canvasRealtimeTimer = setTimeout(canvasRealtimeModulationFrame, 20);
+  }
 }
 
 function canvasEnsureRealtimeModulationLoop() {
-  if (!canvasHasRealtimeModulationRoutes()) {
-    if (canvasRealtimeModulationRaf) {
-      cancelAnimationFrame(canvasRealtimeModulationRaf);
-      canvasRealtimeModulationRaf = null;
-    }
-    return;
+  const previous = realtimeBindings;
+  realtimeNodes = new Map(canvasNodes.map(node => [node.id, node]));
+  realtimeSounds = canvasSoundNodes();
+  if (realtimeSounds.length) {
+    canvasGlobalLoop = realtimeSounds.every(node => node.loop);
+    updateGlobalLoopButton();
   }
-  if (!canvasRealtimeModulationRaf) canvasRealtimeModulationRaf = requestAnimationFrame(canvasRealtimeModulationFrame);
+  realtimeBindings = compileRoutes(canvasNodes, modulationTargetsForNode, REALTIME_VALUE_MODULATOR_TYPES);
+  for (const node of canvasNodes) {
+    if (node.fxType === "cosmo_matter_modulator" && currentMicro(node) && node.params?.observationSourceId &&
+        !realtimeBindings.has(node)) realtimeBindings.set(node, new Map());
+  }
+  // Reapply removed paths once, even when removing the very last route.
+  realtimeSoloed = realtimeSounds.some(node => node.solo);
+  for (const node of previous.keys()) {
+    if (!realtimeBindings.has(node) && realtimeNodes.get(node.id) === node) updateRealtimeDestination(node, realtimeSoloed);
+  }
+  if (previewNodeId && !realtimeNodes.has(previewNodeId)) canvasStopWavetablePreview();
+  for (const node of realtimeSounds) node.audio?.updateRange?.();
+  clearTimeout(canvasRealtimeTimer);
+  modulationTime = -1;
+  canvasRealtimeModulationFrame();
 }
 
 function canvasClamp01(value, fallback = 0) {
   const numeric = Number(value);
   if (!Number.isFinite(numeric)) return fallback;
   return Math.min(1, Math.max(0, numeric));
-}
-
-function canvasLogFrequency(normalized) {
-  const min = 36;
-  const max = 18000;
-  return min * Math.pow(max / min, canvasClamp01(normalized, 0.5));
-}
-
-function canvasFilterFrequency(fxNode) {
-  const curve = Array.isArray(fxNode.params?.curve) && fxNode.params.curve.length
-    ? fxNode.params.curve.map((value) => canvasClamp01(value, 0.5))
-    : canvasDefaultFxParams("filter").curve;
-  const mode = fxNode.params?.mode || "lowpass";
-  if (mode === "highpass") return canvasLogFrequency(Math.min(0.62, Math.max(0.08, 1 - curve[curve.length - 1])));
-  if (mode === "bandpass") {
-    const weighted = curve.reduce((sum, value, index) => sum + value * (index / Math.max(1, curve.length - 1)), 0);
-    const total = curve.reduce((sum, value) => sum + value, 0) || 1;
-    return canvasLogFrequency(Math.min(0.78, Math.max(0.18, weighted / total)));
-  }
-  return canvasLogFrequency(Math.min(0.92, Math.max(0.32, curve[0])));
-}
-
-function canvasDistortionCurve(drive = 0.25, mode = "warm") {
-  const samples = 1024;
-  const curve = new Float32Array(samples);
-  const modeGain = { subtle: 80, warm: 220, hard: 520 }[mode] || 220;
-  const k = Math.max(1, canvasClamp01(drive, 0.25) * modeGain);
-  for (let i = 0; i < samples; i += 1) {
-    const x = (i * 2) / samples - 1;
-    curve[i] = ((1 + k) * x) / (1 + k * Math.abs(x));
-  }
-  return curve;
-}
-
-function canvasGateCurve(threshold = 0.18, release = 0.22) {
-  const samples = 1024;
-  const curve = new Float32Array(samples);
-  const gate = canvasClamp01(threshold, 0.18) * 0.45;
-  const softness = Math.max(0.02, canvasClamp01(release, 0.22) * 0.3);
-  for (let i = 0; i < samples; i += 1) {
-    const x = (i * 2) / samples - 1;
-    const abs = Math.abs(x);
-    const amount = abs <= gate ? 0 : Math.min(1, (abs - gate) / softness);
-    curve[i] = x * amount;
-  }
-  return curve;
 }
 
 // Equal-power wet/dry with a live setMix, so mix sweeps hold perceived level
@@ -12135,9 +12666,7 @@ function canvasWetDryUnit(context, processor, mix = 0.5, extraNodes = []) {
     wet,
     nodes: [input, dry, wet, processor, output, ...extraNodes],
     setMix(nextMix, timeConstant = SMOOTH_UI) {
-      const next = equalPowerMix(canvasClamp01(nextMix, 0.5));
-      smoothSet(dry.gain, next.dry, context, timeConstant);
-      smoothSet(wet.gain, next.wet, context, timeConstant);
+      setWetDry(context, dry, wet, canvasClamp01(nextMix, 0.5), timeConstant);
     },
   };
   return unit;
@@ -12159,92 +12688,112 @@ function canvasGranularWorkletParams(fxNode) {
 // Every FX unit exposes apply(params): live, smoothed, in-place parameter
 // updates. The audio graph itself is only rebuilt on structural changes
 // (adding/removing FX modules), never while a slider moves.
+function liveFxParams(fx) {
+  let params = effectiveParams(fx) || {};
+  if (currentMicro(fx) && fx.fxType === "cosmo_matter_modulator") {
+    const observation = observationFor(realtimeNodes.get(params.observationSourceId));
+    params = { ...params, observation };
+  }
+  if (!fx.bypassed) return params;
+  return { ...params, mix: 0, feedback: 0, amount: 1, pan: 0, width: 1, balance: 0 };
+}
+
 function canvasBuildFxUnit(context, fxNode) {
+  const params = liveFxParams(fxNode);
+  const unit = canvasBuildFxProcessor(context, { ...fxNode, params });
+  if (!unit) return null;
+  const apply = unit.apply;
+  const dryPath = (fx, p) => !!fx.bypassed || (fx.fxType === "saturation" && p.drive === 0);
+  let bypass = dryPath(fxNode, params);
+  let switchPath;
+  if (["filter", "gate", "saturation"].includes(fxNode.fxType)) {
+    // Linear bypass for correlated paths. Equal-power is reserved for wet FX.
+    const input = context.createGain(), output = context.createGain();
+    const dry = context.createGain(), wet = context.createGain();
+    input.connect(dry);
+    input.connect(unit.input);
+    unit.output.connect(wet);
+    dry.connect(output);
+    wet.connect(output);
+    dry.gain.value = bypass ? 1 : 0;
+    wet.gain.value = bypass ? 0 : 1;
+    switchPath = bypassed => {
+      smoothSet(dry.gain, bypassed ? 1 : 0, context, SMOOTH_FAST);
+      smoothSet(wet.gain, bypassed ? 0 : 1, context, SMOOTH_FAST);
+    };
+    unit.input = input;
+    unit.output = output;
+    unit.nodes.push(input, output, dry, wet);
+  }
+  let last = { ...params };
+  unit.apply = fx => {
+    const next = liveFxParams(fx);
+    if (bypass !== dryPath(fx, next)) {
+      bypass = dryPath(fx, next);
+      switchPath?.(bypass);
+    } else if (!next.curve && Object.keys(next).every(key => {
+      if (key !== "observation") return last[key] === next[key];
+      return last[key]?.timestamp === next[key]?.timestamp && last[key]?.value === next[key]?.value &&
+        last[key]?.modulatorId === next[key]?.modulatorId;
+    })) return;
+    apply(next);
+    last = { ...next };
+  };
+  return unit;
+}
+
+function canvasBuildFxProcessor(context, fxNode) {
   const params = fxNode.params || {};
+  if (fxNode.fxType === "gain") {
+    const stage = context.createGain();
+    const value = p => Math.min(2, Math.max(0, p.amount ?? 1));
+    stage.gain.value = value(params);
+    return { input: stage, output: stage, nodes: [stage],
+      apply(next) { smoothSet(stage.gain, value(next), context, SMOOTH_FAST); } };
+  }
   if (fxNode.fxType === "matter_analysis") {
     const passthrough = context.createGain();
     return { input: passthrough, output: passthrough, nodes: [passthrough], apply() {} };
   }
-  if (fxNode.fxType === "filter") {
-    const filter = context.createBiquadFilter();
-    filter.type = params.mode || "lowpass";
-    filter.frequency.value = canvasFilterFrequency(fxNode);
-    filter.Q.value = filter.type === "bandpass" ? 1.4 : 0.75;
-    return {
-      input: filter,
-      output: filter,
-      nodes: [filter],
-      apply(nextParams) {
-        const mode = nextParams.mode || "lowpass";
-        if (filter.type !== mode) filter.type = mode;
-        smoothSet(filter.frequency, canvasFilterFrequency({ ...fxNode, params: nextParams }), context, 0.02);
-        smoothSet(filter.Q, mode === "bandpass" ? 1.4 : 0.75, context, 0.02);
-      },
+  if (currentMicro(fxNode)) {
+    const settings = next => {
+      const data = { type: fxNode.fxType, monitor: true };
+      for (const key of Object.keys(MICRO_SPECS[fxNode.fxType])) data[key] = next[key];
+      if (fxNode.fxType === "cosmo_matter_modulator") data.observation = next.observation ?? null;
+      return data;
     };
-  }
-  if (fxNode.fxType === "space") {
-    const convolver = context.createConvolver();
-    let currentMode = params.mode || "room";
-    convolver.buffer = createReverbImpulse(context, currentMode);
-    const unit = canvasWetDryUnit(context, convolver, params.mix ?? 0.28);
-    unit.apply = (nextParams) => {
-      const mode = nextParams.mode || "room";
-      if (mode !== currentMode) {
-        currentMode = mode;
-        convolver.buffer = createReverbImpulse(context, mode);
-      }
-      unit.setMix(nextParams.mix ?? 0.28);
+    const source = canvasNodes.find(node => node.id === fxNode.targetNodeId);
+    const processor = canvasWorkletsReady && createGranularNode(context, {
+      ...settings(params), paused: Boolean(source?.audio?.paused),
+    });
+    if (!processor) {
+      const wire = context.createGain();
+      setState("Micro Render only", "muted", "Live Micro requires AudioWorklet. Passing the dry signal.");
+      return { input: wire, output: wire, nodes: [wire], apply() {} };
+    }
+    const unit = canvasWetDryUnit(context, processor, microMix(fxNode.fxType, params));
+    unit.startMicro = (when, next) => {
+      unit.status = null;
+      processor.port.postMessage({ transport: "start", params: settings(next),
+        frame: Math.round((when ?? context.currentTime) * context.sampleRate) });
+    };
+    unit.stopMicro = () => processor.port.postMessage({ transport: "stop" });
+    processor.port.onmessage = ({data}) => {
+      unit.status = data;
+      unit.updated = context.currentTime;
+      displayMicroStatus(fxNode.id, data, fxNode.fxType);
+    };
+    unit.apply = next => {
+      processor.port.postMessage(settings(next));
+      unit.setMix(microMix(fxNode.fxType, next));
     };
     return unit;
-  }
-  if (fxNode.fxType === "echo") {
-    const input = context.createGain();
-    const output = context.createGain();
-    const dry = context.createGain();
-    const wet = context.createGain();
-    const delay = context.createDelay(1.5);
-    const feedback = context.createGain();
-    // Damping in the feedback loop: repeats darken like tape instead of
-    // building into a metallic ring; the soft clip keeps high feedback
-    // settings from running away.
-    const damp = context.createBiquadFilter();
-    damp.type = "lowpass";
-    damp.frequency.value = 3400;
-    damp.Q.value = 0.5;
-    const loopClip = context.createWaveShaper();
-    loopClip.curve = softClipCurve();
-    const mixLevels = equalPowerMix(canvasClamp01(params.mix ?? 0.25, 0.25));
-    delay.delayTime.value = Math.min(1.2, Math.max(0.04, Number(params.time) || 0.28));
-    feedback.gain.value = Math.min(0.85, Math.max(0, Number(params.feedback) || 0.32));
-    dry.gain.value = mixLevels.dry;
-    wet.gain.value = mixLevels.wet;
-    input.connect(dry);
-    input.connect(delay);
-    delay.connect(damp);
-    damp.connect(loopClip);
-    loopClip.connect(feedback);
-    feedback.connect(delay);
-    damp.connect(wet);
-    dry.connect(output);
-    wet.connect(output);
-    return {
-      input,
-      output,
-      nodes: [input, output, dry, wet, delay, feedback, damp, loopClip],
-      apply(nextParams) {
-        smoothSet(delay.delayTime, Math.min(1.2, Math.max(0.04, Number(nextParams.time) || 0.28)), context, SMOOTH_GLIDE);
-        smoothSet(feedback.gain, Math.min(0.85, Math.max(0, Number(nextParams.feedback) || 0.32)), context, SMOOTH_UI);
-        const next = equalPowerMix(canvasClamp01(nextParams.mix ?? 0.25, 0.25));
-        smoothSet(dry.gain, next.dry, context, SMOOTH_UI);
-        smoothSet(wet.gain, next.wet, context, SMOOTH_UI);
-      },
-    };
   }
   if (fxNode.fxType === "granular" || MICRO_FX_TYPES.has(fxNode.fxType)) {
     // True grain scheduling on the worklet when available; the legacy
     // comb+bandpass texture remains as the fallback audition voice.
     if (canvasWorkletsReady) {
-      const granular = createGranularNode(context, canvasGranularWorkletParams(fxNode));
+      const granular = createGranularNode(context, { ...canvasGranularWorkletParams(fxNode), legacy: true });
       if (granular) {
         const unit = canvasWetDryUnit(context, granular, params.mix ?? 0.32);
         unit.apply = (nextParams) => {
@@ -12268,15 +12817,14 @@ function canvasBuildFxUnit(context, fxNode) {
       );
       const jitter = canvasClamp01(nextParams.jitter ?? nextParams.drift ?? nextParams.frequencyScatter ?? nextParams.mutation ?? 0.35, 0.35);
       const sizeMs = Number(nextParams.sizeMs ?? nextParams.grainSizeMs ?? nextParams.durationMs ?? nextParams.minCellMs ?? 70);
-      smoothSet(delay.delayTime, Math.min(0.32, Math.max(0.012, (sizeMs / 1000) * (0.65 + jitter))), context, SMOOTH_GLIDE);
+      smoothSet(delay.delayTime, Math.min(0.32, Math.max(0.012, (sizeMs / 1000) * (0.65 + jitter))), context, timeConstant ? SMOOTH_GLIDE : 0);
       smoothSet(feedback.gain, Math.min(0.48, Math.max(0.02, density * 0.34 + jitter * 0.12)), context, timeConstant);
       smoothSet(filter.frequency, 1200 + density * 4200, context, timeConstant);
       smoothSet(filter.Q, 0.8 + jitter * 4, context, timeConstant);
-      const next = equalPowerMix(canvasClamp01(nextParams.mix ?? 0.32, 0.32));
-      smoothSet(dry.gain, next.dry, context, timeConstant);
-      smoothSet(wet.gain, next.wet, context, timeConstant);
+      setWetDry(context, dry, wet, nextParams.mix ?? 0.32, timeConstant);
     };
     filter.type = "bandpass";
+    applyLegacy(params, 0);
     input.connect(dry);
     input.connect(delay);
     delay.connect(feedback);
@@ -12285,80 +12833,16 @@ function canvasBuildFxUnit(context, fxNode) {
     filter.connect(wet);
     dry.connect(output);
     wet.connect(output);
-    applyLegacy(params, 0.001);
     return { input, output, nodes: [input, output, dry, wet, delay, feedback, filter], apply: applyLegacy };
   }
-  if (fxNode.fxType === "saturation") {
-    const shaper = context.createWaveShaper();
-    shaper.curve = canvasDistortionCurve(params.drive ?? 0.28, params.mode || "warm");
-    shaper.oversample = "4x";
-    // Tone stage after the shaper: dark (2.2 kHz) to open (18 kHz). The
-    // `tone` default existed but was never wired to anything.
-    const tone = context.createBiquadFilter();
-    tone.type = "lowpass";
-    tone.Q.value = 0.6;
-    const toneFrequency = (value) => 2200 * Math.pow(18000 / 2200, canvasClamp01(value, 0.55));
-    tone.frequency.value = toneFrequency(params.tone ?? 0.55);
-    shaper.connect(tone);
-    let lastCurveKey = `${params.drive ?? 0.28}:${params.mode || "warm"}`;
-    let lastCurveAt = 0;
-    return {
-      input: shaper,
-      output: tone,
-      nodes: [shaper, tone],
-      apply(nextParams) {
-        const curveKey = `${nextParams.drive ?? 0.28}:${nextParams.mode || "warm"}`;
-        const now = performance.now();
-        if (curveKey !== lastCurveKey && now - lastCurveAt > 30) {
-          shaper.curve = canvasDistortionCurve(nextParams.drive ?? 0.28, nextParams.mode || "warm");
-          lastCurveKey = curveKey;
-          lastCurveAt = now;
-        }
-        smoothSet(tone.frequency, toneFrequency(nextParams.tone ?? 0.55), context, SMOOTH_UI);
-      },
-    };
-  }
-  if (fxNode.fxType === "gate") {
-    // Envelope-follower gate on the worklet (attack/hold/release). The old
-    // waveshaper "gate" stays only as the no-worklet fallback: it distorts
-    // rather than gates, because it has no time behavior.
-    if (canvasWorkletsReady) {
-      const gate = createGateNode(context, {
-        threshold: canvasClamp01(params.threshold ?? 0.18, 0.18),
-        release: Math.max(0.02, Number(params.release) || 0.22),
-      });
-      if (gate) {
-        return {
-          input: gate,
-          output: gate,
-          nodes: [gate],
-          apply(nextParams) {
-            try {
-              gate.port.postMessage({
-                threshold: canvasClamp01(nextParams.threshold ?? 0.18, 0.18),
-                release: Math.max(0.02, Number(nextParams.release) || 0.22),
-              });
-            } catch {}
-          },
-        };
-      }
-    }
-    const shaper = context.createWaveShaper();
-    shaper.curve = canvasGateCurve(params.threshold ?? 0.18, params.release ?? 0.22);
-    return {
-      input: shaper,
-      output: shaper,
-      nodes: [shaper],
-      apply(nextParams) {
-        shaper.curve = canvasGateCurve(nextParams.threshold ?? 0.18, nextParams.release ?? 0.22);
-      },
-    };
-  }
-  return null;
+  return createEffect(context, fxNode.fxType, params, canvasWorkletsReady);
 }
 
 function canvasDisconnectAudioGraph(graph) {
   (graph?.nodes || []).forEach((audioNode) => {
+    if (audioNode.port) {
+      try { audioNode.port.onmessage = null; audioNode.port.postMessage({ dispose: true }); audioNode.port.close(); } catch {}
+    }
     try { audioNode.disconnect(); } catch {}
   });
 }
@@ -12370,12 +12854,20 @@ function canvasEnsureNodeAudioGraph(node) {
   try {
     const context = canvasPlaybackContext();
     if (!context) return null;
-    const source = node.audioGraph?.source || context.createMediaElementSource(node.audio);
+    const source = node.audioGraph?.source || node.audio.output || context.createMediaElementSource(node.audio);
     canvasDisconnectAudioGraph(node.audioGraph);
     const fxUnits = [];
     const fxUnitsById = new Map();
-    let current = source;
-    canvasFxNodesForTarget(node).forEach((fxNode) => {
+    const effects = canvasFxNodesForTarget(node);
+    const transposer = canvasWorkletsReady && (node.audio.output || effects.some(f => f.fxType === "pitch"))
+      ? createPitchNode(context) : null;
+    if (transposer) source.connect(transposer);
+    let current = transposer || source;
+    if ((!transposer && effects.some(f => f.fxType === "pitch" && !f.bypassed)) ||
+        (!canvasWorkletsReady && effects.some(f => f.fxType === "gate" && !f.bypassed))) {
+      setState("Live FX unavailable", "muted", "Pitch and Gate require AudioWorklet. Use Render for pitch.");
+    }
+    effects.forEach((fxNode) => {
       const unit = canvasBuildFxUnit(context, fxNode);
       if (!unit) return;
       current.connect(unit.input);
@@ -12408,7 +12900,10 @@ function canvasEnsureNodeAudioGraph(node) {
       panner,
       fxUnits,
       fxUnitsById,
-      nodes: [source, ...fxUnits.flatMap((unit) => unit.nodes || []), gain, analyser, panner].filter(Boolean),
+      effects,
+      pitchStages: effects.filter(fx => fx.fxType === "pitch"),
+      transposer,
+      nodes: [source, transposer, ...fxUnits.flatMap((unit) => unit.nodes || []), gain, analyser, panner].filter(Boolean),
       signature,
     };
     node.audio.volume = 1;
@@ -12421,44 +12916,59 @@ function canvasEnsureNodeAudioGraph(node) {
 // Live FX parameter path: find the running unit for this FX module and apply
 // values in place. Only falls back to a structural rebuild when the unit does
 // not exist yet.
-function canvasApplyFxNodeParams(fxNode) {
-  const target = canvasNodes.find((item) => item.id === fxNode?.targetNodeId);
-  if (!target?.audio || !target.audioGraph) return;
-  const unit = target.audioGraph.fxUnitsById?.get(fxNode.id);
-  if (unit?.apply) {
-    try { unit.apply(fxNode.params || {}); } catch {}
-    return;
-  }
-  canvasEnsureNodeAudioGraph(target);
+function canvasApplyFxNodeParams(fxNode, target, soloed) {
+  if (!target?.audioGraph?.gain) return;
+  if (fxNode.fxType === "pitch") return canvasApplyNodeAudioParams(target, soloed);
+  target.audioGraph.fxUnitsById.get(fxNode.id)?.apply(fxNode);
 }
 
 function canvasRebuildActiveAudioGraphs() {
   canvasSoundNodes().forEach((node) => {
-    if (!node.audio) return;
-    node.audioGraph = { ...(node.audioGraph || {}), signature: "" };
+    if (!node.audio || !node.audioGraph?.gain) return;
+    node.audioGraph = { ...node.audioGraph, signature: "" };
     canvasEnsureNodeAudioGraph(node);
     canvasApplyNodeAudioParams(node);
   });
 }
 
-function canvasApplyNodeAudioParams(node) {
-  if (!node?.audio) return;
-  const soloed = canvasSoundNodes().some((item) => item.solo);
+function canvasApplyNodeAudioParams(node, soloed, when) {
+  if (!node?.audio || node._stopTimer) return;
+  soloed ??= canvasSoundNodes().some(item => item.solo);
   const disabled = node.enabled === false;
   const baseVolume = disabled || node.muted || (soloed && !node.solo) ? 0 : Math.max(0, Number(node.volume ?? 1));
   const volume = disabled || node.muted || (soloed && !node.solo) ? 0 : Math.max(0, canvasRealtimeModulatedValue(node, "volume", baseVolume));
   const pan = Math.min(1, Math.max(-1, canvasRealtimeModulatedValue(node, "pan", Number(node.pan ?? 0))));
-  const playbackRate = Math.min(4, Math.max(0.25, canvasRealtimeModulatedValue(node, "playbackRate", Number(node.playbackRate ?? 1))));
-  if (node.audioGraph?.gain) {
-    node.audio.volume = 1;
-    // Smoothed level/pan: mute, solo, mixer moves, and rAF modulation all land
-    // as short exponential ramps instead of stepping the AudioParam (zipper).
-    smoothSet(node.audioGraph.gain.gain, volume, node.audioGraph.context, SMOOTH_FAST);
-    if (node.audioGraph.panner) smoothSet(node.audioGraph.panner.pan, pan, node.audioGraph.context, SMOOTH_FAST);
+  const rate = canvasRealtimeModulatedValue(node, "playbackRate", Number(node.playbackRate ?? 1));
+  const playbackRate = Math.min(4, Math.max(0.25, rate));
+  const graph = node.audioGraph;
+  if (graph?.transposer) {
+    let semitones = node.audio.output && playbackRate !== 1 ? -12 * Math.log2(playbackRate) : 0;
+    let quality = "fine";
+    for (const pitch of graph.pitchStages) {
+      if (pitch.bypassed) continue;
+      semitones += canvasRealtimeModulatedValue(pitch, "params.semitones", pitch.params.semitones ?? 0);
+      if (pitch.params.quality === "fast") quality = "fast";
+    }
+    if (graph.semitones !== semitones || graph.pitchQuality !== quality) {
+      graph.transposer.port.postMessage({ semitones, quality });
+      graph.semitones = semitones;
+      graph.pitchQuality = quality;
+    }
+  }
+  if (graph?.gain) {
+    if (node.audio.volume !== 1) node.audio.volume = 1;
+    if (volume !== graph.level || when != null) {
+      smoothSet(graph.gain.gain, volume, graph.context, SMOOTH_FAST, when);
+      graph.level = volume;
+    }
+    if (graph.panner && graph.pan !== pan) {
+      smoothSet(graph.panner.pan, pan, graph.context, SMOOTH_FAST);
+      graph.pan = pan;
+    }
   } else {
     node.audio.volume = Math.min(1, volume);
   }
-  if (Number.isFinite(playbackRate)) node.audio.playbackRate = playbackRate;
+  if (Number.isFinite(playbackRate) && node.audio.playbackRate !== playbackRate) node.audio.playbackRate = playbackRate;
 }
 
 async function canvasImportAudioBlob(blob, metadata, filename) {
@@ -12478,7 +12988,7 @@ function canvasSoundMetadataSummary(node) {
     nodeId: node?.id || null,
     label: node?.label || "",
     assetId: asset?.id || null,
-    audioPath: asset?.audioPath || asset?.storageUri || "",
+    audioPath: asset?.audioPath || (asset?.localOnly ? "" : asset?.storageUri) || "",
     metadataPath: asset?.metadataPath || metadata.metadata_path || "",
     soundId: lineageSoundIdFromAsset(asset),
     prompt: metadata.prompt || lineage.prompt || metadata.operation_params?.prompt || "",
@@ -12570,7 +13080,10 @@ async function openSoundInfoModal(nodeId) {
 }
 
 function canvasMasterRecordElapsedSeconds() {
-  if (!canvasMasterRecording?.startedAt) return 0;
+  if (!canvasMasterRecording) return 0;
+  if (canvasMasterRecording.kind === "wav") {
+    return Math.max(0, canvasPlaybackAudioContext.currentTime - canvasMasterRecording.audioStart);
+  }
   return Math.max(0, (performance.now() - canvasMasterRecording.startedAt) / 1000);
 }
 
@@ -12601,22 +13114,30 @@ function canvasMasterRecordingParticipants(recording = canvasMasterRecording) {
 }
 
 async function canvasStartMasterRecording() {
-  if (canvasMasterRecording) return;
+  if (canvasMasterRecording || captureBusy.has("master")) return;
+  captureBusy.add("master");
+  try {
+    await startMasterCapture();
+  } finally {
+    captureBusy.delete("master");
+  }
+}
+
+async function startMasterCapture() {
   const context = canvasPlaybackContext();
   if (!context) throw new Error("Audio graph recording is not available in this browser.");
   try {
     if (context.state === "suspended") await context.resume();
     const masterBus = canvasEnsureMasterBus();
-    canvasSoundNodes().forEach((node) => canvasEnsureNodeAudio(node));
-    canvasRebuildActiveAudioGraphs();
-    const activeNodes = canvasSoundNodes().filter((node) => node.audio && !node.audio.paused).map((node) => node.id);
+    const activeNodes = canvasSoundNodes().filter(node => node.audio && !node.audio.paused && !node.audio.pending).map(node => node.id);
     // Preferred path: lossless PCM tap on the master output → dithered WAV.
     // The webm/opus MediaRecorder remains only as the no-worklet fallback,
     // because an opus master defeats the point of a quality chain.
-    const wavRecorder = masterBus?.output ? await createWavRecorder(context, masterBus.output) : null;
+    const wavRecorder = masterBus?.output ? await createWavRecorder(context, masterBus.output, "organism", canvasStopMasterRecording) : null;
     if (wavRecorder) {
       canvasMasterRecording = {
         kind: "wav",
+        audioStart: context.currentTime,
         startedAt: performance.now(),
         startedAtIso: new Date().toISOString(),
         nodeIds: new Set(activeNodes),
@@ -12642,13 +13163,10 @@ async function canvasStartMasterRecording() {
         mimeType,
       };
       canvasMasterRecorder = recorder;
-      recorder.addEventListener("dataavailable", (event) => {
-        if (event.data?.size && canvasMasterRecording) canvasMasterRecording.chunks.push(event.data);
-      });
       recorder.addEventListener("stop", () => {
         canvasCommitMasterRecording().catch((error) => finishWork("Record Error", "bad", error.message));
       });
-      recorder.start(250);
+      boundedMediaRecorder(recorder, canvasMasterRecording.chunks, canvasStopMasterRecording, sessionNotice);
     }
     canvasMasterRecordTimer = window.setInterval(canvasUpdateMasterRecordTime, 100);
     canvasSetMasterRecordingUi(true);
@@ -12684,6 +13202,17 @@ function canvasStopMasterRecording() {
 }
 
 async function canvasCommitMasterRecording() {
+  if (!canvasMasterRecording) return;
+  const recording = canvasMasterRecording;
+  captureBusy.add(recording);
+  try {
+    await finishMasterCapture();
+  } finally {
+    captureBusy.delete(recording);
+  }
+}
+
+async function finishMasterCapture() {
   const recording = canvasMasterRecording;
   if (!recording) return;
   if (canvasMasterRecordTimer) {
@@ -12692,17 +13221,19 @@ async function canvasCommitMasterRecording() {
   }
   canvasMasterRecording = null;
   canvasMasterRecorder = null;
-  const duration = Math.max(0.1, (performance.now() - recording.startedAt) / 1000);
+  let duration = Math.max(0.1, (performance.now() - recording.startedAt) / 1000);
+  let capture;
   if (canvasMasterBus?.output && canvasMasterRecordDestination) {
     try { canvasMasterBus.output.disconnect(canvasMasterRecordDestination); } catch {}
   }
   canvasMasterRecordDestination = null;
-  canvasRebuildActiveAudioGraphs();
   canvasSetMasterRecordingUi(false);
   let blob = null;
   let extension = "webm";
   if (recording.kind === "wav") {
-    const captured = await recording.wavRecorder.stop().catch(() => null);
+    const captured = await recording.wavRecorder.stop();
+    capture = captured.info;
+    duration = capture.frames / capture.sampleRate;
     if (captured?.blob?.size) {
       blob = captured.blob;
       extension = "wav";
@@ -12722,7 +13253,7 @@ async function canvasCommitMasterRecording() {
   const metadata = {
     provider: "mock",
     model: "browser-master-recorder",
-    recording_format: extension === "wav" ? "wav-pcm16" : "webm-opus",
+    recording_format: capture ? (capture.bitDepth === "float32" ? "wav-float32" : "wav-pcm" + capture.bitDepth) : "webm-opus",
     prompt: "Master output organism recording",
     negative_prompt: "",
     duration,
@@ -12732,7 +13263,7 @@ async function canvasCommitMasterRecording() {
     tags: ["organism", "master-output", "recording"],
     notes: `Master output recording with ${participants.length} participating sound module(s).`,
     source_type: "organism",
-    source: { type: "organism", participants },
+    source: { type: "organism", participants, capture },
     organism: {
       recorded_at: recording.startedAtIso,
       duration,
@@ -12755,18 +13286,10 @@ async function canvasCommitMasterRecording() {
   let result;
   try {
     result = await canvasImportAudioBlob(blob, metadata, name);
+    if (!result?.audio_files?.[0]) throw new Error("No master file returned.");
   } catch (error) {
-    // A failed import must not lose the take: hand the blob to the browser as a
-    // local download before surfacing the error.
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = name;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    throw new Error(`${error.message} The recording was saved to your downloads as ${name}.`);
+    await keepFailedCapture(blob, name, "organism");
+    throw new Error(error.message + " Check the take under Local audio.");
   }
   const metadataPath = result.metadata_files?.[0] || "";
   const audioPath = result.audio_files?.[0] || "";
@@ -12853,11 +13376,14 @@ async function canvasAddImageFile(file, { position = null, mode = "vision", node
   return node;
 }
 
+function imageGrid(node) {
+  return node.imageGrid === "fine" ? [224,72] : node.imageGrid === "fast" ? [56,18] : [112,36];
+}
+
 async function canvasSynthesizeImageSpectrogram(node) {
   if (!node?.imageDataUrl) throw new Error("Choose an image first.");
   const image = await loadImageElement(node.imageDataUrl);
-  const cols = 112;
-  const bins = 36;
+  const [cols,bins] = imageGrid(node);
   const scratch = document.createElement("canvas");
   scratch.width = cols;
   scratch.height = bins;
@@ -12870,35 +13396,15 @@ async function canvasSynthesizeImageSpectrogram(node) {
   const context = audioContextForDecode();
   const buffer = context.createBuffer(1, frameCount, sampleRate);
   const output = buffer.getChannelData(0);
-  const phases = new Float64Array(bins);
-  const freqMin = 48;
-  const freqMax = 12000;
-  const segment = Math.ceil(frameCount / cols);
-  for (let col = 0; col < cols; col += 1) {
-    const start = col * segment;
-    const end = Math.min(frameCount, start + segment);
-    for (let frame = start; frame < end; frame += 1) {
-      let sample = 0;
-      const local = (frame - start) / Math.max(1, end - start);
-      const env = Math.sin(Math.PI * local);
-      for (let bin = 0; bin < bins; bin += 1) {
-        const y = bins - bin - 1;
-        const idx = (y * cols + col) * 4;
-        const lum = (pixels[idx] + pixels[idx + 1] + pixels[idx + 2]) / 765;
-        const amp = Math.max(0, lum - 0.08) ** 1.9;
-        if (amp <= 0.002) continue;
-        const freq = freqMin * Math.pow(freqMax / freqMin, bin / Math.max(1, bins - 1));
-        phases[bin] += (2 * Math.PI * freq) / sampleRate;
-        sample += Math.sin(phases[bin]) * amp * env;
-      }
-      output[frame] = sample / 9;
-    }
-  }
-  let peak = 0;
-  for (let i = 0; i < output.length; i += 1) peak = Math.max(peak, Math.abs(output[i]));
-  if (peak > 0.001) {
-    const gain = Math.min(1, 0.82 / peak);
-    for (let i = 0; i < output.length; i += 1) output[i] *= gain;
+  const worker = new Worker(new URL("./image_synthesis_worker.js?v=20261212-g6",import.meta.url));
+  try {
+    output.set(await new Promise((resolve,reject) => {
+      worker.onmessage = event => resolve(event.data);
+      worker.onerror = () => reject(new Error("Image synthesis failed"));
+      worker.postMessage({pixels,cols,bins,sampleRate,frameCount},[pixels.buffer]);
+    }));
+  } finally {
+    worker.terminate();
   }
   return buffer;
 }
@@ -12921,7 +13427,13 @@ async function runCanvasImageToAudio(nodeId) {
   const fingerprint = canvasImageLatentFingerprint(node.imageDataUrl);
   if (node.imageMode === "spectrogram") {
     beginWork("Image Spectrogram", node.label || "image");
+    const grid = imageGrid(node);
     const buffer = await canvasSynthesizeImageSpectrogram(node);
+    if (!canvasNodes.includes(node) || canvasImageLatentFingerprint(node.imageDataUrl)!==fingerprint ||
+        grid.join()!==imageGrid(node).join() || duration!==Number(node.durationSec || 6)) {
+      finishWork("Image changed", "muted", "Discarded earlier render");
+      return;
+    }
     const blob = audioBufferToWavBlob(buffer);
     const filename = `image_spectrogram_${new Date().toISOString().replace(/[:.]/g, "-")}.wav`;
     const metadata = {
@@ -12950,7 +13462,7 @@ async function runCanvasImageToAudio(nodeId) {
         source_node_id: node.id,
         operation_params: {
           image_name: node.imageName,
-          image_mode: "spectrogram",
+          image_mode: "spectrogram", grid,
           duration,
           latent_fingerprint: fingerprint,
         },
@@ -13046,7 +13558,7 @@ function canvasLinkedSourceForContinuation(node) {
 // Anti-click envelopes around HTMLMediaElement voices: a ~12 ms ramp-in on
 // play and a ~15 ms ramp-out before pause. Media elements themselves cut the
 // waveform mid-sample on play()/pause(), which is audible as a tick.
-function canvasFadeInNode(node) {
+function canvasFadeInNode(node, when) {
   if (node?._stopTimer) {
     // A pending fade-out pause must not kill the playback we are starting.
     clearTimeout(node._stopTimer);
@@ -13058,23 +13570,20 @@ function canvasFadeInNode(node) {
     graph.gain.gain.cancelScheduledValues(graph.context.currentTime);
     graph.gain.gain.setValueAtTime(0, graph.context.currentTime);
   } catch {}
-  canvasApplyNodeAudioParams(node);
+  graph.level = null;
+  canvasApplyNodeAudioParams(node, undefined, when);
 }
 
 async function canvasPlayNodeFromStart(node, startSec = null) {
-  const audio = await canvasEnsurePlaybackAudio(node);
-  if (!audio) return;
-  if (node.audioGraph?.context?.state === "suspended") await node.audioGraph.context.resume();
+  const prepared = await preparePlayback(node);
+  if (!prepared) return;
   const range = canvasNodePlaybackRange(node);
-  audio.currentTime = canvasAudioStartTimeForRange(node, startSec ?? range.start, range.end);
-  canvasFadeInNode(node);
-  await audio.play();
-  if (canvasMasterRecording) canvasMasterRecording.nodeIds.add(node.id);
-  canvasUpdateMasterHeadroom();
-  startCanvasPlaybackFrame();
+  return startPlayback(prepared, undefined, canvasAudioStartTimeForRange(node, startSec ?? range.start, range.end));
 }
 
 function canvasStopNodeAudio(node, { immediate = false } = {}) {
+  cancelLinkedStart(node);
+  playbackRequests.delete(node);
   if (!node?.audio) return;
   if (node._stopTimer) {
     clearTimeout(node._stopTimer);
@@ -13090,19 +13599,29 @@ function canvasStopNodeAudio(node, { immediate = false } = {}) {
     } catch {}
     node._stopTimer = window.setTimeout(() => {
       node._stopTimer = null;
+      for (const unit of graph.fxUnits || []) unit.stopMicro?.();
       node.audio?.pause();
       if (node.audio) node.audio.currentTime = canvasPlaybackResetTime(node);
       canvasUpdateMasterHeadroom();
     }, 26);
     return;
   }
+  for (const unit of graph?.fxUnits || []) unit.stopMicro?.();
   node.audio.pause();
   node.audio.currentTime = canvasPlaybackResetTime(node);
   canvasUpdateMasterHeadroom();
 }
 
 async function canvasHandlePlaybackRangeEnd(node) {
-  if (!node?.audio || node.audio.paused) return;
+  if (!node?.audio || !playbackRequests.has(node)) return;
+  const next = linkedStarts.get(node);
+  linkedStarts.delete(node);
+  if (next?.scheduled && next.prepared.valid() && !next.partner.audio?.paused) {
+    canvasStopNodeAudio(node, { immediate: true });
+    if (canvasMasterRecording) canvasMasterRecording.nodeIds.add(next.partner.id);
+    void scheduleLinkedStart(next.partner);
+    return;
+  }
   const continuation = canvasLinkedContinuationForSource(node);
   if (continuation) {
     canvasStopNodeAudio(node, { immediate: true });
@@ -13115,41 +13634,18 @@ async function canvasHandlePlaybackRangeEnd(node) {
     await canvasPlayNodeFromStart(source, 0);
     return;
   }
-  const loopRegion = canvasLoopRegion(node);
-  if (node.loop && loopRegion) {
-    const bounds = canvasRegionBounds(loopRegion);
-    if (bounds) node.audio.currentTime = canvasAudioStartTimeForRange(node, bounds.start, bounds.end);
+  if (node.loop && !node.audio.output) {
+    node.audio.currentTime = canvasPlaybackResetTime(node);
+    if (node.audio.paused) await node.audio.play();
     return;
   }
-  if (node.playbackEndSec) {
-    canvasStopNodeAudio(node);
-  }
+  canvasStopNodeAudio(node, { immediate: true });
 }
 
-function canvasApplyLoopRegionsAndChains(soundNodes) {
-  (soundNodes || canvasSoundNodes()).forEach((node) => {
-    const audio = node.audio;
-    if (!audio || audio.paused) return;
-    const loopRegion = canvasLoopRegion(node);
-    const forwardTime = canvasAudioTimeToForwardTime(node, audio.currentTime);
-    const loopBounds = canvasRegionBounds(loopRegion);
-    if (node.loop && loopBounds) {
-      const outOfLoop = node.reversePlayback
-        ? forwardTime <= loopBounds.start || forwardTime > loopBounds.end
-        : forwardTime < loopBounds.start || forwardTime >= loopBounds.end;
-      if (outOfLoop) {
-        audio.currentTime = canvasAudioStartTimeForRange(node, loopBounds.start, loopBounds.end);
-        return;
-      }
-    }
-    const start = canvasNodePlaybackStart(node);
-    const end = canvasNodePlaybackEnd(node);
-    const outOfRange = node.reversePlayback ? forwardTime <= start : forwardTime >= end;
-    if (node.playbackEndSec && outOfRange) {
-      canvasHandlePlaybackRangeEnd(node);
-      return;
-    }
-  });
+function canvasCheckStreamBoundary(node) {
+  const { start, end, loop } = playbackRange(node);
+  const time = node.audio.currentTime;
+  if (time >= end || (loop && time < start)) playbackEnded(node, node.audio);
 }
 
 function updateCanvasTimeReadouts(soundNodes) {
@@ -13212,7 +13708,6 @@ let canvasHeadroomTickCounter = 0;
 function canvasPlaybackTick() {
   canvasTransportFrame = null;
   const sn = canvasSoundNodes();
-  canvasApplyLoopRegionsAndChains(sn);
   drawCanvasWaveforms({ activeOnly: true });
   updateCanvasTimeReadouts(sn);
   updateCanvasMixerMeters(sn);
@@ -13227,27 +13722,15 @@ function startCanvasPlaybackFrame() {
   if (!canvasTransportFrame) canvasTransportFrame = requestAnimationFrame(canvasPlaybackTick);
 }
 
-async function canvasPlayNode(nodeId) {
-  const node = canvasNodes.find((item) => item.id === nodeId);
-  const audio = await canvasEnsurePlaybackAudio(node);
-  if (!node || !audio) return;
-  if (node.type === "sound") canvasLastSelectedSoundNodeId = node.id;
-  const source = canvasLinkedSourceForContinuation(node);
-  if (source) canvasStopNodeAudio(source);
-  const continuation = canvasLinkedContinuationForSource(node);
-  if (continuation) canvasStopNodeAudio(continuation);
-  const range = canvasNodePlaybackRange(node);
-  const forwardTime = canvasAudioTimeToForwardTime(node, audio.currentTime);
-  const outOfRange = node.reversePlayback
-    ? forwardTime <= range.start || forwardTime > range.end
-    : forwardTime < range.start || forwardTime >= range.end;
-  if (audio.ended || outOfRange) audio.currentTime = canvasAudioStartTimeForRange(node, range.start, range.end);
-  if (node.audioGraph?.context?.state === "suspended") await node.audioGraph.context.resume();
-  canvasFadeInNode(node);
-  await audio.play();
-  if (canvasMasterRecording) canvasMasterRecording.nodeIds.add(node.id);
-  canvasUpdateMasterHeadroom();
-  startCanvasPlaybackFrame();
+async function canvasPlayNode(nodeId, offset = null) {
+  const node = canvasNodes.find(item => item.id === nodeId);
+  if (node?.type !== "sound") return;
+  canvasLastSelectedSoundNodeId = node.id;
+  for (const other of [canvasLinkedSourceForContinuation(node), canvasLinkedContinuationForSource(node)]) {
+    if (other) canvasStopNodeAudio(other);
+  }
+  const prepared = await preparePlayback(node);
+  if (prepared) await startPlayback(prepared, undefined, offset);
 }
 
 function canvasStopNode(nodeId) {
@@ -13260,6 +13743,7 @@ function canvasStopNode(nodeId) {
   if (!canvasAnyAudioPlaying() && canvasTransportFrame) {
     cancelAnimationFrame(canvasTransportFrame);
     canvasTransportFrame = null;
+    showTransport(false);
   }
   drawCanvasWaveforms();
   updateCanvasTimeReadouts();
@@ -13269,9 +13753,9 @@ function canvasToggleLoop(nodeId) {
   const node = canvasNodes.find((item) => item.id === nodeId);
   if (!node || node.type !== "sound") return;
   node.loop = !node.loop;
-  if (node.loop && !canvasGlobalLoop) canvasToggleGlobalLoop();
-  const audio = canvasEnsureNodeAudio(node);
-  if (audio) audio.loop = canvasNativeLoopFlag(node);
+  if (node.audio) node.audio.loop = canvasNativeLoopFlag(node);
+  canvasGlobalLoop = canvasSoundNodes().every(item => item.loop);
+  updateGlobalLoopButton();
   renderCanvas();
   setState(node.loop ? "Loop On" : "Loop Off", "ok", canvasLoopRegion(node) ? "Looping the green section." : node.label || node.id);
 }
@@ -13284,16 +13768,9 @@ async function canvasToggleReverse(nodeId) {
     ? canvasAudioTimeToForwardTime(node, node.audio.currentTime)
     : canvasNodePlaybackRange(node).end;
   node.reversePlayback = !node.reversePlayback;
+  playbackRequests.delete(node);
   canvasDisposeNodeAudio(node);
-  if (node.reversePlayback) await canvasPrepareReverseAudio(node);
-  if (wasPlaying) {
-    const audio = await canvasEnsurePlaybackAudio(node);
-    if (audio) {
-      audio.currentTime = canvasForwardTimeToAudioTime(node, currentForwardTime);
-      if (node.audioGraph?.context?.state === "suspended") await node.audioGraph.context.resume();
-      await audio.play();
-    }
-  }
+  if (wasPlaying) await canvasPlayNode(node.id, canvasForwardTimeToAudioTime(node, currentForwardTime));
   renderCanvas();
   canvasSaveState();
   setState(node.reversePlayback ? "Reverse On" : "Reverse Off", "ok", node.label || node.id);
@@ -13305,52 +13782,84 @@ function canvasSetPlaybackRate(nodeId, value) {
   const rate = Math.min(4, Math.max(0.25, Number(value) || 1));
   node.playbackRate = rate;
   const audio = canvasEnsureNodeAudio(node);
-  if (audio) audio.playbackRate = rate;
+  if (audio) canvasApplyNodeAudioParams(node);
   canvasSaveState();
 }
 
+function showTransport(active) {
+  canvasIsPlaying = active;
+  const button = $("canvasGlobalPlayBtn");
+  if (!button) return;
+  const shape = active ? '<rect x="5" y="4" width="14" height="16" rx="1"/>' : '<polygon points="6,4 20,12 6,20"/>';
+  button.innerHTML = '<svg class="button-icon" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true">' + shape + '</svg>';
+  button.title = active ? "Stop" : "Play";
+  button.setAttribute("aria-label", button.title + " all sound modules");
+}
+
 async function canvasGlobalPlay() {
-  const nodes = canvasSoundNodes().filter((node) => !canvasLinkedSourceForContinuation(node));
+  const nodes = canvasSoundNodes().filter(node => !canvasLinkedSourceForContinuation(node));
   if (!nodes.length) {
     setState("No Sounds", "muted", "Add or generate a sound module before using the transport.");
     return;
   }
-  const startedAt = canvasTransportSync ? 0 : null;
-  await Promise.allSettled(nodes.map(async (node) => {
-    const audio = await canvasEnsurePlaybackAudio(node);
-    if (!audio) return;
-    if (startedAt !== null) audio.currentTime = canvasPlaybackResetTime(node);
-    if (node.audioGraph?.context?.state === "suspended") await node.audioGraph.context.resume();
-    await audio.play();
-    if (canvasMasterRecording) canvasMasterRecording.nodeIds.add(node.id);
+  const id = ++transportRequest;
+  const sync = canvasTransportSync;
+  showTransport(true);
+  const context = canvasPlaybackContext();
+  if (sync) {
+    for (const node of canvasSoundNodes()) {
+      if (canvasLinkedSourceForContinuation(node)) canvasStopNodeAudio(node, { immediate: true });
+    }
+  }
+  let budget = MAX_DECODE_BYTES;
+  const loaded = await Promise.allSettled(nodes.map(node => {
+    const asset = canvasAssetById(node.assetId);
+    const duration = Number(asset?.durationSec || asset?.metadata?.duration || 30);
+    const bytes = duration * (asset?.channels || 2) * (context?.sampleRate || 48000) * 4 * (node.reversePlayback ? 2 : 1);
+    const allow = duration > 0 && duration <= STREAM_AFTER && bytes <= budget;
+    if (allow) budget -= bytes;
+    return preparePlayback(node, allow);
   }));
-  startCanvasPlaybackFrame();
-  setState(canvasTransportSync ? "Sync Playing" : "Playing", "ok", `${nodes.length} sound module(s)`);
+  if (id !== transportRequest) return;
+  const ready = loaded.flatMap(r => r.status === "fulfilled" && r.value?.valid() ? [r.value] : []);
+  const when = context ? nextFrame(context, 0.05) : undefined;
+  if (sync) transportOrigin = when ?? 0;
+  const starts = ready.map(item =>
+    startPlayback(item, when, sync ? canvasPlaybackResetTime(item.node) : null, { group: true }));
+  canvasUpdateMasterHeadroom(true);
+  const results = await Promise.allSettled(starts);
+  if (id !== transportRequest) return;
+  const started = ready.filter((item, i) => results[i].status === "fulfilled" && results[i].value);
+  const streamed = started.filter(item => !item.audio.output).length;
+  const late = started.filter(item => item.audio.output && item.audio.startTime > when + 1 / context.sampleRate).length;
+  const failed = nodes.length - started.length;
+  showTransport(started.length > 0);
+  const title = !started.length ? "Playback Failed" : failed ? "Partial Playback"
+    : sync && !streamed && !late ? "Sync Playing" : "Playing";
+  const summary = [started.length + " playing", streamed && streamed + " streaming (approximate timing)",
+    late && late + " missed their start frame", failed && failed + " unavailable"].filter(Boolean).join(" · ");
+  setState(title, failed || late ? "bad" : "ok", summary);
 }
 
 function canvasGlobalStop() {
-  canvasSoundNodes().forEach((node) => canvasStopNode(node.id));
-  if (canvasTransportFrame) {
-    cancelAnimationFrame(canvasTransportFrame);
-    canvasTransportFrame = null;
-  }
-  setState("Stopped", "ok", "All sound modules stopped.");
-  canvasIsPlaying = false;
-  const playBtn = $("canvasGlobalPlayBtn");
-  if (playBtn) { playBtn.innerHTML = '<svg class="button-icon" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><polygon points="6,4 20,12 6,20"/></svg>'; playBtn.title = "Play"; playBtn.setAttribute("aria-label", "Play all sound modules"); }
+  silencePlayback();
+  stopAllTimePadRecordings();
+  if (canvasTransportFrame) cancelAnimationFrame(canvasTransportFrame);
+  canvasTransportFrame = null;
+  showTransport(false);
+  updateCanvasPlayPauseIcons();
+  updateCanvasTimeReadouts();
+  drawCanvasWaveforms();
+  setState("Stopped", "ok", "All playback voices stopped.");
 }
 
 let canvasIsPlaying = false;
-
 function canvasTogglePlayStop() {
-  if (canvasIsPlaying) {
-    canvasGlobalStop();
-  } else {
-    canvasGlobalPlay();
-    canvasIsPlaying = true;
-    const btn = $("canvasGlobalPlayBtn");
-    if (btn) { btn.innerHTML = '<svg class="button-icon" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><rect x="5" y="4" width="14" height="16" rx="1"/></svg>'; btn.title = "Stop"; btn.setAttribute("aria-label", "Stop all sound modules"); }
-  }
+  if (canvasIsPlaying) return canvasGlobalStop();
+  canvasGlobalPlay().catch(error => {
+    showTransport(false);
+    setState("Playback Error", "bad", error.message);
+  });
 }
 
 function canvasToggleGlobalSync() {
@@ -13368,17 +13877,20 @@ function canvasToggleGlobalLoop() {
   canvasGlobalLoop = !canvasGlobalLoop;
   canvasSoundNodes().forEach((node) => {
     node.loop = canvasGlobalLoop;
-    const audio = canvasEnsureNodeAudio(node);
-    if (audio) audio.loop = canvasNativeLoopFlag(node, canvasGlobalLoop);
+    if (node.audio) node.audio.loop = canvasNativeLoopFlag(node);
   });
+  updateGlobalLoopButton();
+  renderCanvas();
+  setState(canvasGlobalLoop ? "Loop On" : "Loop Off", "ok", canvasGlobalLoop ? "All sound modules loop during playback." : "Global looping disabled.");
+}
+
+function updateGlobalLoopButton() {
   const button = $("canvasGlobalLoopBtn");
   if (button) {
     button.title = canvasGlobalLoop ? "Global loop on" : "Global loop off";
     button.setAttribute("aria-label", canvasGlobalLoop ? "Turn global loop off" : "Turn global loop on");
     button.classList.toggle("active", canvasGlobalLoop);
   }
-  renderCanvas();
-  setState(canvasGlobalLoop ? "Loop On" : "Loop Off", "ok", canvasGlobalLoop ? "All sound modules loop during playback." : "Global looping disabled.");
 }
 
 function canvasToggleChain(nodeId) {
@@ -13387,23 +13899,26 @@ function canvasToggleChain(nodeId) {
   node.linkedPlayback = !node.linkedPlayback;
   const source = canvasNodes.find((item) => item.id === node.attachedToNodeId);
   [node, source].forEach((item) => {
-    const audio = canvasEnsureNodeAudio(item);
-    if (audio) audio.loop = false;
+    cancelLinkedStart(item);
+    if (item?.audio) item.audio.loop = canvasNativeLoopFlag(item);
   });
   renderCanvas();
   setState(node.linkedPlayback ? "Playback Linked" : "Playback Unlinked", "ok", node.linkedPlayback ? "Source plays into continuation and loops as a chain." : node.label || node.id);
 }
 
 function canvasDeleteNode(nodeId) {
-  pushUndo();
   const node = canvasNodes.find((item) => item.id === nodeId);
   if (!node) return;
-  const fxTargetId = node.type === "fx" ? node.targetNodeId : null;
-  if (node.audio) {
-    canvasDisconnectAudioGraph(node.audioGraph);
-    node.audio.pause();
-    node.audio.src = "";
+  if (node.recording || node.promptRun?.active || captureBusy.has(node) || pendingAudio.size) {
+    setState("Wait for recording, generation or saving to finish", "bad");
+    return;
   }
+  if (canvasAssetById(node.assetId)?.localState === "failed" &&
+      !confirm("This take is unsaved. Delete it from memory?")) return;
+  pushUndo();
+  const fxTargetId = node.type === "fx" ? node.targetNodeId : null;
+  releaseCanvasNode(node);
+  canvasLayers.delete(layerKey(node));
   if (node.reverseObjectUrl) {
     if (!canvasNodes.some((item) => item !== node && item.reverseObjectUrl === node.reverseObjectUrl)) {
       const cachedEntry = [...canvasReverseAudioCache.entries()].find(([, url]) => url === node.reverseObjectUrl);
@@ -13413,23 +13928,6 @@ function canvasDeleteNode(nodeId) {
       URL.revokeObjectURL(node.reverseObjectUrl);
     }
     node.reverseObjectUrl = null;
-  }
-  if (node.recorder && node.recording) {
-    try { node.recorder.stop(); } catch {}
-  }
-  if (node.wavRecorder) {
-    // Deleting a module mid-take discards the capture.
-    try { node.wavRecorder.stop(); } catch {}
-    node.wavRecorder = null;
-  }
-  if (node._recSource) { try { node._recSource.disconnect(); } catch {} node._recSource = null; }
-  if (node._recAnalyser) { try { node._recAnalyser.disconnect(); } catch {} node._recAnalyser = null; }
-  if (node.type === "audio_snapshot") snapshotStopRuntime(node);
-  if (node.recordingStream) {
-    node.recordingStream.getTracks().forEach((track) => track.stop());
-  }
-  if (node.stream) {
-    node.stream.getTracks().forEach((track) => track.stop());
   }
   canvasEdges = canvasEdges.filter((edge) => edge.fromNodeId !== nodeId && edge.toNodeId !== nodeId);
   canvasCandidates = canvasCandidates.filter((candidate) => candidate.sourceNodeId !== nodeId && candidate.canvasNodeId !== nodeId);
@@ -13444,9 +13942,6 @@ function canvasDeleteNode(nodeId) {
   if (fxTargetId) {
     const target = canvasNodes.find((item) => item.id === fxTargetId);
     const remainingFx = canvasNodes.filter((item) => item.type === "fx" && item.targetNodeId === fxTargetId);
-    if (node.fxType === "pitch" && target?.type === "sound" && !remainingFx.some((item) => item.fxType === "pitch")) {
-      target.playbackRate = Math.min(4, Math.max(0.25, Number(node.params?.basePlaybackRate ?? 1) || 1));
-    }
     remainingFx.forEach((fxNode) => applyFxNodeToTarget(fxNode));
     if (target?.audio) {
       canvasEnsureNodeAudioGraph(target);
@@ -13460,7 +13955,20 @@ function canvasDeleteNode(nodeId) {
 
 async function canvasStartRecording(nodeId) {
   const node = canvasNodes.find((item) => item.id === nodeId);
-  if (!node || node.type !== "record") return;
+  if (!node || node.type !== "record" || node.recording || captureBusy.has(node)) return;
+  captureBusy.add(node);
+  try {
+    await startHardwareCapture(node);
+  } catch (error) {
+    releaseCanvasNode(node);
+    node.recording = false;
+    throw error;
+  } finally {
+    captureBusy.delete(node);
+  }
+}
+
+async function startHardwareCapture(node) {
   if (!navigator.mediaDevices?.getUserMedia) {
     throw new Error("Browser recording is not available in this environment.");
   }
@@ -13482,8 +13990,9 @@ async function canvasStartRecording(nodeId) {
   if (context) {
     if (context.state === "suspended") await context.resume().catch(() => {});
     try {
+      if (context.state !== "running") throw new Error("PCM capture context unavailable");
       micSource = context.createMediaStreamSource(stream);
-      wavRecorder = await createWavRecorder(context, micSource);
+      wavRecorder = await createWavRecorder(context, micSource, "hardware", () => canvasStopRecording(node.id));
     } catch {
       micSource = null;
       wavRecorder = null;
@@ -13503,11 +14012,11 @@ async function canvasStartRecording(nodeId) {
     }
     const recorder = new MediaRecorder(stream);
     node.recorder = recorder;
-    recorder.addEventListener("dataavailable", (event) => {
-      if (event.data?.size) node.recordedChunks.push(event.data);
+    recorder.addEventListener("stop", () => {
+      canvasReleaseRecordingAudio(node);
+      if (canvasNodes.includes(node)) canvasCommitRecording(node.id);
     });
-    recorder.addEventListener("stop", () => canvasCommitRecording(node.id));
-    recorder.start();
+    boundedMediaRecorder(recorder, node.recordedChunks, () => canvasStopRecording(node.id), sessionNotice);
   }
   renderCanvas();
   setState("Recording", "busy", node.wavRecorder ? "Capturing hardware input (lossless WAV)." : "Capturing hardware input.");
@@ -13656,14 +14165,24 @@ async function canvasStartAudioSnapshot(nodeId, seconds = null) {
     }),
     "System audio capture",
   );
+  if (!canvasNodes.includes(node) || node.recording) {
+    stream.getTracks().forEach(track => track.stop());
+    return;
+  }
   if (!stream.getAudioTracks().length) {
     stream.getTracks().forEach((track) => track.stop());
     throw new Error("No system/tab audio track was shared.");
   }
   const audioTracks = stream.getAudioTracks();
-  const audioOnlyStream = new MediaStream(audioTracks);
-  const mimeType = snapshotMimeType();
-  const recorder = new MediaRecorder(audioOnlyStream, mimeType ? { mimeType } : undefined);
+  let audioOnlyStream, recorder;
+  try {
+    audioOnlyStream = new MediaStream(audioTracks);
+    const mimeType = snapshotMimeType();
+    recorder = new MediaRecorder(audioOnlyStream, mimeType ? { mimeType } : undefined);
+  } catch (error) {
+    stream.getTracks().forEach(track => track.stop());
+    throw error;
+  }
   node.stream = stream;
   node.recordingStream = audioOnlyStream;
   node.recorder = recorder;
@@ -13678,9 +14197,19 @@ async function canvasStartAudioSnapshot(nodeId, seconds = null) {
     if (event.data?.size) node.recordedChunks.push(event.data);
   });
   recorder.addEventListener("stop", () => {
-    canvasCommitAudioSnapshot(node.id).catch((error) => finishWork("Snapshot Error", "bad", error.message));
+    captureBusy.add(node);
+    canvasCommitAudioSnapshot(node.id)
+      .catch(error => finishWork("Snapshot Error", "bad", error.message))
+      .finally(() => captureBusy.delete(node));
   });
-  recorder.start(250);
+  try {
+    recorder.start(250);
+  } catch (error) {
+    releaseCanvasNode(node);
+    node.recording = false;
+    node.recorder = null;
+    throw error;
+  }
   node.captureTimeout = setTimeout(() => canvasStopAudioSnapshot(node.id), duration * 1000);
   renderCanvas();
   setState("Snapshot Capture", "busy", "Capturing shared computer audio.");
@@ -13748,7 +14277,14 @@ async function canvasCommitAudioSnapshot(nodeId) {
     setState("Snapshot Empty", "bad", node.detail);
     return;
   }
-  const rawBuffer = await decodeAudioArrayBuffer(await blob.arrayBuffer());
+  let rawBuffer;
+  try {
+    rawBuffer = await decodeAudioArrayBuffer(await blob.arrayBuffer());
+  } catch (error) {
+    const ext = blob.type.includes("mp4") ? "m4a" : "webm";
+    await keepFailedCapture(blob, "audio_snapshot_" + Date.now() + "." + ext, "audio_snapshot");
+    throw error;
+  }
   let region = {
     startSec: Math.max(0, Number(node.trimStartSec) || 0),
     endSec: Math.min(rawBuffer.duration, Number(node.trimEndSec) || rawBuffer.duration),
@@ -13799,7 +14335,10 @@ async function canvasCommitAudioSnapshot(nodeId) {
     }),
   };
   beginWork("Register Snapshot", `${duration.toFixed(2)}s germ`);
-  const result = await canvasImportAudioBlob(wavBlob, metadata, filename);
+  const result = await canvasImportAudioBlob(wavBlob, metadata, filename).catch(async error => {
+    await keepFailedCapture(wavBlob, filename, "audio_snapshot");
+    throw error;
+  });
   const metadataPath = result.metadata_files?.[0] || "";
   const importedMetadata = metadataPath ? await loadMetadata(metadataPath) : metadata;
   const audioPath = result.audio_files?.[0] || "";
@@ -13830,7 +14369,8 @@ function canvasCommitRecording(nodeId, captured = null) {
   const blob = captured?.blob?.size
     ? captured.blob
     : new Blob(node.recordedChunks || [], { type: node.recorder?.mimeType || "audio/webm" });
-  const extension = captured?.blob?.size ? "wav" : "webm";
+  const extension = captured?.blob?.size ? "wav" :
+    blob.type.includes("mp4") ? "m4a" : blob.type.includes("ogg") ? "ogg" : "webm";
   node.stream?.getTracks().forEach((track) => track.stop());
   node.recording = false;
   node.recorder = null;
@@ -13850,13 +14390,12 @@ function canvasCommitRecording(nodeId, captured = null) {
     file,
     metadata: {
       prompt: "Hardware recording",
-      output_audio_path: objectUrl,
       created_at: new Date().toISOString(),
       sound_id: `recording:${name}`,
       parents: [],
       children: [],
       operation: "recording",
-      operation_params: { filename: name, type: file.type || "audio/webm" },
+      operation_params: { filename: name, type: file.type || "audio/webm", capture: captured?.info },
       lineage: canvasLineagePayload("recording", {
         sourceNode: node,
         extraParams: { filename: name, type: file.type || "audio/webm" },
@@ -13873,7 +14412,7 @@ function canvasCommitRecording(nodeId, captured = null) {
     parentNodeId: node.id,
     edgeType: "audio_context",
   });
-  setState("Recording Captured", "ok", name);
+  setState("Saving Recording Locally", "busy", name);
 }
 
 function canvasBuildPayload(overrides = {}) {
@@ -14066,7 +14605,9 @@ function canvasCandidateEcology(candidate) {
   const promptSimilarity = ecologyJaccard(prompt, sourcePrompt);
   const audioSimilarity = ecologyClamp(1 - mutationDistance * 0.78 + (candidate?.operation === "continue" ? 0.12 : 0));
   const seed = `${candidate?.id}:${candidate?.audioPath}:${candidate?.seed}:${prompt}`;
-  const spectralBrightness = ecologyClamp(
+  const observed = metadata.audio_excerpt;
+  const measured = observed?.evidence==="measured" && Number.isFinite(observed.centroidHz) && observed.sampleRate>0;
+  const spectralBrightness = measured ? ecologyClamp(2*observed.centroidHz/observed.sampleRate) : ecologyClamp(
     Number(params.brightness_language ?? metadata.brightness_language),
     ecologyPromptScore(prompt, ["bright", "air", "glass", "metallic", "sharp", "click", "spark"], ["dark", "muddy", "low", "warm", "muffled"], `${seed}:bright`),
   );
@@ -14082,6 +14623,9 @@ function canvasCandidateEcology(candidate) {
   const novelty = ecologyClamp((mutationDistance * 0.42) + ((1 - promptSimilarity) * 0.28) + ((1 - audioSimilarity) * 0.2) + deterministicUnit(`${seed}:novel`) * 0.1);
   const cleanest = ecologyClamp((1 - density) * 0.24 + audioSimilarity * 0.24 + promptSimilarity * 0.18 + (1 - transientStrength * 0.35) * 0.18 + (1 - mutationDistance) * 0.16);
   return {
+    evidence: { brightness:measured?"measured":"estimated", otherTraits:"estimated",
+      evaluation: candidate?.evaluation?.model_id && !candidate.evaluation.mock &&
+        ["complete","partial"].includes(candidate.evaluation.status) ? candidate.evaluation.model_id : null },
     parent: canvasCandidateParentLabel(candidate),
     mutationDistance,
     promptSimilarity,
@@ -14201,6 +14745,7 @@ async function canvasCreateCandidatesFromResult(result, context) {
       createdAt: new Date().toISOString(),
       durationSec: metadata.duration || asset.durationSec || null,
       batchIndex: index,
+      evaluation: result.candidate_scores?.find(row=>row.candidate===index),
       colonyId: context.colonyId || null,
     }));
   }
@@ -14583,7 +15128,8 @@ function timeEventModulationRoutes(node) {
     .flatMap((modulator) => (modulator.routes || []).map((route) => ({ modulator, route })))
     .filter(({ modulator, route }) => {
       if (!route?.enabled || route.targetNodeId !== node.id) return false;
-      if (COSMOAUDITION_MODULATOR_TYPES.has(modulator.modulatorType) && modulator.config?.available !== true) return false;
+      if (usesMetabolism(modulator)) return false;
+      if (COSMOAUDITION_MODULATOR_TYPES.has(modulator.modulatorType) && !observationFor(modulator)) return false;
       const target = modulationTargetForRoute(route);
       return target?.targetScope === "time_events" && CLOCKED_VALUE_MODULATOR_TYPES.has(modulator.modulatorType);
     });
@@ -14706,6 +15252,7 @@ function timeRenderPayload(node) {
     module_type: node.timeType,
     module_id: node.id,
     clock: timeStateApiClock(),
+    pitch_fallback: "builtin",
     sources,
     events,
     output_name: safeOutputName(`time_${node.timeType}_${node.label || "harvest"}`),
@@ -15104,7 +15651,7 @@ async function triggerTimePad(nodeId, padIndex, { fromKeyboard = false } = {}) {
   const node = canvasNodes.find((item) => item.id === nodeId);
   const pad = node?.pads?.[padIndex];
   const asset = pad ? canvasAssetById(pad.assetId) : null;
-  if (!node || !pad || !asset?.audioPath) {
+  if (!node || !pad || (!asset?.audioPath && !asset?.objectUrl && !asset?.storageUri)) {
     if (!fromKeyboard) setState("Empty Pad", "muted", "Assign or generate a pad sound first.");
     return;
   }
@@ -15113,31 +15660,36 @@ async function triggerTimePad(nodeId, padIndex, { fromKeyboard = false } = {}) {
   // pan, and routed through the master bus (FX-safe, limiter-safe, captured
   // by master recording). The old path spawned a raw `new Audio()` per hit
   // that bypassed all of that — and ignored the pan slider entirely.
+  const epoch = voices.epoch;
   const pool = canvasEnsureTriggerPool();
   const context = canvasPlaybackContext();
+  if (node.recording) recordTimePadEvent(node, padIndex);
   if (pool && context) {
-    if (context.state === "suspended") await context.resume().catch(() => {});
+    if (context.state === "suspended") await context.resume();
+    if (epoch !== voices.epoch) return;
     const buffer = await fetchCanvasAudioBuffer(asset);
+    if (epoch !== voices.epoch || !canvasAssets.includes(asset) ||
+        !canvasNodes.some(item => item.id === nodeId && item.pads?.[padIndex]?.assetId === asset.id)) return;
     if (buffer) {
       pool.trigger(buffer, {
         gain: Math.min(2, Math.max(0, Number(pad.volume ?? 1))),
         pan: Math.min(1, Math.max(-1, Number(pad.pan ?? 0))),
       });
       canvasUpdateMasterHeadroom();
-      if (node.recording) recordTimePadEvent(node, padIndex);
       return;
     }
   }
   // Decode failed or Web Audio unavailable: keep the sound alive the old way.
-  const audio = new Audio(outputUrl(asset.audioPath));
+  if (asset.localOnly && !asset.objectUrl) return;
+  const audio = new Audio(asset.objectUrl || outputUrl(asset.audioPath || asset.storageUri));
   audio.volume = Math.min(1, Math.max(0, Number(pad.volume ?? 1)));
-  await audio.play();
-  if (node.recording) recordTimePadEvent(node, padIndex);
+  await playTransient(audio);
 }
 
 function recordTimePadEvent(node, padIndex) {
   if (!node?.recording) return;
-  const elapsedMs = Date.now() - Number(node.recordStartMs || Date.now());
+  const clock = padClocks.get(node.id);
+  const elapsedMs = clock ? Math.max(0, (clock.now() - clock.start) * 1000) : 0;
   const rawTick = (elapsedMs / 1000 / timeClockDerived().secondsPerBeat) * timeState.ppq;
   const tick = Math.min(timeClockDerived().totalTicks - 1, timeQuantizeTick(rawTick));
   node.recordedEvents = [
@@ -15159,10 +15711,15 @@ function toggleTimePadRecording(nodeId) {
   enableTimeMode("Pad recording uses the Chamber clock.");
   node.recording = !node.recording;
   if (node.recording) {
+    const context = canvasPlaybackContext();
+    if (context?.state === "suspended") context.resume().catch(error => setState("Clock Error", "bad", error.message));
+    const now = context ? () => context.currentTime : () => performance.now() / 1000;
+    padClocks.set(node.id, { now, start: now() });
     node.recordStartMs = Date.now();
     node.recordedEvents = [];
   } else {
     node.recordStartMs = null;
+    padClocks.delete(node.id);
   }
   renderCanvas();
   setState(node.recording ? "Pad Recording" : "Pad Recorded", node.recording ? "busy" : "ok", `${(node.recordedEvents || []).length} event(s)`);
@@ -15279,6 +15836,7 @@ async function mutateSelectedSlicerSlice(nodeId) {
 }
 
 function stopAllTimePadRecordings() {
+  padClocks.clear();
   canvasNodes.forEach((node) => {
     if (node?.type === "time" && node.timeType === "trigger_pads") {
       node.recording = false;
@@ -15718,6 +16276,7 @@ async function runCanvasOperation(operation) {
     throw new Error(`Unsupported operation: ${operation}`);
   }
 
+  if (asset.localOnly && !asset.file) throw new Error("Local audio is unavailable in this browser.");
   if (asset.file) {
     const form = new FormData();
     appendPayloadToForm(form, payload);
@@ -15751,9 +16310,10 @@ function canvasAudioToolLabel(tool) {
     texture_flatten: "Texture Flatten",
     silence_cleaner: "Silence Cleaner",
     spectral_freeze: "Spectral Freeze",
+    region_hold: "Region Hold",
     onset_splitter: "Onset Splitter",
     region_quantizer: "Region Quantizer",
-    loudness_match: "Loudness Match",
+    loudness_match: "RMS Match",
     phase_mono_check: "Phase / Mono Check",
     stem_extract_prep: "Stem Extract Prep",
     metadata_embedder: "Metadata Embedder",
@@ -15861,20 +16421,14 @@ function canvasAudioToolPayload(tool, { node, asset, region = null, metadataEdit
       }));
     if (sliceRegions.length) payload.regions = sliceRegions;
   }
-  if (tool === "seam_healer") {
-    payload.crossfade_sec = 0.035;
-    payload.fade_in_sec = 0.01;
-    payload.fade_out_sec = 0.01;
-  }
-  if (tool === "loop_doctor") {
-    payload.crossfade_sec = 0.12;
-    payload.fade_in_sec = 0.015;
-    payload.fade_out_sec = 0.015;
+  if (tool === "seam_healer" || tool === "loop_doctor") {
+    payload.crossfade_sec = tool === "loop_doctor" ? 0.12 : 0.035;
+    payload.fade_in_sec = payload.fade_out_sec = 0;
   }
   if (tool === "tail_extender") {
     payload.tail_extension_sec = Math.min(12, Math.max(0.25, Number(asset.metadata?.duration || canvasNodeDuration(node)) * 0.5));
   }
-  if (tool === "spectral_freeze") {
+  if (["spectral_freeze", "region_hold"].includes(tool)) {
     payload.freeze_duration_sec = Math.min(30, Math.max(4, Number(canvasNodeViewDuration(node)) || 8));
     payload.crossfade_sec = 0.06;
   }
@@ -15912,15 +16466,16 @@ async function canvasRunTimePitchRequest(context, options = {}) {
     method: "POST",
     body: JSON.stringify({
       input_audio_path: asset.audioPath,
-      metadata_path: asset.metadataPath || metadata.metadata_path || "",
+      metadata_path: asset.metadataPath || metadata.metadata_path || null,
       output_name: options.outputName || safeOutputName(`time_pitch_${node.label || displayNameFromPath(asset.audioPath)}`),
+      engine: "auto",
       pitch_semitones: Number(options.pitchSemitones ?? 0),
       stretch_ratio: options.stretchRatio ?? null,
       target_duration_sec: options.targetDurationSec ?? null,
       quality: options.quality || "fine",
       culture_id: activeCulture.id,
       tags: ["time-pitch", ...(options.tags || [])],
-      notes: options.notes || "Rubber Band time-stretch / pitch-shift processing.",
+      notes: options.notes || "Time-stretch / pitch-shift processing.",
       lineage: canvasLineagePayload("time_pitch_process", {
         sourceNode: node,
         sourceAsset: asset,
@@ -16001,7 +16556,23 @@ async function canvasExtractRegionFromNode(node, region) {
 async function runCanvasAudioTool(tool) {
   const { node, asset } = canvasSelectedSoundContext();
   if (tool === "transient_keeper") {
-    const region = canvasEnsureRegionForType(node, "accent", "protect transient during mutation", "center");
+    const intent = "protect transient during mutation";
+    let region = canvasActiveEditableRegion(node);
+    if (region) {
+      region = canvasMarkRegion(node, region, "accent", intent);
+    } else {
+      if (Number(asset.durationSec || asset.metadata?.duration) > STREAM_AFTER) {
+        throw new Error("Select a transient region first on a streamed source.");
+      }
+      const buffer = await fetchCanvasAudioBuffer(asset);
+      if (!canvasNodes.includes(node) || canvasAssetById(node.assetId) !== asset) return;
+      if (!buffer) throw new Error("Could not decode this sound. Select a transient region manually.");
+      const start = canvasNodePlaybackStart(node), end = Math.min(buffer.duration, canvasNodePlaybackEnd(node));
+      const at = strongestAttack(buffer, start, end);
+      if (at == null || end - start < 0.04) throw new Error("No audible attack found in this range.");
+      region = canvasSetRegion(node, "accent", Math.max(start, Math.min(at - 0.015, end - 0.04)),
+        Math.min(end, at + 0.18), { regionType: "accent", intent });
+    }
     if (!region) throw new Error("Could not create a transient protection region.");
     node.protectedTransient = true;
     node.variationMutation = Math.min(0.5, Number(node.variationMutation ?? 0.5));
@@ -16079,15 +16650,15 @@ async function runCanvasAudioTool(tool) {
     return;
   }
 
-  const region = ["extract_region", "spectral_freeze"].includes(tool)
+  let region = ["extract_region", "spectral_freeze", "region_hold", "seam_healer", "loop_doctor"].includes(tool)
     ? canvasNormalizedRegion(canvasActiveEditableRegion(node) || canvasRegionForPurpose(node, "extract"))
     : null;
-  if (tool === "spectral_freeze" && !region) {
-    const freezeRegion = canvasEnsureRegionForType(node, "texture", "freeze spectral texture", "center");
+  if (["spectral_freeze", "region_hold"].includes(tool) && !region) {
+    region = canvasNormalizedRegion(canvasEnsureRegionForType(node, "texture", canvasAudioToolLabel(tool), "center"));
+    if (!region) throw new Error("Select a region at least 40 ms long.");
     canvasSaveState();
     renderCanvas();
     drawCanvasWaveforms();
-    return runCanvasAudioTool(tool);
   }
   beginWork(canvasAudioToolLabel(tool), node.label || asset.audioPath);
   const result = await canvasRunAudioToolRequest(tool, { node, asset, region });
@@ -16113,9 +16684,58 @@ async function canvasProcessSelectedTimePitch(options = {}) {
   return created;
 }
 
+let microRenderActive = false;
+async function canvasRenderMicro(id) {
+  const fx = canvasNodes.find(item => item.id === id);
+  if (!currentMicro(fx) || fx.bypassed) return;
+  const source = canvasNodes.find(item => item.id === fx.targetNodeId && item.type === "sound");
+  const asset = source && canvasAssetById(source.assetId);
+  if (!asset) throw new Error("Connect this effect to a sound before rendering.");
+  if (microRenderActive) throw new Error("Another Micro render is running.");
+  if (Number(asset.durationSec || asset.metadata?.duration) > STREAM_AFTER) {
+    throw new Error("Extract a region of up to 120 seconds before rendering.");
+  }
+  microRenderActive = true;
+  const current = () => canvasNodes.includes(fx) && canvasNodes.includes(source) &&
+    fx.targetNodeId === source.id && canvasAssetById(source.assetId) === asset;
+  try {
+    beginWork("Micro Render", fx.label);
+    const buffer = await fetchCanvasAudioBuffer(asset);
+    if (!current()) return;
+    if (!buffer) throw new Error("Could not decode this sound for Micro Render.");
+    const options = { ...liveFxParams(fx), type: fx.fxType };
+    // Live nodes have stereo outputs even with a mono input. Duplicate the
+    // channel here so spatial trajectories also survive in a local bounce.
+    const { blob, receipt } = await bounceMicro(buffer, options);
+    if (!current()) return;
+    const label = `${fx.label || FX_MODULES[fx.fxType].label} · ${source.label || "Sound"}`;
+    const file = new File([blob], safeOutputName(label) + ".wav", { type: "audio/wav" });
+    const { scope, ...result } = receipt;
+    const details = { ...result, observationInput: options.observation ?? null, scope: "single_fx_full_source" };
+    if (scope) details.microscope = { ...scope, bins: Array.from(scope.bins) };
+    const output = canvasCreateAsset({
+      file, objectUrl: URL.createObjectURL(file), origin: "micro_render", parentAssetIds: [asset.id],
+      metadata: {
+        sound_id: `micro:${crypto.randomUUID()}`, operation: "micro_render",
+        duration: receipt.frames / receipt.rate, sample_rate: receipt.rate, channels: 2,
+        created_at: new Date().toISOString(), operation_params: details,
+        lineage: canvasLineagePayload("micro_render", { sourceNode: source, sourceAsset: asset, extraParams: details }),
+      },
+    });
+    const point = canvasSnappedRightPoint(fx);
+    canvasCreateSoundNode({ asset: output, label, x: point.x + 16, y: point.y, parentNodeId: source.id });
+    canvasSaveState();
+    renderCanvas();
+    finishWork("Micro Render", "ok", "Local stereo float32 WAV · full source · one effect");
+  } finally {
+    microRenderActive = false;
+  }
+}
+
+
 async function canvasRenderPitchFx(fxNodeId) {
   const fxNode = canvasNodes.find((item) => item.id === fxNodeId);
-  if (!fxNode || fxNode.type !== "fx" || fxNode.fxType !== "pitch") return [];
+  if (!fxNode || fxNode.type !== "fx" || fxNode.fxType !== "pitch" || fxNode.bypassed) return [];
   const sourceNode = canvasNodes.find((item) => item.id === fxNode.targetNodeId);
   const asset = sourceNode ? canvasAssetById(sourceNode.assetId) : null;
   if (!sourceNode || sourceNode.type !== "sound" || !asset?.audioPath) {
@@ -16126,9 +16746,9 @@ async function canvasRenderPitchFx(fxNodeId) {
   const result = await canvasRunTimePitchRequest({ node: sourceNode, asset }, {
     pitchSemitones: semitones,
     stretchRatio: 1,
-    quality: "fine",
-    tags: ["pitch-fx", "rubberband"],
-    notes: "Rendered from Pitch FX with Rubber Band.",
+    quality: fxNode.params?.quality || "fine",
+    tags: ["pitch-fx"],
+    notes: "Rendered from Pitch FX.",
     outputName: safeOutputName(`pitch_${semitones.toFixed(2)}_${sourceNode.label || "source"}`),
   });
   const created = await canvasCreateAudioToolNodes(result, {
@@ -16154,6 +16774,8 @@ async function canvasRenderLoopDoctorFx(fxNodeId) {
     : null;
   beginWork("Loop Doctor", `${sourceNode.label || "sound"} / ${params.mode || "seam"}`);
   const result = await canvasRunAudioToolRequest("loop_doctor", { node: sourceNode, asset, region }, {
+    loop_mode: params.mode,
+    variation_strength: params.variationStrength,
     crossfade_sec: Math.min(0.5, Math.max(0.01, Number(params.crossfadeSec) || 0.12)),
     notes: `Rendered from Loop Doctor FX in ${params.mode || "seam"} mode.`,
     tags: ["canvas", "loop_doctor", "fx", params.mode || "seam"],
@@ -16189,7 +16811,7 @@ async function processClockedLooperToBars(nodeId) {
     pitchSemitones: 0,
     quality: "fine",
     tags: ["clocked-looper", "fit-bars"],
-    notes: `Fit source to ${node.targetBars} bar(s) at ${timeState.bpm} BPM with Rubber Band.`,
+    notes: `Fit source to ${node.targetBars} bar(s) at ${timeState.bpm} BPM.`,
     outputName: safeOutputName(`fit_${node.targetBars}_bars_${node.label || "clocked_loop"}`),
   });
   const created = await canvasCreateAudioToolNodes(result, {
@@ -16208,8 +16830,9 @@ async function canvasPreviewCandidate(candidateId) {
   const candidate = canvasCandidates.find((item) => item.id === candidateId);
   const asset = candidate ? canvasAssetById(candidate.assetId) : null;
   if (!candidate || !asset) return;
+  if (asset.localOnly && !asset.objectUrl) return;
   const audio = new Audio(asset.objectUrl || outputUrl(candidate.audioPath));
-  await audio.play();
+  await playTransient(audio);
 }
 
 function canvasToggleCandidateSelection(candidateId, selected) {
@@ -16591,7 +17214,7 @@ function diagnosticsText(report) {
     "",
     "audio processing:",
     `  rubberband: ${audio.rubberband_cli || "missing"}`,
-    `  time/pitch: ${audio.time_pitch_available ? "available" : "install Rubber Band"}`,
+    `  time/pitch: ${audio.time_pitch_default || "unavailable"}`,
     "",
     "huggingface:",
     `  hf cli: ${hf.hf_cli || "missing"}`,
@@ -16816,7 +17439,13 @@ function renderStrainRegistry() {
 }
 
 async function refreshStrains({ render = true } = {}) {
-  const result = await api("/strains");
+  const result = await api("/strains").catch(error => {
+    if (error.status === 409) {
+      $("strainRegistryList").innerHTML = `<div class="strain-empty">${escapeHtml(error.message)}
+        <button type="button" data-action="strain-recover">Restore previous backup</button></div>`;
+    }
+    throw error;
+  });
   strainRegistry = result.strains || [];
   if (render) renderStrainRegistry();
   updateHomeReadouts();
@@ -16994,10 +17623,13 @@ async function runLibraryRefresh(showState = true, { force = false } = {}) {
   }
   if (!response.ok) {
     const detail = result.detail || result.error || response.statusText;
-    throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    const error = new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    error.status = response.status;
+    throw error;
   }
   if (nextEtag) libraryEtag = nextEtag;
   libraryItems = result.items || [];
+  if (refreshAssetLocators()) renderCanvas();
   prunePetriState(libraryItems);
   updatePetriFilterOptions();
   renderLibrary();
@@ -17596,7 +18228,10 @@ function handleCanvasModulatorControl(event) {
     canvasNodes[canvasNodes.findIndex((item) => item.id === node.id)] = normalized;
     selectedCanvasNodeId = node.id;
     canvasSaveState();
-    if (event.type === "input" && (setting.tagName === "TEXTAREA" || setting.type === "text" || field === "gestureValue")) updateCanvasInspector();
+    if (event.type === "input" && (setting.tagName === "TEXTAREA" || setting.type === "text" || field === "gestureValue")) {
+      canvasEnsureRealtimeModulationLoop();
+      updateCanvasInspector();
+    }
     else renderCanvas();
     return true;
   }
@@ -17672,7 +18307,10 @@ function handleCanvasModulatorControl(event) {
     canvasNodes[canvasNodes.findIndex((item) => item.id === normalized.id)] = normalized;
     selectedCanvasNodeId = normalized.id;
     canvasSaveState();
-    if (event.type === "input" && routeSetting.type === "text") updateCanvasInspector();
+    if (event.type === "input" && routeSetting.type === "text") {
+      canvasEnsureRealtimeModulationLoop();
+      updateCanvasInspector();
+    }
     else renderCanvas();
     return true;
   }
@@ -17969,6 +18607,17 @@ document.addEventListener("click", async (event) => {
       toggleSnapshotFavorite(button.dataset.snapshotId);
       return;
     }
+    if (action === "local-library") return openSnapshotLibrary();
+    if (["local-download", "local-recover", "local-forget"].includes(action)) {
+      await localAudioAction(action, button.dataset.localId);
+      return;
+    }
+    if (action === "session-reload") {
+      if (!canReplaceGraph() || !confirm("Load the shared graph and discard unsynchronized edits? Save a named copy first to keep them.")) return;
+      await canvasLoadState(true);
+      closeSnapshotLibrary();
+      return;
+    }
     if (action === "session-save-as") {
       await canvasSaveSessionAs();
       return;
@@ -17987,6 +18636,13 @@ document.addEventListener("click", async (event) => {
       return;
     }
     if (action.startsWith("strain-")) {
+      if (action === "strain-recover") {
+        if (!confirm("Restore the last validated Strains backup? It may omit your latest change. The damaged file will be kept.")) return;
+        await api("/strains/recover", { method: "POST" });
+        await refreshStrains();
+        setState("Strains recovered", "ok");
+        return;
+      }
       if (action === "strain-refresh") {
         await refreshStrains({ render: true });
         setState("Strains Refreshed", "ok", `${strainRegistry.length} saved`);
@@ -18141,13 +18797,38 @@ document.addEventListener("click", async (event) => {
       if (action === "canvas-fx-mode") {
         const node = canvasNodes.find((item) => item.id === button.dataset.nodeId);
         if (node?.type === "fx") {
-          node.params = { ...(node.params || {}), mode: button.dataset.mode };
+          node.params = button.dataset.mode === "flat" && node.fxType === "filter"
+            ? { ...node.params, mode: "eq", curve: Array(5).fill(0.5) }
+            : { ...node.params, mode: button.dataset.mode };
           applyFxNodeToTarget(node);
           selectedCanvasNodeId = node.id;
           canvasSaveState();
           renderCanvas();
         }
       }
+      if (action === "canvas-fx-bypass") {
+        const fx = canvasNodes.find(item => item.id === button.dataset.nodeId && item.type === "fx");
+        if (fx) {
+          fx.bypassed = !fx.bypassed;
+          applyFxNodeToTarget(fx);
+          renderCanvas();
+        }
+      }
+      if (action === "canvas-micro-version") {
+        const fx = canvasNodes.find(item => item.id === button.dataset.nodeId && item.type === "fx");
+        if (fx && Object.hasOwn(MICRO_SPECS, fx.fxType)) {
+          pushUndo();
+          fx.microVersion = fx.microVersion === 1 ? 2 : 1;
+          if (currentMicro(fx)) fx.params = { ...microDefaults(fx.fxType), ...fx.params };
+          fx.width = Math.max(fx.width || 0, 320);
+          fx.height = currentMicro(fx) ? microHeight(fx.fxType) : 270;
+          applyFxNodeToTarget(fx);
+          canvasApplyNodeAudioParams(canvasNodes.find(s => s.id === fx.targetNodeId));
+          canvasSaveState();
+          renderCanvas();
+        }
+      }
+      if (action === "canvas-micro-render") await canvasRenderMicro(button.dataset.nodeId);
       if (action === "canvas-fx-render-pitch") {
         await canvasRenderPitchFx(button.dataset.nodeId);
       }
@@ -18531,6 +19212,7 @@ document.addEventListener("click", async (event) => {
         const node = canvasNodes.find((item) => item.id === button.dataset.nodeId);
         if (node?.type === "time" && node.timeType === "trigger_pads") {
           node.recordedEvents = [];
+          padClocks.delete(node.id);
           node.recording = false;
           node.recordStartMs = null;
           selectedCanvasNodeId = node.id;
@@ -18552,7 +19234,7 @@ document.addEventListener("click", async (event) => {
           const audio = new Audio(outputUrl(item.audio_file));
           audio.dataset.ownVolume = "1";
           audio.volume = germinatorMasterVolume();
-          await audio.play();
+          await playTransient(audio);
         }
       }
       if (action === "canvas-library-prev") {
@@ -18626,6 +19308,14 @@ document.addEventListener("click", async (event) => {
       }
       if (action === "canvas-play-node") await canvasPlayNode(button.dataset.nodeId);
       if (action === "canvas-stop-node") canvasStopNode(button.dataset.nodeId);
+      if (action === "canvas-load-waveform") {
+        const sound = canvasNodes.find(item => item.id === button.dataset.nodeId);
+        const asset = canvasAssetById(sound?.assetId);
+        if (asset && await fetchCanvasAudioBuffer(asset)) {
+          waveformRequests.add(asset);
+          renderCanvas();
+        } else setState("Waveform unavailable", "bad");
+      }
       if (action === "canvas-toggle-loop") canvasToggleLoop(button.dataset.nodeId);
       if (action === "canvas-toggle-reverse") await canvasToggleReverse(button.dataset.nodeId);
       if (action === "canvas-delete-node") canvasDeleteNode(button.dataset.nodeId);
@@ -18908,7 +19598,7 @@ document.addEventListener("click", async (event) => {
           if (card) {
             card.classList.remove("playing");
             const cv = card.querySelector(".petri-canvas");
-            if (cv && cv._audioBuf) drawMiniWaveform(cv, cv._audioBuf);
+            if (cv && cv._waveform) drawMiniWaveform(cv, cv._waveform);
           }
         } else {
           // Reset all petri play buttons and playing states
@@ -18916,7 +19606,7 @@ document.addEventListener("click", async (event) => {
           document.querySelectorAll(".petri-card.playing").forEach(c => {
             c.classList.remove("playing");
             const cv = c.querySelector(".petri-canvas");
-            if (cv && cv._audioBuf) drawMiniWaveform(cv, cv._audioBuf);
+            if (cv && cv._waveform) drawMiniWaveform(cv, cv._waveform);
           });
           document.querySelectorAll(".action-play").forEach(btn => {
             btn.innerHTML = iconSvg("play");
@@ -18934,7 +19624,7 @@ document.addEventListener("click", async (event) => {
           if (card) {
             card.classList.add("playing");
             const cv = card.querySelector(".petri-canvas");
-            if (cv && cv._audioBuf) startPetriWaveformAnim(cv, cv._audioBuf, audio);
+            if (cv && cv._waveform) startPetriWaveformAnim(cv, cv._waveform, audio);
           }
         }
       }
@@ -18949,7 +19639,7 @@ document.addEventListener("click", async (event) => {
         document.querySelectorAll(".petri-card.playing").forEach(c => {
           c.classList.remove("playing");
           const cv = c.querySelector(".petri-canvas");
-          if (cv && cv._audioBuf) drawMiniWaveform(cv, cv._audioBuf);
+          if (cv && cv._waveform) drawMiniWaveform(cv, cv._waveform);
         });
         document.querySelectorAll(".action-play").forEach(btn => {
           btn.innerHTML = iconSvg("play");
@@ -19043,6 +19733,22 @@ bind("loadLoraBtn", "click", loadLora);
 bind("setLoraBtn", "click", setLoraStrength);
 bind("refreshLibraryBtn", "click", () => refreshLibrary(true));
 bind("canvasGlobalPlayBtn", "click", canvasTogglePlayStop);
+bind("canvasPanicBtn", "click", canvasGlobalStop);
+window.addEventListener("pagehide", () => {
+  silencePlayback();
+  stopAllTimePadRecordings();
+  showTransport(false);
+});
+window.addEventListener("germ-playback-locked", () => {
+  canvasGlobalStop();
+  // Flush pending taps when the existing playback grant expires. A missing
+  // acknowledgement remains an incomplete recording.
+  canvasStopMasterRecording();
+  for (const node of canvasNodes) {
+    if (node.type === "record" && node.recording) canvasStopRecording(node.id);
+  }
+  oneBitDish?.stopCapture();
+});
 if ($("canvasGlobalSyncBtn")) $("canvasGlobalSyncBtn").addEventListener("click", canvasToggleGlobalSync);
 if ($("canvasGlobalLoopBtn")) $("canvasGlobalLoopBtn").addEventListener("click", canvasToggleGlobalLoop);
 if ($("timeModeToggle")) $("timeModeToggle").addEventListener("click", () => setTimeMode(!timeState.enabled));
@@ -19456,9 +20162,22 @@ document.addEventListener("input", (event) => {
   if (fxParam) {
     const node = canvasNodes.find((item) => item.id === fxParam.dataset.nodeId);
     if (node?.type === "fx") {
-      const value = fxParam.type === "checkbox" ? Boolean(fxParam.checked) : Number(fxParam.value);
+      const key = fxParam.dataset.param;
+      let value = fxParam.type === "checkbox" ? Boolean(fxParam.checked) :
+        ["quality", "envelope", "observationSourceId"].includes(key) ? fxParam.value : Number(fxParam.value);
+      if (key === "seed") {
+        value = Math.min(4294967295, Math.max(0, Math.round(value) || 0));
+        if (event.type === "change") fxParam.value = String(value);
+      }
+      const output = fxParam.closest("label")?.querySelector("output");
+      if (output) output.textContent = String(value);
       node.params = { ...(node.params || {}), [fxParam.dataset.param]: value };
       applyFxNodeToTarget(node);
+      if (node.fxType === "gain") {
+        const pot = fxParam.closest(".fx-pot");
+        pot.style.setProperty("--pot-angle", `${35 + value * 145}deg`);
+        pot.querySelector("span").textContent = fxGainLabel(value);
+      }
       if (node.fxType === "pitch" && fxParam.dataset.param === "semitones") {
         const readout = document.querySelector(`.canvas-node[data-node-id="${CSS.escape(node.id)}"] .fx-readout`);
         if (readout) readout.textContent = `${Number(node.params.semitones || 0).toFixed(2)} st | realtime audition`;
@@ -19806,7 +20525,7 @@ $("audioPlayer").addEventListener("pause", () => {
   document.querySelectorAll(".petri-card.playing").forEach(c => {
     c.classList.remove("playing");
     const cv = c.querySelector(".petri-canvas");
-    if (cv && cv._audioBuf) drawMiniWaveform(cv, cv._audioBuf);
+    if (cv && cv._waveform) drawMiniWaveform(cv, cv._waveform);
   });
 });
 $("audioPlayer").addEventListener("loadedmetadata", () => {
@@ -19834,7 +20553,8 @@ localStorage.removeItem("germinator-left-sidebar");
 localStorage.removeItem("germinator-right-sidebar");
 if (typeof setLeftSidebarCollapsed === "function") setLeftSidebarCollapsed(false);
 setRightSidebarCollapsed(false);
-canvasLoadState();
+$("sessionWarning").onclick = openSnapshotLibrary;
+await canvasLoadState();
 consumeAkousmaPromptHandoff();
 // Microcosmos: hand the scope/world layer a curated slice of the shared engine so germs
 // reuse the same assets, audio graph, master bus, generation, harvest, and
@@ -19846,6 +20566,7 @@ oneBitDish = initOneBitDish({
   createAsset: canvasCreateAsset,
   assetById: canvasAssetById,
   outputUrl,
+  fetchAudioBuffer: fetchCanvasAudioBuffer,
   ensureGermAudio: canvasEnsureNodeAudio,
   applyGermAudio: canvasApplyNodeAudioParams,
   disposeGermAudio: canvasDisposeNodeAudio,
@@ -19854,14 +20575,11 @@ oneBitDish = initOneBitDish({
   masterBusInput: canvasMasterBusInput,
   importAudioBlob: canvasImportAudioBlob,
   smoothSet,
-  // Lossless harvest: the dish records the master output as PCM → WAV when
-  // the worklet tap is available (null → dish falls back to MediaRecorder).
-  createMasterWavRecorder: async () => {
-    const context = canvasPlaybackContext();
-    const bus = canvasEnsureMasterBus();
-    if (!context || !bus?.output) return null;
-    return createWavRecorder(context, bus.output);
-  },
+  setWetDry,
+  createWavRecorder,
+  boundedMediaRecorder,
+  sessionNotice,
+  keepFailedCapture,
   createSoundNode: ({ asset, label, edgeType, x, y, width, parentNodeId, region, metadata }) => {
     const node = canvasCreateSoundNode({ asset, label, edgeType, x, y, width, parentNodeId, region });
     if (node && metadata) {
@@ -20029,30 +20747,6 @@ refreshAll();
 /* ===================================================================
    Petri visualization — waveform + spectrogram per card
    =================================================================== */
-async function fetchAudioBuffer(audioPath) {
-  if (!audioPath) return null;
-  if (petriAudioCache.has(audioPath)) return petriAudioCache.get(audioPath);
-  const pending = fetch(outputUrl(audioPath))
-    .then((resp) => {
-      if (!resp.ok) throw new Error(`Audio not found: ${audioPath}`);
-      return resp.arrayBuffer();
-    })
-    .then((buf) => decodeAudioArrayBuffer(buf));
-  petriAudioCache.set(audioPath, pending);
-  try {
-    const decoded = await pending;
-    petriAudioCache.delete(audioPath);
-    petriAudioCache.set(audioPath, decoded);
-    while (petriAudioCache.size > PETRI_AUDIO_CACHE_LIMIT) {
-      petriAudioCache.delete(petriAudioCache.keys().next().value);
-    }
-    return decoded;
-  } catch {
-    petriAudioCache.delete(audioPath);
-    return null;
-  }
-}
-
 function resizeMiniCanvas(canvas) {
   const rect = canvas.getBoundingClientRect();
   const pixelRatio = Math.min(2, window.devicePixelRatio || 1);
@@ -20060,8 +20754,8 @@ function resizeMiniCanvas(canvas) {
   const rawH = rect.height || canvas.clientHeight || 300;
   const isSquare = Math.abs(rawW - rawH) < 4;
   const dim = isSquare ? Math.max(rawW, rawH) : 0;
-  const width = Math.max(100, Math.floor((dim || rawW) * pixelRatio));
-  const height = Math.max(48, Math.floor((dim || rawH) * pixelRatio));
+  const width = Math.min(2048, Math.max(100, Math.floor((dim || rawW) * pixelRatio)));
+  const height = Math.min(2048, Math.max(48, Math.floor((dim || rawH) * pixelRatio)));
   if (canvas.width !== width) canvas.width = width;
   if (canvas.height !== height) canvas.height = height;
 }
@@ -20093,11 +20787,7 @@ function stopPetriWaveformAnim() {
   _petriWaveformCanvas = null;
 }
 
-// Cache the static (grey / green) waveform render per audio buffer so the
-// playback animation only does cheap drawImage + clipped overlay calls
-// instead of recomputing every column on every frame (eliminates jitter).
-const _waveformRenderCache = new WeakMap();
-
+// Keep only the compact peak envelope on a card. Pixel layers share the media LRU.
 function _renderWaveformLayer(audioBuffer, w, h, color, isDark) {
   const off = document.createElement("canvas");
   off.width = w;
@@ -20111,23 +20801,9 @@ function _renderWaveformLayer(audioBuffer, w, h, color, isDark) {
   ctx.moveTo(0, h / 2);
   ctx.lineTo(w, h / 2);
   ctx.stroke();
-  const data = audioBuffer.getChannelData(0);
-  const cols = Math.max(24, Math.min(220, Math.floor(w / 2)));
-  const step = Math.max(1, Math.floor(data.length / cols));
-  let peak = 0;
-  const points = [];
-  for (let col = 0; col < cols; col += 1) {
-    const offset = col * step;
-    let mn = 1;
-    let mx = -1;
-    for (let i = 0; i < step && offset + i < data.length; i++) {
-      const sample = data[offset + i];
-      mn = Math.min(mn, sample);
-      mx = Math.max(mx, sample);
-      peak = Math.max(peak, Math.abs(sample));
-    }
-    points.push({ min: mn === 1 ? 0 : mn, max: mx === -1 ? 0 : mx });
-  }
+  const { peaks, peak } = audioBuffer;
+  const cols = peaks.length / 2;
+  const points = Array.from({ length: cols }, (_, i) => ({ min: peaks[2 * i], max: peaks[2 * i + 1] }));
   const amp = peak > 0.001 ? Math.min(2.2, 0.82 / peak) : 1;
   const pad = h * 0.18;
   const usable = h - pad * 2;
@@ -20175,8 +20851,8 @@ function _renderWaveformLayer(audioBuffer, w, h, color, isDark) {
 }
 
 function _getWaveformLayers(audioBuffer, w, h, isDark, strokeColor) {
-  const key = `${w}x${h}x${isDark ? 1 : 0}x${strokeColor || ""}`;
-  const cached = _waveformRenderCache.get(audioBuffer);
+  const key = `${w}x${h}x${isDark ? 1 : 0}x${strokeColor || ""}x${currentAccentColor()}`;
+  const cached = miniLayers.get(layerKey(audioBuffer));
   if (cached && cached.key === key) return cached;
   const defaultColor = strokeColor || (isDark ? "rgba(160, 160, 160, 0.78)" : "rgba(88, 96, 88, 0.70)");
   const greenColor = currentAccentColor();
@@ -20185,7 +20861,7 @@ function _getWaveformLayers(audioBuffer, w, h, isDark, strokeColor) {
     base: _renderWaveformLayer(audioBuffer, w, h, defaultColor, isDark),
     progress: _renderWaveformLayer(audioBuffer, w, h, greenColor, isDark),
   };
-  _waveformRenderCache.set(audioBuffer, entry);
+  miniLayers.set(layerKey(audioBuffer), entry, w * h * 8);
   return entry;
 }
 
@@ -20221,6 +20897,14 @@ function drawMiniWaveform(canvas, audioBuffer, emptyLabel = "No audio", strokeCo
   }
 }
 
+function spectrumCanvas({ pixels, cols, bins }) {
+  const canvas = document.createElement("canvas");
+  canvas.width = cols;
+  canvas.height = bins;
+  canvas.getContext("2d").putImageData(new ImageData(pixels, cols, bins), 0, 0);
+  return canvas;
+}
+
 function drawMiniSpectrogram(canvas, audioBuffer, emptyLabel = "No audio") {
   resizeMiniCanvas(canvas);
   const ctx = canvas.getContext("2d");
@@ -20238,108 +20922,26 @@ function drawMiniSpectrogram(canvas, audioBuffer, emptyLabel = "No audio") {
     ctx.textAlign = "start";
     return;
   }
-  const data = audioBuffer.getChannelData(0);
-  const fftSize = Math.max(64, Math.min(256, 2 ** Math.floor(Math.log2(Math.max(64, data.length)))));
-  const bins = fftSize / 2;
-  const cols = Math.max(1, Math.min(220, Math.floor(w), Math.floor(data.length / Math.max(1, fftSize / 4))));
-  const hopSize = cols > 1 ? Math.max(1, Math.floor((data.length - fftSize) / (cols - 1))) : fftSize;
-  const img = ctx.createImageData(cols, bins);
-  const rowEnergy = new Float32Array(bins);
-  const re = new Float32Array(fftSize);
-  const im = new Float32Array(fftSize);
-
-  function fftFrame(offset) {
-    re.fill(0);
-    im.fill(0);
-    for (let i = 0; i < fftSize; i += 1) {
-      const sample = data[offset + i] || 0;
-      re[i] = sample * (0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (fftSize - 1)));
-    }
-    for (let i = 1, j = 0; i < fftSize; i += 1) {
-      let bit = fftSize >> 1;
-      for (; j & bit; bit >>= 1) j ^= bit;
-      j ^= bit;
-      if (i < j) {
-        const tr = re[i];
-        re[i] = re[j];
-        re[j] = tr;
-      }
-    }
-    for (let len = 2; len <= fftSize; len <<= 1) {
-      const angle = (-2 * Math.PI) / len;
-      const wLenR = Math.cos(angle);
-      const wLenI = Math.sin(angle);
-      for (let i = 0; i < fftSize; i += len) {
-        let wr = 1;
-        let wi = 0;
-        const half = len >> 1;
-        for (let j = 0; j < half; j += 1) {
-          const uR = re[i + j];
-          const uI = im[i + j];
-          const vR = re[i + j + half] * wr - im[i + j + half] * wi;
-          const vI = re[i + j + half] * wi + im[i + j + half] * wr;
-          re[i + j] = uR + vR;
-          im[i + j] = uI + vI;
-          re[i + j + half] = uR - vR;
-          im[i + j + half] = uI - vI;
-          const nextWr = wr * wLenR - wi * wLenI;
-          wi = wr * wLenI + wi * wLenR;
-          wr = nextWr;
-        }
-      }
-    }
-  }
-
-  function paintPixel(idx, value) {
-    const v = Math.pow(Math.max(0, Math.min(1, value)), 0.72);
-    if (isDark) {
-      img.data[idx] = Math.round(18 + 110 * v);
-      img.data[idx + 1] = Math.round(22 + 166 * v);
-      img.data[idx + 2] = Math.round(20 + 124 * v);
-    } else {
-      img.data[idx] = Math.round(248 - 178 * v + 34 * Math.max(0, v - 0.76));
-      img.data[idx + 1] = Math.round(248 - 86 * v);
-      img.data[idx + 2] = Math.round(244 - 164 * v);
-    }
-    img.data[idx + 3] = 255;
-  }
-
-  for (let col = 0; col < cols; col++) {
-    const offset = Math.max(0, Math.min(data.length - fftSize, col * hopSize));
-    fftFrame(offset);
-    for (let row = 0; row < bins; row += 1) {
-      const normalized = 1 - row / Math.max(1, bins - 1);
-      const bin = Math.min(bins - 1, Math.floor((bins - 1) * normalized * normalized));
-      const mag = Math.sqrt(re[bin] * re[bin] + im[bin] * im[bin]) / fftSize;
-      const energy = (20 * Math.log10(mag + 1e-7) + 84) / 58;
-      rowEnergy[row] = Math.max(rowEnergy[row], energy);
-      paintPixel((row * cols + col) * 4, energy);
-    }
-  }
-  const tmpCanvas = document.createElement("canvas");
-  tmpCanvas.width = cols;
-  tmpCanvas.height = bins;
-  tmpCanvas.getContext("2d").putImageData(img, 0, 0);
+  const { cols, cropTop, cropBottom } = audioBuffer;
+  const tmpCanvas = spectrumCanvas(audioBuffer);
   ctx.imageSmoothingEnabled = true;
-  const maxEnergy = Math.max(...rowEnergy);
-  let cropTop = 0;
-  let cropBottom = bins - 1;
-  if (maxEnergy > 0.04) {
-    const threshold = Math.max(0.035, maxEnergy * 0.16);
-    while (cropTop < cropBottom && rowEnergy[cropTop] < threshold) cropTop += 1;
-    while (cropBottom > cropTop && rowEnergy[cropBottom] < threshold) cropBottom -= 1;
-    const pad = Math.max(4, Math.round((cropBottom - cropTop + 1) * 0.22));
-    cropTop = Math.max(0, cropTop - pad);
-    cropBottom = Math.min(bins - 1, cropBottom + pad);
-  } else {
-    cropTop = Math.round(bins * 0.08);
-    cropBottom = Math.round(bins * 0.84);
-  }
   const cropHeight = Math.max(1, cropBottom - cropTop + 1);
   ctx.drawImage(tmpCanvas, 0, cropTop, cols, cropHeight, 0, 0, w, h);
 }
 
-async function drawPetriCanvas(canvas) {
+// Defer even the decode until a paint slot opens. Fast scrolling must not
+// queue hundreds of already decoded AudioBuffers behind one worker.
+const paintQueue = mediaQueue(async ({ canvas, ticket }) => {
+  if (canvas.isConnected && paintRequests.get(canvas) === ticket) await drawPetriCanvas(canvas, ticket);
+});
+
+function petriPaint(canvas) {
+  const ticket = Symbol();
+  paintRequests.set(canvas, ticket);
+  return paintQueue({ canvas, ticket });
+}
+
+async function drawPetriCanvas(canvas, ticket) {
   const mode = $("petriViz")?.value || "waveform";
   const audioPath = canvas.dataset.audio;
   if (canvas.dataset.renderedAudio === audioPath && canvas.dataset.renderedMode === mode) return;
@@ -20349,11 +20951,23 @@ async function drawPetriCanvas(canvas) {
     canvas.dataset.renderedMode = mode;
     return;
   }
+  const current = () => canvas.isConnected && canvas.dataset.audio === audioPath &&
+    paintRequests.get(canvas) === ticket && ($("petriViz")?.value || "waveform") === mode;
+  delete canvas._waveform;
+  delete canvas.dataset.renderedAudio;
   const buf = await fetchAudioBuffer(audioPath);
-  canvas._audioBuf = buf; // cache for re-drawing with different colors
-  const emptyLabel = audioPath ? "Unavailable" : "No audio";
-  if (mode === "spectrogram") drawMiniSpectrogram(canvas, buf, emptyLabel);
-  else drawMiniWaveform(canvas, buf, emptyLabel);
+  if (!current()) return;
+  resizeMiniCanvas(canvas);
+  const width = canvas.width;
+  const columns = Math.max(24, Math.min(220, Math.floor(width / 2)));
+  const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+  const result = buf && buf !== streamOnly && await waveform(buf, { columns, spectrum: mode === "spectrogram", width, isDark, mini: true }, current);
+  if (!current()) return;
+  canvas._waveform = result ? { peaks: result.peaks, peak: result.peak } : null;
+  const label = buf === streamOnly ? "Stream only" : "Unavailable";
+  if (mode === "spectrogram") drawMiniSpectrogram(canvas, result, label);
+  else drawMiniWaveform(canvas, canvas._waveform, label);
+  if (!buf) return;
   canvas.dataset.renderedAudio = audioPath;
   canvas.dataset.renderedMode = mode;
 }
@@ -20365,7 +20979,7 @@ function ensurePetriCanvasObserver() {
       for (const entry of entries) {
         if (!entry.isIntersecting) continue;
         petriCanvasObserver.unobserve(entry.target);
-        drawPetriCanvas(entry.target);
+        petriPaint(entry.target);
       }
     },
     { rootMargin: "220px 0px", threshold: 0.01 },
@@ -20387,7 +21001,7 @@ function renderPetriCanvases() {
       drawMiniWaveform(canvas, null, "Loading…");
     }
     if (observer) observer.observe(canvas);
-    else drawPetriCanvas(canvas);
+    else petriPaint(canvas);
   }
 }
 

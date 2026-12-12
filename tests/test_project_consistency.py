@@ -38,9 +38,9 @@ def test_runtime_entrypoints_share_the_canonical_germ_port() -> None:
 
 def test_akousma_dependency_matches_the_current_earworm_store_contract() -> None:
     project = _read("pyproject.toml")
-    assert '"akousma>=0.11.2"' in project
+    assert '"akousma>=0.11.3"' in project
     # Current policy APIs and object safety must survive an isolated wheel install.
-    assert 'path = "vendor/akousma-0.11.2-py3-none-any.whl"' in project
+    assert 'path = "vendor/akousma-0.11.3-py3-none-any.whl"' in project
     assert '"akouo-contract>=0.13.2"' in project
     assert 'path = "vendor/akouo_contract-0.13.2-py3-none-any.whl"' in project
     from akouo_contract.record_workflows import derivation_plan
@@ -67,7 +67,7 @@ def test_release_version_is_consistent_across_runtime_and_packaging() -> None:
     assert f'version: "{__version__}"' in _read("CITATION.cff")
     assert "date-released:" not in _read("CITATION.cff")
     assert f'MARKETING_VERSION="{__version__}"' in _read("apps/macos/script/build_and_run.sh")
-    assert 'BUNDLE_VERSION="10"' in _read("apps/macos/script/build_and_run.sh")
+    assert 'BUNDLE_VERSION="11"' in _read("apps/macos/script/build_and_run.sh")
 
 
 def test_openapi_operation_ids_are_present_and_unique() -> None:
@@ -85,3 +85,25 @@ def test_openapi_operation_ids_are_present_and_unique() -> None:
         operation_id: count for operation_id, count in Counter(operation_ids).items() if count > 1
     }
     assert duplicates == {}
+
+
+def test_vendor_verification_rejects_stale_locked_hash(tmp_path):
+    import json
+    import runpy
+    import shutil
+
+    import pytest
+
+    verify = runpy.run_path(str(PROJECT_ROOT / "scripts/verify_vendor.py"))["verify"]
+    verify(PROJECT_ROOT)
+    vendor = tmp_path / "vendor"
+    vendor.mkdir()
+    for pattern in ("*.whl", "compatibility.json", "SHA256SUMS"):
+        for path in (PROJECT_ROOT / "vendor").glob(pattern):
+            shutil.copyfile(path, vendor / path.name)
+    shutil.copyfile(PROJECT_ROOT / "pyproject.toml", tmp_path / "pyproject.toml")
+    records = json.loads(_read("vendor/compatibility.json"))["packages"]
+    digest = next(r["sha256"] for r in records if r["distribution"] == "akousma")
+    (tmp_path / "uv.lock").write_text(_read("uv.lock").replace(digest, "0" * 64))
+    with pytest.raises(ValueError, match="locked wheel filename or hash mismatch"):
+        verify(tmp_path)

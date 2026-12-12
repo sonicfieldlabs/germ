@@ -7,6 +7,7 @@ import subprocess
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -143,6 +144,8 @@ def _metadata_references_audio(
                 references.append(value)
 
     if references:
+        if any(storage.is_within(audio_path,settings.output_root/folder) for folder in ("processing","performances")) and audio_path.with_suffix(".json")==metadata_path:
+            return metadata.get("output_audio_path")==audio_path.relative_to(settings.output_root.resolve()).as_posix()
         for value in references:
             try:
                 if storage.resolve_path(value) == audio_path.resolve():
@@ -412,7 +415,7 @@ def reveal_output_file(request: RevealRequest) -> dict[str, str]:
 
 
 @router.get("/files/{file_path:path}")
-def serve_output_file(file_path: str) -> FileResponse:
+def serve_output_file(file_path: str, preview_rate: int | None = None) -> FileResponse:
     target = _resolve_output_file(file_path)
     if target.suffix.lower() not in SERVABLE_EXTENSIONS:
         raise HTTPException(status_code=404, detail=f"File not found: {file_path}")
@@ -421,12 +424,55 @@ def serve_output_file(file_path: str) -> FileResponse:
         if metadata:
             from server.memory_policy import validate_context
             validate_context(metadata.get("generation_context") or {})
+        if preview_rate is not None:
+            # A small compressed file can expand to hours of PCM. Refuse the
+            # automatic decode before sending its body. Playback keeps the
+            # original range-capable response and has no preview restriction.
+            import soundfile as sf
+
+            limit = 32 * 1024 * 1024
+            if not 8000 <= preview_rate <= 384000 or target.stat().st_size > limit:
+                raise HTTPException(413, "Stream this file without decoding a preview")
+            try:
+                info = sf.info(str(target))
+                if min(info.frames, info.samplerate, info.channels) < 1:
+                    raise ValueError
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise HTTPException(413, "Preview size cannot be verified") from exc
+            frames = (info.frames * preview_rate + info.samplerate - 1) // info.samplerate
+            if info.frames > info.samplerate * 120 or max(frames, info.frames) * info.channels * 4 > limit:
+                raise HTTPException(413, "Stream this file without decoding a preview")
     return FileResponse(target)
+
+
+_mutation_lock = RLock()
+
+
+def _require_settled(metadata: dict | None):
+    job_id = (metadata or {}).get("generation_job_id")
+    job = storage.get_job(job_id) if job_id else None
+    if job and (job.status in {"queued", "running"} or job.metrics.get("execution_state") in {
+        "admitted", "running", "cancellation_requested",
+    }):
+        raise HTTPException(409, "Wait for the generation to settle before editing its files.")
+
+
+def _require_mutable_audio(path: Path) -> None:
+    if storage.retained_group(path):
+        raise HTTPException(
+            409, "This sound belongs to a retained render. Make an independent copy to edit it."
+        )
 
 
 @router.post("/files/rename")
 def rename_output_file(request: RenameRequest) -> dict[str, str]:
+    with _mutation_lock:
+        return _rename_output_file(request)
+
+
+def _rename_output_file(request: RenameRequest) -> dict[str, str]:
     audio_path = _resolve_output_file(request.audio_path)
+    _require_mutable_audio(audio_path)
     if audio_path.suffix.lower() not in AUDIO_EXTENSIONS:
         raise HTTPException(status_code=422, detail="Audio path must point to an audio file.")
     metadata_path, metadata_data = _resolve_metadata_companion(
@@ -434,6 +480,7 @@ def rename_output_file(request: RenameRequest) -> dict[str, str]:
         request.metadata_path,
         require_explicit=False,
     )
+    _require_settled(metadata_data)
     if metadata_data is not None and _remembered_in_akousmata(metadata_data):
         raise HTTPException(
             status_code=409,
@@ -552,6 +599,9 @@ def rename_output_file(request: RenameRequest) -> dict[str, str]:
                     updated_metadata,
                     touch_library=False,
                 )
+            storage.relocate_job_output(
+                metadata_data, audio_path, metadata_path, new_audio_path, new_metadata_path
+            )
         except Exception as exc:
             rollback_errors: list[str] = []
             if sidecar_write_attempted and masa_update is not None:
@@ -602,11 +652,17 @@ def rename_output_file(request: RenameRequest) -> dict[str, str]:
 
 @router.post("/files/delete")
 def delete_output_files(request: BulkDeleteRequest) -> dict[str, str | int]:
+    with _mutation_lock:
+        return _delete_output_files(request)
+
+
+def _delete_output_files(request: BulkDeleteRequest) -> dict[str, str | int]:
     if len(request.items) > 500:
         raise HTTPException(status_code=400, detail="Too many items in one delete request (max 500).")
     resolved_items: list[tuple[Path, Path | None, Path | None]] = []
     for item in request.items:
         audio_path = _resolve_output_file(item.audio_path)
+        _require_mutable_audio(audio_path)
         if audio_path.suffix.lower() not in AUDIO_EXTENSIONS:
             raise HTTPException(status_code=422, detail="Audio path must point to an audio file.")
         metadata_path, metadata = _resolve_metadata_companion(
@@ -614,6 +670,7 @@ def delete_output_files(request: BulkDeleteRequest) -> dict[str, str | int]:
             item.metadata_path,
             require_explicit=True,
         )
+        _require_settled(metadata)
         masa_sidecar: Path | None = None
         if metadata is not None:
             if _remembered_in_akousmata(metadata):

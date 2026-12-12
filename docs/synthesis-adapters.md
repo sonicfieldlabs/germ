@@ -1,4 +1,4 @@
-# Local synthesis adapters (G7, unreleased)
+# Local synthesis adapters
 
 The `synthesis` provider uses the same `/generate`, `/jobs/submit`, cancellation,
 shutdown, metadata, library, Akousmata retention and negotiated MASA generation
@@ -20,22 +20,21 @@ a new explicit job. Forced process termination can still leave incomplete files.
 | Adapter | Declared parameters and semantics |
 | --- | --- |
 | `additive` | `frequency` 40–4,000 Hz (default 220), `gain` 0–1 (0.2), `partials` 1–32 amplitudes each 0–1 (default `[1]`). Sum normalized by at least 1; requested harmonics reaching Nyquist are refused. |
-| `physical-string` | `frequency` and `gain` as above; `decay` 0.8–0.999 (0.98). New minimal Karplus–Strong delay-string adapter, seeded noise excitation and neighboring-sample averaging. Rounded delay length means frequency is approximate. This is a digital physical model, not measured physical-source evidence. |
-| `sample` | Owned/allowlisted PCM16 WAV `input_audio_path` plus matching `source_sha256`, optional `gain`. At most 12 MiB/30 seconds, mono or stereo, 8–96 kHz. Stereo averaged to mono, linear conversion to 44.1 kHz, silence after source end, truncation at requested duration. Conversion is not a band-limited resampler and does not claim spectral preservation. |
-| `wavetable` | Existing `wavetable_id`, `table_sha256`, `position` 0–1 (0), `frequency`, `gain`. Reuses the server's existing `_sample_frame` interpolator and table loader; interpolation between adjacent frames. The browser's PeriodicWave preview remains its own playback realization. No duplicate browser synthesizer or claim of identical browser PCM. |
-| `granular` | Same WAV locator/hash limits, plus `parameters` in the existing Micro granulation grammar. Uses `build_processing_request`, the existing parameter adapter, Node host and shared `GermGranularProcessor`. Output duration must match the source; its rate and channel count are preserved. See the supported fixed-grain, synchronous, random-history subset in [processing-adapter.md](processing-adapter.md). Unsupported emission/selection/envelope variants remain refused. |
+| `physical-string` | `frequency` and `gain` as above, `decay` 0.8–0.999, `brightness` 0–1 and `pluck_position` 0.02–0.98. A fractional delay compensates for the averaging filter. Damping remains frequency dependent. |
+| `sample` | Owned or allowlisted [WAV](audio-interchange.md) with `input_audio_path` and matching `source_sha256`, optional `gain` and boolean `loop`. Up to 12 MiB and 30 seconds, mono or stereo, 8–192 kHz. The adapter preserves channels, uses band-limited conversion across clocks, and trims or zero-pads to duration. Loop repeats the converted frames and can expose a discontinuity at the join. |
+| `wavetable` | Existing `wavetable_id`, `table_sha256`, `position` 0–1, `frequency` and `gain`. The server and browser preserve partial phase, remove DC, cap at 64 harmonics strictly below Nyquist and blend adjacent frames linearly. |
+| `granular` | Same WAV locator/hash limits, plus `parameters` in the existing Micro granulation grammar. Uses `build_processing_request`, the existing parameter adapter, Node host and the same Micro v2 kernel as the dashboard. Output duration must match the source; its rate and channel count are preserved. See the supported fixed-grain, synchronous, random-history subset in [processing-adapter.md](processing-adapter.md). Unsupported emission/selection/envelope variants remain refused. |
 
-Non-granular output is mono PCM16 at 44.1 kHz, with a 6 ms attack and 45 ms
-release (overlapping on short outputs), clamped to digital full scale. Wavetable
-interpolation does not remove aliased harmonics. No adapter claims access beyond
-its sampled representation, calibrated human playback, or a new listening pass.
+String, sample and wavetable use PCM16 at 44.1 kHz with a 6 ms attack and
+45 ms release. These envelopes can overlap on short outputs. The spectral
+adapters, including additive, use those defaults and accept explicit sample rate
+and envelope settings. Filtering cannot recover harmonics already folded into
+the source recording. No adapter certifies physical playback or a listening pass.
 
-Only the adapter-specific fields in the table are accepted in `source.synthesis`;
-unknown fields are refused. Core generation request fields retain their existing
-roles; diffusion steps and CFG do not control these procedural DSP algorithms.
-The new physical-string and additive calculations fill missing server functions;
-sample decoding uses the existing format/path restrictions, and table and grain
-processing reuse the existing DSP paths.
+Only adapter-specific fields are accepted in `source.synthesis`. See the
+signal references below and [spectral generation](spectral-generation.md)
+for additional spectral controls. Diffusion steps and CFG have no effect on
+procedural synthesis.
 
 A wavetable hash is `server.processing_adapter.digest` of
 `{"metadata": table["metadata"], "frames": table["frames"]}`, where `table` comes
@@ -68,3 +67,25 @@ Validation uses actual synthetic WAV rendering, actual retained table conversion
 seeded reruns, canonical offline MASA validation, source/bounds refusal and active
 cancellation. It establishes local DSP and record behavior, not aesthetic quality,
 model listening, native-window behavior or physical-device playback.
+
+## Signal references
+
+For a two-frame scan at 44.1 kHz the numerical browser preview and Python
+bank must agree within 0.000002 full scale before quantization. The test
+also verifies the live PeriodicWave sine and cosine coefficients. A hardware
+render can differ due to Web Audio filtering, automation cadence, detune and
+note-off. The file includes its release inside the requested length.
+
+Pulse uses the cosine series of a centered pulse without DC. Additive accepts
+independent `frequencies` and matching `end_partials` for linear amplitude
+changes. Chirp accepts `trajectory` of `linear` or `log`. Band noise supports
+`uniform` or `log` frequency distribution. FM uses bounded sidebands and reports
+the upper margin to Nyquist. Parameter audification supports optional
+`smoothing_ms` from 0 to 5000, carried continuously across render chunks.
+
+Control keeps Hz, pitch confidence, BPM and twelve chroma energy fractions
+alongside the normalized routes. RMS is sample energy relative to full scale.
+The mono flag requires at least a quarter of original mean power after folding
+down. Library and candidate brightness use up to sixteen distributed windows.
+Similarity, cleanliness and loopability remain estimates. In Time, swing delays
+the offbeat by up to half the snap interval, with each grid pair ending on time.

@@ -5,7 +5,7 @@
 Install dependencies:
 
 ```bash
-uv sync --extra dev
+uv sync --locked --extra dev
 ```
 
 Run the server:

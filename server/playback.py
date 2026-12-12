@@ -56,6 +56,7 @@ def install_playback_gate(app, prefix=""):
                 and not path.endswith("/resolve")
                 and not (path.startswith("/library/audio/") and path.endswith("/authorization"))
             )
+            or (path.startswith(prefix + "/performance/") and path.endswith("/pcm"))
             or "/sources/radio/" in path
             or "/chunks/" in path
             or path.endswith(

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.10.0 (unreleased)
+
+- Chamber schedules shared starts, records in bounded parts and preserves
+  local audio across session conflicts. Keep the original browser profile
+  until local recordings have been backed up.
+- Updated effects, Micro processors, synthesis, Time rendering and instrument
+  replay. Existing unversioned Micro patches retain their legacy sound until
+  explicitly upgraded.
+- Library pages use a directory index. Waveforms and spectrograms share a
+  worker, and the dashboard limits retained media by byte size.
+- Jobs share admission and shutdown handling. Local generation, processing
+  and retained audio use stronger source and permission checks.
+- Update locked dependencies before restarting the service. See
+  [installation](docs/local_setup.md) and [compatibility](docs/dependencies.md)
+  for the optional providers.
+
 ## 0.9.0 — 2026-12-07
 
 Minor, not patch: two defaults are narrower, so a browser page that relied on

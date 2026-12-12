@@ -78,13 +78,19 @@ def descriptor(identifier):
 
 def catalog(registry):
     result = []
+    statuses = {status.id: status for status in registry.list_status()}
     for identifier in MODELS:
         entry = descriptor(identifier)
-        try:
-            provider = registry.get(entry["provider"])
-            entry.update(available=provider.is_available(), detail=provider.status_detail())
-        except ValueError:
-            entry.update(available=False, detail="Local deployment not provisioned")
+        status = statuses.get(entry["provider"])
+        ready = bool(status and status.available and entry["model"] in (status.ready_models or []))
+        ops = status.operations.get(entry["model"], []) if status else []
+        if entry["provider"] == "stable_audio_mlx" and "audio-to-audio" not in ops:
+            entry["operations"] = ["generate"]
+        entry.update(
+            available=ready,
+            detail=status.detail if status else "Local deployment not provisioned",
+            controls=status.controls.get(entry["model"], {}) if status else {},
+        )
         result.append(entry)
     return result
 
@@ -135,6 +141,8 @@ def admit(request):
             import math
 
             allowed = {"frequency": (40, 4000), "gain": (0, 1)}
+            if entry["model"] == "physical-string":
+                allowed.update(decay=(0.8, 0.999), brightness=(0, 1), pluck_position=(0.02, 0.98))
             if set(request.synthesis) - set(allowed) or any(
                 type(v) not in (int, float)
                 or not math.isfinite(v)

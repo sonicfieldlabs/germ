@@ -45,12 +45,12 @@ function checkResponsiveAssetContracts() {
   const css = read("dashboard/static/styles.css");
   assert.match(
     html,
-    /styles\.css\?v=20260730-cosmo-matter-p2/,
+    /styles\.css\?v=20261211-g1/,
     "Dashboard should request the current stylesheet cache key",
   );
   assert.match(
     html,
-    /app\.js\?v=20260731-audit-p1/,
+    /app\.js\?v=20261212-backup/,
     "Dashboard should request the current app script cache key",
   );
   const appSource = read("dashboard/static/app.js");
@@ -61,12 +61,12 @@ function checkResponsiveAssetContracts() {
   );
   assert.match(
     appSource,
-    /audio_engine\.js\?v=20260731-audit-p1/,
+    /audio_engine\.js\?v=20261212-g6/,
     "App should import the current audio engine cache key",
   );
   assert.match(
     appSource,
-    /dish\.js\?v=20260706-engine-p1/,
+    /dish\.js\?v=20261212-g6/,
     "App should import the current dish cache key",
   );
   assert.match(
@@ -180,10 +180,29 @@ async function checkAudioEngineContracts() {
   assert.equal(new TextDecoder().decode(bytes.slice(8, 12)), "WAVE");
   assert.equal(new DataView(bytes.buffer).getUint32(24, true), 48_000);
   assert.equal(bytes.length, 44 + (3 * 2 * 2));
+  for (const bitDepth of [16, 24, 32, "float32"]) {
+    const data = new Float32Array([-1, 0, 1.25]);
+    const blob = audio.encodeWavBlob([data], 48_000, { bitDepth, reverse: true, dither: false });
+    const wav = new DataView(await blob.arrayBuffer());
+    const floating = bitDepth === "float32";
+    const width = floating ? 4 : bitDepth / 8;
+    const header = floating ? 56 : 44;
+    assert.equal(wav.getUint16(20, true), floating ? 3 : 1);
+    assert.equal(wav.getUint32(4, true), wav.byteLength - 8);
+    assert.equal(wav.getUint32(header - 4, true), 3 * width);
+    assert.equal(wav.byteLength % 2, 0);
+    if (floating) assert.equal(wav.getFloat32(header, true), 1.25);
+    else assert.equal(wav.getUint8(header + width - 1), 127);
+    assert.equal(data[0], -1);
+  }
+  assert.throws(() => audio.encodeWavBlob([[1], [1, 2]], 48_000), RangeError);
+  assert.throws(() => audio.encodeWavBlob([[NaN]], 48_000), RangeError);
 
-  const source = read("dashboard/static/audio_engine.js");
-  assert.match(source, /postMessage\(\{ type: "stopped" \}\)/, "Recorder worklet should acknowledge its flush boundary");
-  assert.match(source, /\(!active && !stopping\)/, "Recorder should retain PCM arriving while stop is pending");
+  await import("./smoke_realtime.mjs");
+  await import("./smoke_effects.mjs");
+  await import("./smoke_micro.mjs");
+  execFileSync(process.execPath, [path.join(root,"scripts","smoke_instruments.mjs")], {stdio:"inherit"});
+  execFileSync(process.execPath, [path.join(root,"scripts","smoke_instrument_controls.mjs")], {stdio:"inherit"});
 }
 
 async function checkWavetableZeroGain() {
@@ -368,7 +387,7 @@ function checkCosmoauditionAndMatterContracts() {
   assert.match(cosmo, /finiteNumberOrNull/, "Cosmoaudition should distinguish unavailable values from zero");
   assert.match(
     app,
-    /COSMOAUDITION_MODULATOR_TYPES\.has\(modulator\.modulatorType\)[\s\S]*available !== true\) return/,
+    /COSMOAUDITION_MODULATOR_TYPES\.has\(modulator\.modulatorType\)[\s\S]*!observationFor\(modulator\)\) return/,
     "Unavailable observation values should not enter modulation routes",
   );
 }
@@ -412,6 +431,9 @@ async function checkStoppedResumeDoesNotSound() {
 }
 
 checkJsSyntax();
+await import("./smoke_sessions.mjs");
+await import("./smoke_media.mjs");
+await import("./smoke_canvas_view.mjs");
 checkDuplicateIds();
 checkCssVars();
 checkResponsiveAssetContracts();

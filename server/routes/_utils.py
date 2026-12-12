@@ -35,7 +35,10 @@ def preflight_deployment(request_model: BaseModel) -> None:
     repeats admission with digest verification immediately before execution.
     """
     try:
-        if getattr(request_model, "provider", None) == "ace_step":
+        from server.generation.deployment import MODELS, deployment as generation_deployment
+        if getattr(request_model, "provider", None) in MODELS:
+            generation_deployment(request_model.provider, request_model.model)
+        elif getattr(request_model, "provider", None) == "ace_step":
             from server.ace.deployment import deployment
             deployment()
         elif getattr(request_model, "provider", None) == "research":
@@ -68,6 +71,10 @@ def run_provider_method(request_model: BaseModel, mode: str, method_name: str) -
             if job and job.metrics.get("lifecycle_receipt_error"):
                 raise HTTPException(503, "Generation settled but its lifecycle receipt could not be written; inspect job " + job_id)
             if job and job.metrics.get("receipt_ready"):
+                if result.status == "done" and getattr(request_model, "post_rank", False):
+                    from server.post_rank import schedule
+                    scores = schedule(storage, request_model, future, wait=True)
+                    return result.model_copy(update={"candidate_scores": scores})
                 return result
             if time.monotonic() >= deadline:
                 raise HTTPException(503, "Generation settled but its lifecycle receipt is unconfirmed; inspect this job before retrying")
@@ -145,6 +152,7 @@ def run_provider_method_with_existing_job(
             metrics={
                 "elapsed_seconds": round(time.perf_counter() - started, 6),
                 **_admission_wait(),
+                **({"ranking": "pending"} if result.status == "done" and getattr(request_model, "post_rank", False) else {}),
             },
         )
         return result

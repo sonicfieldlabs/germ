@@ -8,7 +8,8 @@ listened to, and traced through lineage. A listening from Oída can become a
 prompt or source in GERM; a successful render can become a descendant in
 Akousmata and return to Oída for another listening.
 
-Current release: `0.9.0` (see [CHANGELOG.md](CHANGELOG.md) for release history).
+Current source candidate: `0.10.0` (unpublished).
+The latest tagged release is [0.9.0](CHANGELOG.md).
 Its generator catalogue names each model's purpose (`music`, `sfx`, or `any`),
 size, and recommended duration, so a listening loop can sound with Small Music
 after a musical ear and Small SFX otherwise.
@@ -36,7 +37,7 @@ The default mock provider exercises the dashboard, graph, jobs, metadata,
 lineage, and WAV-writing path without downloading a model:
 
 ```bash
-uv sync --extra dev
+uv sync --locked --extra dev
 ./launch_germ.command
 ```
 
@@ -100,9 +101,10 @@ promising one universal hardware minimum.
 - Realtime Chamber audio with granular and envelope-follower AudioWorklets,
   pooled trigger voices, smoothed master gain/FX updates, headroom management,
   compression, soft clipping, and WAV recording.
-- Micro/Matter modules for grains, cells, swarms, membranes, spectral tissue,
-  quanta, microscope analysis, saved matter profiles, biomes, and incubated
-  evolution.
+- [Micro v2](docs/germ_micro_architecture.md#micro-v2) with twelve live processors,
+  local stereo rendering, spectral freeze, onset slicing, grain selection,
+  evolving populations and audio-to-control routing. Saved v1 patches keep
+  their original processor until you switch versions.
 - A separate Cosmoaudition module category with cosmic, Earth, hydrosphere, biosphere,
   human-machine, relational, event, semantic, uncertainty, archive, mapping,
   and matter-processing modules.
@@ -202,8 +204,8 @@ listening, re-listening, sonic memory, and cultivation.
 | Component | Version / contract | GERM integration |
 | --- | --- | --- |
 | [OÍDA](https://github.com/sonicfieldlabs/oida) | `oida/gateway/v0.6` | Re-listen to generated sound, derive editable prompts, and retain a listening only when requested. |
-| [Earworm](https://github.com/sonicfieldlabs/earworm) | `akousma 0.11.2` (pinned) / Akousma spec 1.6 / `earworm/auditum/v2` | Preserve accountable listener types, route decisions, honest absence, disagreement, provenance, lineage, and additive revisions without treating them as equivalent. |
-| [Akousmata](https://github.com/sonicfieldlabs/akousmata) | `akousmata 0.10.3` (pinned; optional `spectral` extra) | Import remembered sound, prompt, or lineage; write successful generations back as child akousmata and retain supplied auditum blocks. |
+| [Earworm](https://github.com/sonicfieldlabs/earworm) | `akousma 0.11.3` (pinned) / Akousma spec 1.6 / `earworm/auditum/v2` | Preserve accountable listener types, route decisions, honest absence, disagreement, provenance, lineage, and additive revisions without treating them as equivalent. |
+| [Akousmata](https://github.com/sonicfieldlabs/akousmata) | `akousmata 0.10.4` (pinned; optional `spectral` extra) | Import remembered sound, prompt, or lineage; write successful generations back as child akousmata and retain supplied auditum blocks. |
 | [AKOÚŌ](https://github.com/sonicfieldlabs/akouo) | `akouo-contract 0.13.2` (pinned) / `akouo/v0.9` | Keeps embodied reports distinct from machine inference while structuring evidence permissions, apparatus, temporal passes, and covenants. |
 | [Algophony](https://github.com/sonicfieldlabs/algophony) | No version pinned | Can evaluate lineage-bearing generation batches without changing GERM's generation state. |
 | [ORAM](https://github.com/sonicfieldlabs/oram) | No version pinned | Uses the local GERM-compatible generation surface for constrained sound summoning and transformation. |
@@ -239,13 +241,13 @@ provider, models, and local configuration.
 Requirements: Python 3.11+ and `uv`.
 
 ```bash
-uv sync --extra dev
+uv sync --locked --extra dev
 ```
 
 Install a local Stable Audio provider only when needed:
 
 ```bash
-uv sync --extra python-provider
+uv sync --locked --extra python-provider
 ./scripts/install_mlx_provider.sh       # Apple Silicon route
 ```
 
@@ -295,6 +297,7 @@ The complete request and response contract is in
 | Group | Routes |
 | --- | --- |
 | Generation | `/generate`, `/audio-to-audio`, `/inpaint`, `/continue`, `/jobs/*` |
+| [Instruments and Deriva](docs/api_reference.md#instruments-and-retained-performances) | `/performance/models`, `/performance/start`, `/performance/{request_id}`, `/deriva/*` |
 | Models | `/models`, `/models/load`, `/diagnostics`, `/huggingface/status` |
 | Listening | `/listener/enhance`, `/listener/score`, `/listener/relisten` |
 | Memory | `/earworm/export`, `/import`, `/akousma/*` |
@@ -343,14 +346,14 @@ curl -X POST http://127.0.0.1:5178/generate \
 
 - This is a public alpha. Session, graph, and provider interfaces can still
   change before 1.0 even though public contracts are documented.
-- Jobs are held in memory. A server restart loses job state, while completed
-  WAV and metadata files remain on disk.
+- A bounded local journal retains job state across restarts. Interrupted jobs
+  are never replayed automatically. Check retained files before retrying.
 - A queued Python-provider job can be cancelled, but an in-process render may
   finish because the upstream API has no safe mid-render interrupt. MLX
   subprocess jobs support active cancellation.
 - Real-model access is separately licensed and may be gated. Output quality,
   latency, determinism, and hardware use vary by provider and checkpoint.
-- The native macOS shell is built locally and is unsigned by default.
+- The native macOS shell uses a local ad hoc signature. It needs a running daemon or a source checkout.
 - Physical CV output is disabled. MIDI may use browser Web MIDI or an optional
   configured local backend; otherwise the server records intent only.
 - Hosted routes are explicit opt-ins and can send prompts, source audio, or
@@ -367,12 +370,16 @@ Current limitations are listed above; contribution boundaries are in
 ## Development
 
 ```bash
-uv run pytest -q
-uv run ruff check server tests
-node --check dashboard/static/app.js
-node --check dashboard/static/dish.js
+uv run --no-sync python scripts/verify_vendor.py
+uv run --no-sync pytest -q
+uv run --no-sync ruff check server tests scripts clients
 node scripts/smoke_dashboard.mjs
+uv run --no-sync python scripts/baseline.py
 ```
+
+Run these checks after installing the development extra. See the
+[isolated baseline procedure](docs/baseline.md) for wheel verification before
+installation, testing the packaged app and interpreting the timings.
 
 ## Documentation
 
@@ -392,16 +399,16 @@ node scripts/smoke_dashboard.mjs
 
 MPL-2.0. See [LICENSE](LICENSE).
 
-Unreleased owner tooling: [bounded MASA granulation execution](docs/processing-adapter.md)
-reuses the existing granular AudioWorklet and emits validated processing receipts.
+The [MASA granulation processor](docs/processing-adapter.md)
+reuses the dashboard's Micro v2 kernel and emits validated processing receipts.
 
 ### Derivation templates
 
-The local G6/G4 integration adds retained-record variation, combination and structured
+GERM offers retained-record variation, combination and structured
 agent-report plans at `/akousma/derivation/plan`, with template discovery at
 `/akousma/derivation/templates`. Plans preserve parents and permissions and use bounded
 parameters; they do not start generation. See [derivation](docs/derivation.md) for
-mapping rules, handoff and the required local AKOÚŌ/Earworm sibling checkouts.
+mapping rules, handoff and [vendored dependencies](docs/dependencies.md).
 
 For explicit execution, `/akousma/derivation/generate` links the existing provider
 result to retained parents, output hashes and MASA Generation receipts. Optional
@@ -411,10 +418,10 @@ Queued and synchronous generation now share bounded admission, cancellation and 
 shutdown handling. Retained job receipts are available at `/jobs/{id}/receipt`.
 See [job lifecycle](docs/job-lifecycle.md) for settlement states and provider limits.
 
-Local D4 adapters and decisions: [bounded CPU synthesis](docs/synthesis-adapters.md)
-uses the existing queue/library/receipt paths; [retained subsequent-listening
+[Bounded CPU synthesis](docs/synthesis-adapters.md)
+uses the queue, Library and receipts. [Retained subsequent-listening
 decisions](docs/generation-decisions.md) use A13/E16 without automatic follow-up jobs.
 
-D5 local integration: [cosmo-and-agent-packs](docs/cosmo-and-agent-packs.md). Unreleased; no automatic publication.
+See [Cosmo generation and agent assets](docs/cosmo-and-agent-packs.md) for the local integration.
 
-Local Phase 8: [designed aperture-test sources and optional simulated rooms](docs/simulated-fields.md) use bounded oscillators and MASA descendant receipts. These are digital simulations, not measured-room evidence.
+[Designed aperture-test sources and optional simulated rooms](docs/simulated-fields.md) use bounded oscillators and MASA descendant receipts. These are digital simulations, not measured-room evidence.

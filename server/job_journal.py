@@ -147,11 +147,17 @@ class JobJournal:
 
     def save(self, job):
         body = self.encode(job)
+        metrics = job.get("metrics", {})
+        state = metrics.get("execution_state", "created")
+        if state in {"settled", "interrupted", "not_admitted"} and not metrics.get("receipt_ready"):
+            state = "receipt_pending"
+        elif state == "settled" and metrics.get("ranking") in {"pending", "queued", "running"}:
+            state = "ranking"
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             changed = db.execute(
                 "UPDATE jobs SET state=?,body=? WHERE id=?",
-                (job.get("metrics", {}).get("execution_state", "created"), body, job["job_id"]),
+                (state, body, job["job_id"]),
             ).rowcount
             if changed != 1:
                 raise ValueError("Job state has no durable admission")
@@ -169,35 +175,89 @@ class JobJournal:
             row = db.execute("SELECT body FROM jobs WHERE id=?", (identifier,)).fetchone()
         return json.loads(row[0]) if row else None
 
-    def reconcile(self, timestamp):
+    def relocated_outputs(self, identifiers):
+        """Read only the current locators for jobs referenced in a saved graph."""
+        locations = {}
+        ids = list(identifiers)
+        if ids:
+            with self.connection() as db:
+                for start in range(0, len(ids), 400):
+                    batch = ids[start : start + 400]
+                    slots = ",".join("?" for _ in batch)
+                    rows = db.execute(
+                        f"SELECT id,json_extract(body,'$.relocated_outputs') FROM jobs WHERE id IN ({slots})",
+                        batch,
+                    )
+                    locations.update((key, json.loads(value)) for key, value in rows if value)
+        return locations
+
+    def capacity(self):
+        with self.connection() as db:
+            rows = db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+        size = self.path.stat().st_size
+        return {
+            "rows": rows,
+            "max_rows": MAX_ROWS,
+            "bytes": size,
+            "max_bytes": MAX_DATABASE_BYTES,
+            "near_capacity": rows >= MAX_ROWS * 0.9 or size >= MAX_DATABASE_BYTES * 0.9,
+        }
+
+    def reconcile(self, timestamp, recover_pair=None):
         recovered = []
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
-                "SELECT id,body,state FROM jobs WHERE state IN ('created','admitted','running','cancellation_requested') LIMIT ?",
+                "SELECT id,body,state FROM jobs WHERE state IN ('created','admitted','running','cancellation_requested','receipt_pending','ranking') LIMIT ?",
                 (MAX_ROWS + 1,),
             ).fetchall()
             if len(rows) > MAX_ROWS:
                 raise ValueError("Job recovery capacity exceeded")
             for identifier, body, state in rows:
                 job = json.loads(body)
-                if job["status"] not in {"done", "error", "cancelled"}:
+                if job.get("metrics", {}).get("ranking") in {"pending", "queued", "running"}:
+                    job["metrics"]["ranking"] = "interrupted"
+                if recover_pair:
+                    recover_pair(job)
+                # A provider result may precede the runner's final callback.
+                # A cancellation request alone says nothing about settlement.
+                if state == "receipt_pending" and (
+                    job.get("metrics", {}).get("recovery_state")
+                    or job.get("metrics", {}).get("execution_state") == "not_admitted"
+                ):
+                    recovered.append(job)
+                    continue
+                terminal = job["status"] in {"done", "error"} or (
+                    job["status"] == "cancelled"
+                    and (
+                        state != "cancellation_requested"
+                        or job["metrics"].get("provider_result_recorded")
+                    )
+                )
+                dispatched = (
+                    state in {"running", "cancellation_requested"} or job["status"] == "running"
+                )
+                if not terminal and job["status"] != "cancelled":
                     job.update(
                         status="error",
                         error="Owner process interrupted; execution outcome unknown; work was not replayed",
                     )
+                if terminal:
+                    recovery_state = "result_committed"
+                else:
+                    recovery_state = (
+                        "execution_unknown" if dispatched else "interrupted_before_dispatch"
+                    )
                 job["updated_at"] = timestamp
                 job["metrics"] = {
                     **job.get("metrics", {}),
-                    "execution_state": "interrupted",
-                    "recovery_state": "execution_unknown"
-                    if state in {"running", "cancellation_requested"}
-                    else "interrupted_before_dispatch",
+                    "execution_state": "settled" if terminal else "interrupted",
+                    "recovery_state": recovery_state,
                     "automatic_replay": False,
                     "receipt_ready": False,
                 }
                 db.execute(
-                    "UPDATE jobs SET state='interrupted',body=? WHERE id=?",
+                    "UPDATE jobs SET state='receipt_pending',body=? WHERE id=?",
                     (self.encode(job), identifier),
                 )
                 recovered.append(job)

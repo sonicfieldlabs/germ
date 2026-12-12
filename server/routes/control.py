@@ -16,8 +16,11 @@ from threading import Lock
 from typing import Any
 from uuid import uuid4
 
+import numpy as np
+from server.measurements import cached, levels, pitch, tonal_features
 from fastapi import APIRouter, HTTPException
 
+from server.audio_format import AudioBuffer, read_wav
 from server.identity import LEGACY_ENGINE_NAME, PRODUCT_NAME, SOUND_MATTER_CONCEPT
 from server.registry import control_registry, settings, storage, strain_registry
 from server.schemas import (
@@ -47,7 +50,6 @@ from server.schemas import (
     validate_json_compatible,
 )
 from server.storage import safe_stem, utc_now_iso
-
 
 router = APIRouter(prefix="/control", tags=["control"])
 
@@ -816,47 +818,8 @@ def _resolve_output_wav(path: str) -> Path:
     return target
 
 
-def _read_pcm16_wav(path: Path) -> tuple[array.array, int, int, int]:
-    try:
-        file_size = path.stat().st_size
-    except OSError as exc:
-        raise HTTPException(status_code=422, detail=f"Cannot inspect WAV file: {exc}") from exc
-    if file_size > settings.max_upload_bytes:
-        raise HTTPException(status_code=413, detail="WAV file exceeds the configured size limit")
-    try:
-        with wave.open(str(path), "rb") as wav:
-            if wav.getcomptype() != "NONE":
-                raise HTTPException(status_code=422, detail="Compressed WAV files are not supported.")
-            channels = wav.getnchannels()
-            sample_width = wav.getsampwidth()
-            sample_rate = wav.getframerate()
-            frame_count = wav.getnframes()
-            raw = wav.readframes(frame_count)
-    except (EOFError, wave.Error) as exc:
-        raise HTTPException(status_code=422, detail=f"Invalid WAV file: {exc}") from exc
-    if sample_width != 2:
-        raise HTTPException(status_code=422, detail="Control analysis requires 16-bit PCM WAV audio.")
-    if channels not in {1, 2}:
-        raise HTTPException(status_code=422, detail="Control analysis supports mono or stereo WAV audio.")
-    if sample_rate <= 0 or frame_count <= 0:
-        raise HTTPException(status_code=422, detail="Control analysis requires non-empty WAV audio.")
-    if frame_count > sample_rate * 380:
-        raise HTTPException(status_code=422, detail="Control analysis supports at most 380 seconds.")
-    expected_bytes = frame_count * channels * sample_width
-    if len(raw) != expected_bytes:
-        raise HTTPException(status_code=422, detail="WAV sample data is truncated.")
-    samples = array.array("h")
-    samples.frombytes(raw)
-    if sys.byteorder != "little":
-        samples.byteswap()
-    return samples, channels, sample_rate, frame_count
-
-
-def _frame_value(samples: array.array, channels: int, frame: int) -> float:
-    index = frame * channels
-    if channels == 1:
-        return samples[index] / 32768.0
-    return ((samples[index] + samples[index + 1]) * 0.5) / 32768.0
+def _read_analysis_wav(path: Path) -> AudioBuffer:
+    return read_wav(path, max_bytes=settings.max_upload_bytes, max_channels=2)
 
 
 def _smooth_values(values: list[float], smooth: float) -> list[float]:
@@ -876,28 +839,6 @@ def _normalize_values(values: list[float]) -> list[float]:
     if peak <= 0:
         return values
     return [max(0.0, min(1.0, value / peak)) for value in values]
-
-
-def _estimated_pitch_hz(samples: array.array, channels: int, start: int, end: int, sample_rate: int) -> float:
-    previous = _frame_value(samples, channels, start)
-    crossings = 0
-    for frame in range(start + 1, end):
-        value = _frame_value(samples, channels, frame)
-        if (previous <= 0 < value) or (previous >= 0 > value):
-            crossings += 1
-        previous = value
-    duration = max(1e-9, (end - start) / sample_rate)
-    frequency = crossings / (2.0 * duration)
-    if frequency < 20.0 or frequency > 5000.0:
-        return 0.0
-    return frequency
-
-
-def _chroma_unit(frequency: float) -> float:
-    if frequency <= 0:
-        return 0.0
-    midi = round(69 + 12 * math.log2(frequency / 440.0))
-    return (midi % 12) / 11.0
 
 
 def _decimate_points(
@@ -935,7 +876,7 @@ def _feature_summary(
 
 def _analyze_features(
     *,
-    samples: array.array,
+    samples: np.ndarray,
     channels: int,
     sample_rate: int,
     frame_count: int,
@@ -949,41 +890,33 @@ def _analyze_features(
     raw_values: dict[str, list[float]] = {feature: [] for feature in request.features}
     transient_values: list[float] = []
     times: list[float] = []
+    details = []
+    tempo_unit = 0.0
     previous_rms = 0.0
     frame = 0
     while frame < frame_count:
         end = min(frame_count, frame + window_frames)
-        count = max(1, end - frame)
-        peak = 0.0
-        total = 0.0
-        square_total = 0.0
-        diff_total = 0.0
-        previous_value = _frame_value(samples, channels, frame)
-        for item_frame in range(frame, end):
-            value = _frame_value(samples, channels, item_frame)
-            absolute = abs(value)
-            peak = max(peak, absolute)
-            total += absolute
-            square_total += value * value
-            diff_total += abs(value - previous_value)
-            previous_value = value
-        rms = math.sqrt(square_total / count)
+        window = samples[frame:end]
+        absolute = np.abs(window)
+        peak = float(absolute.max())
+        rms = math.sqrt(np.mean(window * window))
         envelope = peak
         transient = max(0.0, rms - previous_rms)
         previous_rms = rms
-        spectral_proxy = min(1.0, diff_total / max(total, 1e-9))
-        pitch_hz = (
-            _estimated_pitch_hz(samples, channels, frame, end, sample_rate)
-            if "pitch" in request.features or "chroma" in request.features
-            else 0.0
-        )
+        centroid, chroma = tonal_features(window,sample_rate) if set(request.features).intersection(
+            {"chroma","timbre","spectral_centroid"}) else (0.,[0.]*12)
+        spectral_proxy = centroid / (sample_rate/2)
+        pitch_hz, confidence = pitch(window,sample_rate) if "pitch" in request.features else (0.,0.)
+        details.append({"pitch":{"hz":pitch_hz,"confidence":confidence},
+                        "spectral_centroid":{"hz":centroid},"chroma":{"bins":chroma},
+                        "rms":{"amplitude":rms},"envelope":{"amplitude":peak}})
         feature_values = {
             "envelope": envelope,
             "rms": rms,
             "transient": transient,
             "spectral_centroid": spectral_proxy,
             "pitch": min(1.0, pitch_hz / 2000.0),
-            "chroma": _chroma_unit(pitch_hz),
+            "chroma": float(np.argmax(chroma))/11,
             "onset_density": 0.0,
             "tempo": 0.0,
             "timbre": min(1.0, (spectral_proxy * 0.7) + (rms * 0.3)),
@@ -996,8 +929,11 @@ def _analyze_features(
 
     if "onset_density" in request.features or "tempo" in request.features:
         transient_peak = max(transient_values, default=0.0)
-        threshold = transient_peak * 0.45 if transient_peak > 0 else 1.0
-        onset_flags = [1 if value >= threshold and value > 0 else 0 for value in transient_values]
+        onset_flags = []
+        for i,value in enumerate(transient_values):
+            local=transient_values[max(0,i-8):i+9]
+            threshold=max(1e-6,.05*transient_peak,2.5*float(np.median(local)))
+            onset_flags.append(int(value>=threshold and value==max(transient_values[max(0,i-1):i+2])))
         if "onset_density" in request.features:
             radius = 4
             density_values = []
@@ -1014,7 +950,7 @@ def _analyze_features(
                 if 0.05 <= right - left <= 4.0
             ]
             if intervals:
-                mean_interval = sum(intervals) / len(intervals)
+                mean_interval = float(np.median(intervals))
                 bpm = max(20.0, min(300.0, 60.0 / mean_interval))
                 tempo_unit = bpm / 300.0
             else:
@@ -1025,10 +961,11 @@ def _analyze_features(
     summaries: list[ControlFeatureSummary] = []
     for feature in request.features:
         values = _smooth_values(raw_values[feature], request.smooth)
-        if request.normalize:
+        if request.normalize and feature not in {"tempo","pitch","chroma","spectral_centroid"}:
             values = _normalize_values(values)
         points = [
-            {"t": round(times[index], 6), "value": round(max(0.0, min(1.0, value)), 6)}
+            {"t": round(times[index], 6), "value": round(max(0.0, min(1.0, value)), 6),
+             **({"bpm":tempo_unit*300} if feature=="tempo" else details[index].get(feature,{}))}
             for index, value in enumerate(values)
         ]
         points = _decimate_points(points, max_points)
@@ -1096,7 +1033,9 @@ def _route_suggestions(features: list[ControlFeatureSummary]) -> list[dict[str, 
 @router.post("/analyze-audio", response_model=ControlAnalysisResult)
 def analyze_audio(request: ControlAudioAnalysisRequest) -> ControlAnalysisResult:
     source_path = _resolve_output_wav(request.input_audio_path)
-    samples, channels, sample_rate, frame_count = _read_pcm16_wav(source_path)
+    audio = _read_analysis_wav(source_path)
+    samples, channels = audio.frames, audio.channels
+    sample_rate, frame_count = audio.sample_rate, audio.frame_count
     duration = frame_count / float(sample_rate)
     features, summaries = _analyze_features(
         samples=samples,
@@ -1118,6 +1057,7 @@ def analyze_audio(request: ControlAudioAnalysisRequest) -> ControlAnalysisResult
         "type": "control_analysis",
         "id": analysis_id,
         "created_at": utc_now_iso(),
+        "audio_io": {"source": audio.source.manifest()},
         "input_audio_path": storage.relative_path(source_path),
         "metadata_path": request.metadata_path,
         "source_id": request.source_id,
@@ -1127,6 +1067,7 @@ def analyze_audio(request: ControlAudioAnalysisRequest) -> ControlAnalysisResult
         "hop_ms": request.hop_ms,
         "smooth": request.smooth,
         "normalize": request.normalize,
+        "levels": cached((audio.source.sha256,"levels"),lambda: levels(samples)),
         "features": features,
         "summaries": [summary.model_dump(mode="json") for summary in summaries],
         "route_suggestions": suggestions,

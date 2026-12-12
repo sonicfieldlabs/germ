@@ -103,6 +103,7 @@ class StabilityAPIProvider(AudioGenerationProvider):
             mode,
             request.model_dump(exclude={"job_id"}),
         )
+        request = request.model_copy(update={"job_id": job_id})
         try:
             self._validate_request(request, mode)
         except (ValueError, FileNotFoundError, PermissionError) as exc:
@@ -168,6 +169,7 @@ class StabilityAPIProvider(AudioGenerationProvider):
                         extra={
                             "batch_index": index,
                             "api_generation_id": generation_id,
+                            "api_reported_seed": actual_seed,
                             "api_model": self.api_model,
                             "api_credit_estimate": self.credit_cost_per_request,
                             "api_ignored_controls": self._ignored_controls(request),
@@ -228,6 +230,7 @@ class StabilityAPIProvider(AudioGenerationProvider):
         intermediates: list[Path] = []
         generation_ids: list[str] = []
         range_seeds: list[int] = []
+        reported_seeds = []
         first_seed: int | None = None
         timeout = httpx.Timeout(self.settings.provider_timeout_seconds, connect=30.0)
 
@@ -251,6 +254,7 @@ class StabilityAPIProvider(AudioGenerationProvider):
                     if first_seed is None:
                         first_seed = recorded_seed
                     range_seeds.append(recorded_seed)
+                    reported_seeds.append(actual_seed)
                     generation_ids.append(generation_id)
                     is_last = index == len(request.inpaint_ranges) - 1
                     target = (
@@ -295,6 +299,7 @@ class StabilityAPIProvider(AudioGenerationProvider):
                     "multi_range_strategy": "sequential_stability_api_inpaint",
                     "api_generation_ids": generation_ids,
                     "range_seeds": range_seeds,
+                    "api_reported_seeds": reported_seeds,
                     "api_model": self.api_model,
                     "api_credit_estimate": self.credit_cost_per_request * len(generation_ids),
                     "api_ignored_controls": self._ignored_controls(request),
@@ -302,7 +307,7 @@ class StabilityAPIProvider(AudioGenerationProvider):
                 },
             )
         except (OSError, TypeError, ValueError) as exc:
-            audio_path.unlink(missing_ok=True)
+            self.storage.discard_uncommitted([(audio_path, metadata_path)])
             return self._failure_result(
                 request=request,
                 mode=mode,
@@ -342,6 +347,8 @@ class StabilityAPIProvider(AudioGenerationProvider):
     ) -> tuple[bytes, str, int | None]:
         if self.is_job_cancelled(job_id):
             raise StabilityAPICancelled("Stable Audio 3 API submission cancelled.")
+        started = time.monotonic()
+        self.storage.update_job(job_id, metrics={"remote_phase": "submitting", "remote_cancel_confirmed": False})
         endpoint, data, input_path = self._request_parts(request, seed)
         fields = {key: (None, value) for key, value in data.items()}
         if input_path is None:
@@ -362,6 +369,8 @@ class StabilityAPIProvider(AudioGenerationProvider):
         if not re.fullmatch(r"[A-Za-z0-9._-]{1,256}", generation_id):
             raise StabilityAPIError("Stability API returned an invalid generation id")
         deadline = time.monotonic() + self.settings.provider_timeout_seconds
+        submitted = time.monotonic()
+        self.storage.update_job(job_id, metrics={"remote_phase": "polling", "submission_s": submitted - started})
         result_url = f"{self.settings.stability_api_url}/v2beta/audio/results/{generation_id}"
         while True:
             if self.is_job_cancelled(job_id):
@@ -373,6 +382,7 @@ class StabilityAPIProvider(AudioGenerationProvider):
                 if not result.content:
                     raise StabilityAPIError("Stability API returned an empty audio result")
                 actual_seed = self._header_seed(result.headers.get("seed"))
+                self.storage.update_job(job_id, metrics={"remote_phase": "received", "poll_s": time.monotonic() - submitted})
                 return result.content, generation_id, actual_seed
             if result.status_code != 202:
                 raise StabilityAPIError(self._response_error(result, "result polling"))
@@ -489,6 +499,11 @@ class StabilityAPIProvider(AudioGenerationProvider):
         extra: dict[str, Any] | None = None,
     ) -> GenerationResult:
         audio_path, metadata_path = paths
+        self.storage.discard_uncommitted([paths])
+        if metadata_path.exists():
+            audio_path, metadata_path = self.storage.reserve_paths(
+                request=request, mode=mode, job_id=job_id
+            )[0]
         status = "cancelled" if cancelled else "error"
         self.storage.write_metadata(
             metadata_path=metadata_path,

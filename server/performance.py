@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from math import ceil
 from collections import deque
 from threading import Lock
 from typing import Any
@@ -29,11 +30,13 @@ class PerformanceMonitor:
                 {
                     "count": 0,
                     "total_ms": 0.0,
+                    "times": [],
                     "max_ms": 0.0,
                     "errors": 0,
                 },
             )
             bucket["count"] += 1
+            bucket["times"].append(event["duration_ms"])
             bucket["total_ms"] += event["duration_ms"]
             bucket["max_ms"] = max(bucket["max_ms"], event["duration_ms"])
             if event["status_code"] >= 500:
@@ -42,12 +45,15 @@ class PerformanceMonitor:
         summary = []
         for route, bucket in sorted(by_path.items()):
             count = bucket["count"]
+            times = sorted(bucket["times"])
             summary.append(
                 {
                     "route": route,
                     "count": count,
                     "avg_ms": round(bucket["total_ms"] / count, 3) if count else 0.0,
                     "max_ms": round(bucket["max_ms"], 3),
+                    **{f"p{p}_ms": round(times[ceil(count * p / 100) - 1], 3)
+                       for p in (50, 95, 99)},
                     "errors": bucket["errors"],
                 }
             )
@@ -73,7 +79,7 @@ class PerformanceMiddleware(BaseHTTPMiddleware):
             performance_monitor.record(
                 {
                     "method": request.method,
-                    "path": request.url.path,
+                    "path": getattr(request.scope.get("route"), "path", "<unmatched>"),
                     "status_code": status_code,
                     "duration_ms": round(duration_ms, 3),
                     "error": True,
@@ -87,7 +93,7 @@ class PerformanceMiddleware(BaseHTTPMiddleware):
         performance_monitor.record(
             {
                 "method": request.method,
-                "path": request.url.path,
+                "path": getattr(request.scope.get("route"), "path", "<unmatched>"),
                 "status_code": status_code,
                 "duration_ms": rounded_ms,
             }

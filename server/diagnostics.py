@@ -70,8 +70,9 @@ def environment_report(settings: Settings, registry: ProviderRegistry) -> dict[s
     audio_processing = {
         "rubberband_cli": rubberband_path,
         "rubberband_available": bool(rubberband_path),
-        "time_pitch_available": bool(rubberband_path),
-        "note": "Rubber Band enables offline time-stretch and pitch-shift renders.",
+        "time_pitch_available": True,
+        "time_pitch_default": "rubberband" if rubberband_path else "builtin",
+        "note": "Auto uses Rubber Band when available, otherwise the built-in phase vocoder.",
     }
     paths = {
         "official_repo_dir": str(official_repo),

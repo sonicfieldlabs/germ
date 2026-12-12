@@ -1,6 +1,7 @@
 import json
 import wave
 from hashlib import sha256
+from pathlib import Path
 
 import pytest
 from server.registry import storage
@@ -141,3 +142,19 @@ def test_sample_change_and_wrong_hash_refused(monkeypatch):
     result = run("sample", p)
     assert result.status == "error"
     assert not result.audio_files
+
+
+def test_sample_from_pcm24_keeps_original_hash_and_rate_receipt():
+    import numpy as np
+    import soundfile as sf
+
+    path = storage.settings.output_root / "sample-24.wav"
+    sf.write(path, np.sin(2*np.pi*440*np.arange(4800)/48000)*0.3, 48000, subtype="PCM_24")
+    original = sha256(path.read_bytes()).hexdigest()
+    result = run("sample", dict(input_audio_path=str(path), source_sha256=original))
+    assert result.status == "done", result.error
+    receipt = json.loads(Path(result.metadata_files[0]).read_text())["audio_io"]
+    assert sha256(path.read_bytes()).hexdigest() == receipt["source"]["sha256"] == original
+    assert receipt["source"]["subtype"] == "PCM_24"
+    assert receipt["resampler"]["output_rate_hz"] == 44100
+    assert receipt["output"]["dither"] == "tpdf-seed-0"

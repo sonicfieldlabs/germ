@@ -201,3 +201,234 @@ def test_failed_settlement_write_does_not_leak_runner_capacity(tmp_path, monkeyp
     assert runner.status()["outstanding"] == 0
     assert runner.status()["settlement_recording_failures"] == 1
     runner.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("status", ["done", "error", "cancelled"])
+def test_direct_results_settle_once_and_legacy_terminals_recover(tmp_path, monkeypatch, status):
+    from server.schemas import GenerationResult
+
+    first = store(tmp_path, monkeypatch)
+    direct = first.new_job("audio-import", {})
+    first.record_result(GenerationResult(job_id=direct, status=status))
+    assert first.get_job(direct).metrics["receipt_ready"]
+    old = first.new_job("time-render", {})
+    first.update_job(old, status=status)
+    receipt = first.read_job_receipt(direct)
+    for _ in range(2):
+        next_store = store(tmp_path, monkeypatch)
+        next_store.reconcile_interrupted_jobs()
+        for identifier in (direct, old):
+            job = next_store.get_job(identifier)
+            assert job.status == status
+            assert job.metrics["execution_state"] == "settled"
+            assert job.metrics["receipt_ready"]
+        assert next_store.read_job_receipt(direct) == receipt
+        assert next_store.get_job(old).metrics["recovery_state"] == "result_committed"
+        assert next_store.job_journal.reconcile("later") == []
+
+
+def test_cancellation_request_remains_uncertain_and_receipt_is_retried(tmp_path, monkeypatch):
+    first = store(tmp_path, monkeypatch)
+    job = first.new_job("text-to-audio", {})
+    first.request_job_cancellation(job)
+    second = store(tmp_path, monkeypatch)
+    with patch.object(second, "_write_json_atomic", side_effect=OSError("full disk")):
+        second.reconcile_interrupted_jobs()
+    assert not second.get_job(job).metrics["receipt_ready"]
+    third = store(tmp_path, monkeypatch)
+    third.reconcile_interrupted_jobs()
+    retained = third.get_job(job)
+    assert retained.status == "cancelled"
+    assert retained.metrics["recovery_state"] == "execution_unknown"
+    assert retained.metrics["receipt_ready"]
+    assert not retained.metrics.get("lifecycle_receipt_error")
+    assert third.read_job_receipt(job)["metrics"]["execution_state"] == "interrupted"
+
+
+def test_crash_at_atomic_metadata_publication(tmp_path, monkeypatch):
+    script = """from server.config import Settings
+from server.storage import StorageManager
+from server.providers.mock_provider import MockProvider
+from server.schemas import GenerateRequest
+import os
+s=StorageManager(Settings())
+j=s.new_job('text-to-audio',{'provider':'mock','batch_size':2})
+s.update_job(j,metrics={'execution_state':'running'})
+print(j,flush=True)
+original=s._write_json_atomic
+def publish(path, data):
+    original(path, data)
+    os._exit(23)
+s._write_json_atomic=publish
+MockProvider(s).generate(GenerateRequest(job_id=j, batch_size=2, duration=1))
+"""
+    env = {
+        **os.environ,
+        "GERM_OUTPUT_DIR": str(tmp_path),
+        "PYTHONPATH": str(Path(__file__).parents[1]),
+    }
+    result = subprocess.run(
+        [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=15
+    )
+    assert result.returncode == 23, result.stderr
+    storage = store(tmp_path, monkeypatch)
+    storage.reconcile_interrupted_jobs()
+    job = storage.get_job(result.stdout.strip())
+    assert job.status == "error" and job.metrics["automatic_replay"] is False
+    assert len(job.audio_files) == len(job.metadata_files) == 1
+    assert job.metrics["partial_batch"] == {"committed": 1, "requested": 2}
+    metadata = json.loads(storage.resolve_path(job.metadata_files[0]).read_text())
+    assert metadata["output_audio_path"] == job.audio_files[0]
+    assert storage.resolve_path(job.audio_files[0]).is_file()
+    assert storage.read_job_receipt(job.job_id)["audio_files"] == job.audio_files
+
+
+@pytest.mark.parametrize("backend", ["mock", "stable_audio_python", "stable_audio_mlx"])
+@pytest.mark.parametrize("failure", ["cancel", "metadata", "after_commit"])
+def test_later_failure_preserves_batch_and_companions(tmp_path, monkeypatch, backend, failure):
+    from types import SimpleNamespace
+
+    from server.audio_io import write_sine_wav
+    from server.providers.mock_provider import MockProvider
+    from server.providers.stable_audio_mlx_provider import StableAudioMLXProvider
+    from server.providers.stable_audio_python_provider import StableAudioPythonProvider
+    from server.routes import _utils
+    from server.schemas import GenerateRequest
+
+    storage = store(tmp_path, monkeypatch)
+    monkeypatch.setattr(_utils, "storage", storage)
+    if backend == "mock":
+        provider = MockProvider(storage)
+        model = "mock-sine"
+    elif backend == "stable_audio_mlx":
+        provider = StableAudioMLXProvider(storage, storage.settings)
+        model = "sm-sfx"
+        monkeypatch.setattr(provider, "is_available", lambda: True)
+        monkeypatch.setattr(provider, "_bundle_ready", lambda *a, **kw: True)
+        monkeypatch.setattr(provider, "_build_command", lambda req, path, seed: path)
+
+        def fake_process(path, *, job_id):
+            assert not provider.is_job_cancelled(job_id)
+            write_sine_wav(path, duration=0.1)
+            return dict(command="fixture", stdout="", stderr="", returncode=0, error=None)
+
+        monkeypatch.setattr(provider, "_run_process", fake_process)
+        monkeypatch.setattr(
+            provider, "generate", lambda req: provider._run_reserved_sa3(req, "text-to-audio")
+        )
+    else:
+        provider = StableAudioPythonProvider(storage)
+        model = "small-music"
+        provider.model = SimpleNamespace(generate=lambda **kwargs: [1, 2])
+        provider.loaded_model_id = model
+        monkeypatch.setattr(provider, "_select_batch", lambda a, i, **kw: a[i])
+        monkeypatch.setitem(
+            sys.modules,
+            "torchaudio",
+            SimpleNamespace(
+                save=lambda path, _, rate: write_sine_wav(
+                    Path(path), duration=0.1, sample_rate=rate
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            provider,
+            "generate",
+            lambda req: provider._generate_with_model_locked(req, "text-to-audio"),
+        )
+    monkeypatch.setattr(_utils.registry, "get", lambda _: provider)
+    remembered = []
+
+    def remember(**kwargs):
+        remembered.append(kwargs["audio_path"])
+        return {"akousma_id": "fixture"}
+
+    monkeypatch.setattr("server.akousma_store.record_generation", remember)
+    req = GenerateRequest(
+        provider=backend, model=model, batch_size=3, seed=12, duration=1, remember_to_akousmata=True
+    )
+    job = storage.new_job("text-to-audio", req.model_dump())
+    original = storage.write_metadata
+    committed = []
+
+    def inject(**kwargs):
+        if kwargs["status"] == "done" and len(committed) == 1 and failure == "metadata":
+            raise OSError("item two")
+        data = original(**kwargs)
+        if kwargs["status"] == "done":
+            committed.append(data)
+            if failure == "cancel":
+                storage.request_job_cancellation(job)
+            elif failure == "after_commit":
+                raise OSError("after metadata")
+        return data
+
+    monkeypatch.setattr(storage, "write_metadata", inject)
+    result = _utils.run_provider_method_with_existing_job(
+        req, job_id=job, mode="text-to-audio", method_name="generate"
+    )
+    assert result.status == ("cancelled" if failure == "cancel" else "error")
+    assert len(result.audio_files) == len(list(storage.audio_dir.glob("*.wav"))) == 1
+    assert result.audio_files == storage.get_job(job).audio_files
+    assert storage.get_job(job).metrics["partial_batch"] == {"requested": 3, "committed": 1}
+    assert len(committed) == 1
+    metadata = json.loads(storage.resolve_path(result.metadata_files[0]).read_text())
+    assert metadata == committed[0]
+    assert metadata["akousmata"]["akousma_id"] == "fixture"
+    assert remembered == [storage.resolve_path(result.audio_files[0])] and remembered[0].is_file()
+    assert metadata["status"] == "done" and metadata["output_audio_path"] == result.audio_files[0]
+    if metadata["masa"]["status"] == "written":
+        assert storage.resolve_path(metadata["masa"]["sidecar_path"]).is_file()
+    recovered = store(tmp_path, monkeypatch)
+    recovered.reconcile_interrupted_jobs()
+    receipt = recovered.read_job_receipt(job)
+    assert receipt["audio_files"] == result.audio_files
+    assert receipt["metadata_files"] == result.metadata_files
+
+
+def test_journal_capacity_warning_and_idempotent_lookup_at_limit(tmp_path, monkeypatch):
+    storage = store(tmp_path, monkeypatch)
+    monkeypatch.setattr("server.job_journal.MAX_ROWS", 10)
+    assert not storage.job_journal.capacity()["near_capacity"]
+    for i in range(9):
+        storage.admit_job("test", {}, request_id=f"test-{i}")
+    assert storage.job_journal.capacity()["near_capacity"]
+    last = storage.new_job("test", {})
+    with pytest.raises(ValueError, match="capacity"):
+        storage.new_job("test", {})
+    assert storage.get_job(last) is not None
+    assert not storage.admit_job("test", {}, request_id="test-0")[1]
+
+
+def test_cancellation_during_metadata_preparation_suppresses_companions(tmp_path, monkeypatch):
+    from server.providers.mock_provider import MockProvider
+    from server.schemas import GenerateRequest
+
+    storage = store(tmp_path, monkeypatch)
+    job = storage.new_job("text-to-audio", {})
+    original = storage._lineage_metadata
+
+    def cancel(**kwargs):
+        storage.request_job_cancellation(job)
+        return original(**kwargs)
+
+    monkeypatch.setattr(storage, "_lineage_metadata", cancel)
+    result = MockProvider(storage).generate(
+        GenerateRequest(job_id=job, duration=1, remember_to_akousmata=True)
+    )
+    record = json.loads(storage.resolve_path(result.metadata_files[0]).read_bytes())
+    assert storage.resolve_path(result.audio_files[0]).is_file()
+    assert record["status"] == record["generation_lifecycle"]["output_status"] == "cancelled"
+    assert record["masa"]["status"] == record["akousmata"]["status"] == "not_recorded"
+
+
+def test_failed_encoder_never_publishes_incomplete_audio(tmp_path, monkeypatch):
+    storage = store(tmp_path, monkeypatch)
+    destination = storage.audio_dir / "partial.wav"
+    with pytest.raises(OSError):
+        with storage.staged_audio(destination) as stage:
+            stage.write_bytes(b"RIFF")
+            assert not destination.exists()
+            raise OSError("short write")
+    assert not stage.exists()
+    assert not destination.exists()

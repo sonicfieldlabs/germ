@@ -133,11 +133,17 @@ def preview_memory():
 
 
 @router.get("/library")
-def sounds():
+def sounds(offset: int = 0, limit: int = 5000):
+    offset, limit = max(0, offset), max(1, min(5000, limit))
+    rows = [i for i in library_items() if i.get("audio_exists") and i.get("audio_file")]
+    # Reverse links must include permitted children on other pages.
+    children = {}
+    for row in rows:
+        for parent in row.get("parents") or []:
+            if isinstance(parent, str):
+                children.setdefault(parent, []).append(row["sound_id"])
     items = []
-    for item in library_items():
-        if not item.get("audio_exists") or not item.get("audio_file"):
-            continue
+    for item in rows[offset:offset + limit]:
         lineage = item.get("lineage") or {}
         context = (lineage.get("operation_params") or {}).get("generation_context") or {}
         items.append(
@@ -175,14 +181,9 @@ def sounds():
                 "reasoning_decision_id": context.get("reasoning_decision_id"),
             }
         )
-    # Reverse links are a view of canonical parent edges, not mutations to parents.
-    children = {}
-    for item in items:
-        for parent in item["parents"]:
-            children.setdefault(parent, []).append(item["sound_id"])
     for item in items:
         item["children"] = children.get(item["sound_id"], [])
-    return {"items": items, "count": len(items)}
+    return {"items": items, "count": len(items), "total_count": len(rows), "offset": offset, "limit": limit}
 
 
 @router.get("/library/by-memory/{record_id}")

@@ -25,9 +25,9 @@ Official sources:
   `source_duration` to `target_duration`.
 - Seeded variations through repeated requests or Python-provider `batch_size`.
 - Runtime LoRA loading and strength control for the Python provider.
-- Request-authoritative LoRA cultivation: Python disables loaded-but-unrequested
-  adapters before each render; MLX accepts repeatable request-local adapters with
-  strength and optional diffusion-step ranges.
+- Python replaces stale LoRA slots as a group and applies strengths in request
+  order. MLX adapters and step ranges require a runtime with the corresponding
+  command-line support. Check `controls[model].lora` on the MLX provider.
 - MLX local generation on Apple Silicon through the official `optimized/mlx/sa3`
   CLI.
 - Hosted Stable Audio 3 generation through Stability's asynchronous API, including
@@ -78,7 +78,7 @@ multi-range inpaint is a sequence of billable requests; metadata records the est
 
 The hosted endpoint has no local LoRA input and no negative-prompt field. Germ rejects
 LoRA for this provider and records an entered negative prompt as ignored, so the
-provenance is honest. Local Python and MLX remain the routes for LoRA cultivation.
+provenance is honest. Use local Python for LoRA or an MLX runtime that declares adapter support.
 
 `chunked_decode` reduces peak decode memory for longer generations. It can cost
 some speed and may introduce small boundary artifacts if overlap is too low, but

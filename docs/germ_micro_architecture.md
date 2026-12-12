@@ -82,7 +82,7 @@ categories:
 | Semantic Field | Relates a normalized value to attributed descriptive context. |
 | Uncertainty Field | Makes confidence, staleness, and source error available as control. |
 | Observation Archive | Replays a bounded local observation with provenance. |
-| Matter Modulator | Applies observation-routed control to granular and spectral matter parameters. |
+| Matter Modulator | Samples a selected observation to steer grain pitch and source position. |
 
 GERM connects only to the separate Cosmoaudition System on an explicit HTTP
 loopback URL. It accepts no redirects, proxies only allowlisted routes, ignores
@@ -125,12 +125,9 @@ engine. Each module declares one operation:
 | Metabolism | `matter.timestretch` |
 | Swarm | `matter.pitchshift` |
 
-The parameters are the module's own character rather than one shared default.
-Quanta works between one and ten milliseconds, where a grain stops being a
-small note and becomes a particle and the envelope dominates what is heard;
-Grain Culture cultivates at the perceptible grain with quasi-synchronous
-emission; Particle Engine is dense asynchronous emission. Spectral Tissue reads
-strata rather than a single band.
+These defaults describe MASA processing requests. For example, a Quanta
+request specifies 1–10 ms grains. The Chamber has its own adjustable controls
+and a separate rendering path described below.
 
 `GET /micro/processing-operations` reports the mapping. `POST
 /micro/processing-request` builds a portable `masa-processing-request`, merging
@@ -175,14 +172,52 @@ lineage instead of leaving it as disconnected UI state.
 - Physical CV output remains disabled unless a future calibrated bridge explicitly
   opts in.
 
-## Next DSP Phase
+## Micro v2
 
-The current Micro modules are graph modules with semantic and lightweight realtime
-audition behavior. A future native DSP phase can replace or extend them with:
+Add a Micro effect to a Chamber sound. New effects use v2. An unversioned
+saved effect opens in v1 for live playback. **Use v2** switches that instance
+and fills missing defaults. **Use v1** switches back. The session stores the
+version, parameters and routing. Both versions guard against reading beyond
+valid grain history, so an old patch that crossed that boundary can sound
+different. V1 retains its fallback texture without AudioWorklet. V2 passes
+the original signal through when live processing is unavailable.
 
-- true grain-window scheduling
-- corpus indexing and per-grain metadata
-- transient/cell extraction caches
-- spectral freeze/smear buffers
-- spatial grain distribution
-- hardware-synced CV/MIDI/OSC performance control
+| Processor | What to try |
+| --- | --- |
+| Granular | Set the lookback, scatter, level and window independently. The grain clock runs at 4–120 Hz. |
+| Particle Engine | Move a particle across the stereo field with Motion. Spray sets the starting spread. Jitter varies emission intervals and source positions independently of pitch scatter. |
+| Swarm | Balance attraction against repulsion. Eight interacting positions and velocities drive pitch, pan and lookback. |
+| Quanta | Set the event rate directly in Hz. Width controls a Gaussian window from 1 to 180 ms. Carrier and Scatter shape the modulation inside it. |
+| Grain Culture | Choose brightness and transient bias to search the recent audio by spectral centroid and flux. |
+| Cell Splitter | Set the onset threshold and minimum spacing. Each hit starts a slice of that length. Keep attacks preserves the initial transient. |
+| Colony | Specify up to twelve groups of similar windows. Affinity favors the active family and Drift changes how often the engine switches. |
+| Microscope | Zoom into a selected window and bias selection toward transients or partials. The display shows stereo peaks, the strongest spectral peak in Hz and flux. |
+| Spectral Tissue | Raise Freeze to hold the first energetic frame with continuing phase. Return to zero to release it. Smear spreads energy over neighboring bins and Mask attenuates weak bins. |
+| Membrane | Adjust permeability and cutoff across twelve bands. Reject attenuates weak components relative to recent band activity. |
+| Metabolism | Shape amplitude with the smoothed envelope. In Audio to Control, choose the Metabolism envelope or onset and select this node to drive a live target. A bypassed or inactive source releases the route. |
+| Incubator | Set the generation target, mutation and time scale. Eight individuals exchange duration, lookback and pitch. The seed repeats the population sequence. |
+| Matter Modulator | Select a Cosmoaudition modulator or Base only. Rate sets the sampling clock. Smoothing controls transitions. Unavailable, errored, future or expired observations return to base. Zero is a valid value. |
+
+Grain history spans three seconds. Selection uses up to 512 recent analysis
+windows per instance. A full voice pool skips new grains and reports the count.
+A live start uses only available history and can limit initial upward pitch.
+At 48 kHz the two spectral processors use a 1,024-frame window and a 256-frame
+hop. The wet path is delayed by one window. Cell Splitter looks back one
+analysis hop (127 frames of wet delay at 48 kHz). Dry signals are immediate.
+Stopping releases frozen audio and a new playback starts a fresh clock.
+
+### Local Render
+
+**Render** makes a new stereo float32 WAV on the canvas from the full decoded
+source and this one effect. It snapshots the current controls, including live
+modulation. Other effects, the mixer, region selection and later automation
+are excluded. A selected observation must be less than 60 seconds old and
+expires on the render clock. No external data is fetched by the render worker.
+The child stores its parent, version, settings and render statistics.
+
+The worker accepts mono or stereo up to 120 seconds and 16 million samples
+after stereo expansion. It primes grain history from the end of the source,
+compensates for spectral and onset analysis delay and trims tails to the
+source duration. These boundary conditions can differ from live playback.
+Use a fresh region extract for longer sources. Matter Analysis and the
+[bounded MASA adapter](processing-adapter.md) remain separate operations.

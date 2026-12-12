@@ -44,7 +44,7 @@ struct GermMacOSApp: App {
                 Divider()
 
                 Button("Check for Updates…") {
-                    Task { await GermUpdateChecker.checkInteractively() }
+                    Task { await GermUpdateChecker.checkInteractively(via: store.updateURL) }
                 }
             }
         }

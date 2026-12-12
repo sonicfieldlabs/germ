@@ -136,7 +136,7 @@ def execute(body):
 
         for link in links:
             try:
-                # The existing bridge owns the actual pass. G8 handles retained decisions.
+                # The bridge owns the listening pass. Retained decisions are separate.
                 listened = relisten_with_oida(
                     ListenerRelistenRequest(
                         audio_path=link["audio_file"],

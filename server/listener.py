@@ -1,19 +1,18 @@
 from __future__ import annotations
 
-import array
 import json
 import math
-import sys
-import wave
-from collections import deque
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 import httpx
+import numpy as np
 from fastapi import HTTPException
 
+from server.audio_format import open_wav
+from server.measurements import excerpt
 from server.registry import settings, storage
 from server.schemas import (
     ListenerEnhanceRequest,
@@ -24,7 +23,6 @@ from server.schemas import (
     ListenerScoreResult,
 )
 
-PCM_HEADER_BYTES = 44
 MAX_LISTENER_METADATA_BYTES = 10_000_000
 
 MATERIAL_WORDS = {
@@ -62,6 +60,8 @@ def _oida_workspace_headers() -> dict[str, str]:
     from server.workspace_compat import (
         outbound_workspace_headers,
         workspace_generation,
+    )
+    from server.workspace_compat import (
         workspace_id as resolve_workspace_id,
     )
 
@@ -141,6 +141,8 @@ def score_audio(request: ListenerScoreRequest) -> ListenerScoreResult:
     warnings: list[str] = []
     tags: list[str] = []
     repair_proposals: list[dict[str, Any]] = []
+    if features.get("mono_power_ratio") is not None and features["mono_power_ratio"] < .25:
+        warnings.append("mono_cancellation")
     if features["duration"] < 0.15:
         warnings.append("too_short")
     if features["rms"] < 0.005:
@@ -195,6 +197,43 @@ def _join_prompt_fragments(prompt: str, fragments: list[Any]) -> str:
     return ", ".join(dict.fromkeys(values))
 
 
+def _listening_view(audio_path, interval):
+    import struct
+    import tempfile
+
+    import numpy as np
+    import soundfile as sf
+
+    start, end = interval
+    with sf.SoundFile(audio_path) as stream:
+        rate = stream.samplerate
+        if not 0 <= start < end <= stream.frames / rate or end - start > 60 or rate > 192000 or stream.channels > 2:
+            raise HTTPException(422, "Select up to 60 seconds within a mono or stereo file")
+        first, last = round(start * rate), round(end * rate)
+        stream.seek(first)
+        samples = stream.read(last - first, dtype="float32", always_2d=True)
+        if not samples.size or not np.isfinite(samples).all():
+            raise HTTPException(422, "Empty or invalid excerpt")
+    with tempfile.TemporaryDirectory(dir=storage.metadata_dir) as tmp:
+        view = Path(tmp) / "view.wav"
+        # libsndfile's float WAV includes a timestamped PEAK chunk, changing the
+        # receipt for identical excerpts. Keep the original float samples.
+        frames, channels = samples.shape
+        stride = channels * 4
+        with view.open("wb") as output:
+            output.write(struct.pack(
+                "<4sI8sIHHIIHH4sII4sI",
+                b"RIFF", 48 + samples.nbytes, b"WAVEfmt ", 16, 3, channels,
+                rate, rate * stride, stride, 32, b"fact", 4, frames,
+                b"data", samples.nbytes,
+            ))
+            samples.astype("<f4", copy=False).tofile(output)
+        digest = sha256(view.read_bytes()).hexdigest()
+        target = storage.metadata_dir / ("view-" + digest + ".wav")
+        view.replace(target)
+    return target, dict(start_seconds=first / rate, end_seconds=last / rate, sha256=digest)
+
+
 def relisten_with_oida(request: ListenerRelistenRequest) -> ListenerRelistenResult:
     """Send generated audio to Oída, then ask Oída for the next editable prompt."""
     audio_path = _resolve_audio_path(request.audio_path)
@@ -208,6 +247,11 @@ def relisten_with_oida(request: ListenerRelistenRequest) -> ListenerRelistenResu
         return digest.hexdigest()
 
     before_hash = audio_hash()
+    selected = request.model_id or request.specialist_deployments or request.excerpt
+    if request.speech_task == "translate" and not request.specialist_deployments.get("transcribe"):
+        raise HTTPException(422, "Select a translation-capable transcription deployment")
+    if selected and request.route_preset == "agent-native":
+        raise HTTPException(422, "Native listening requires the complete original and its own model binding")
     if request.route_preset == "agent-native":
         return _native_relisten(request, audio_path, metadata_path, before_hash, audio_hash)
     if request.native_options is not None:
@@ -227,6 +271,20 @@ def relisten_with_oida(request: ListenerRelistenRequest) -> ListenerRelistenResu
         "tags": ["germ-generation", "relisten"],
         "user_notes": request.context.get("notes"),
     }
+    selection = {}
+    if request.model_id:
+        selection["model_id"] = request.model_id
+        listen_payload["model_id"] = request.model_id
+    if request.specialist_deployments:
+        selection.update(specialist_deployments=request.specialist_deployments, speech_task=request.speech_task)
+        listen_payload.update(specialist_tasks=list(request.specialist_deployments),
+                              specialist_deployments=request.specialist_deployments,
+                              speech_task=request.speech_task)
+    if request.excerpt:
+        view, selection["excerpt"] = _listening_view(audio_path, request.excerpt)
+        listen_payload["path"] = str(view)
+        if audio_hash() != before_hash:
+            raise HTTPException(409, "Source changed while preparing excerpt")
     warnings: list[str] = []
     relisten_mode = "gateway_listen"
     try:
@@ -235,7 +293,7 @@ def relisten_with_oida(request: ListenerRelistenRequest) -> ListenerRelistenResu
             headers=_oida_workspace_headers(),
             trust_env=False,
         ) as client:
-            if source_generation_id:
+            if source_generation_id and not selected:
                 listen_response = client.post(
                     f"{settings.oida_url}/generation/relisten",
                     json={
@@ -302,6 +360,12 @@ def relisten_with_oida(request: ListenerRelistenRequest) -> ListenerRelistenResu
         ) from exc
 
     compact = _compact_oida_result(event)
+    if selection:
+        compact["requested_selection"] = selection
+        compact["specialists"] = [
+            {k: lane.get(k) for k in ("task", "deployment_id", "status")}
+            for lane in event.get("specialist_evidence", []) if isinstance(lane, dict)
+        ]
     trace = (
         memory_body.get("trace")
         if isinstance(memory_body.get("trace"), dict)
@@ -786,131 +850,49 @@ def _resolve_audio_path(raw_path: str) -> Path:
 
 
 def _wav_features(path: Path) -> dict[str, Any]:
-    total_frames = 0
-    sum_squares = 0.0
-    peak = 0.0
-    zero_crossings = 0
-    clip_count = 0
-    previous_sample: float | None = None
-    try:
-        with wave.open(str(path), "rb") as wav:
-            channels = wav.getnchannels()
-            sample_rate = wav.getframerate()
-            sample_width = wav.getsampwidth()
-            frames = wav.getnframes()
-            compression = wav.getcomptype()
-            if compression != "NONE":
-                raise HTTPException(status_code=422, detail="compressed WAV audio is not supported")
-            if channels <= 0 or channels > 8:
-                raise HTTPException(
-                    status_code=422, detail="audio must have between 1 and 8 channels"
-                )
-            if sample_rate <= 0 or sample_rate > 768_000:
-                raise HTTPException(status_code=422, detail="audio sample rate is invalid")
-            if sample_width not in {1, 2, 3, 4}:
-                raise HTTPException(status_code=422, detail="unsupported PCM sample width")
-            if frames <= 0:
-                raise HTTPException(status_code=422, detail="audio file is empty")
-            duration = frames / float(sample_rate) if sample_rate else 0.0
-            pcm_bytes = frames * channels * sample_width
-            if duration > settings.listener_score_max_duration_seconds:
-                raise HTTPException(
-                    status_code=413,
-                    detail=(
-                        "listener scoring is capped at "
-                        f"{settings.listener_score_max_duration_seconds:.0f} seconds"
-                    ),
-                )
-            if (
-                max(path.stat().st_size, pcm_bytes + PCM_HEADER_BYTES)
-                > settings.listener_score_max_bytes
-            ):
-                limit_mb = settings.listener_score_max_bytes / (1024 * 1024)
-                raise HTTPException(
-                    status_code=413,
-                    detail=f"listener scoring is capped at {limit_mb:.0f} MB WAV files",
-                )
-            edge_count = min(max(1, frames // 4), max(1, int(sample_rate * 0.02)))
-            start_edge: list[float] = []
-            end_edge: deque[float] = deque(maxlen=edge_count)
-            while total_frames < frames:
-                requested_frames = min(65_536, frames - total_frames)
-                raw = wav.readframes(requested_frames)
-                expected_bytes = requested_frames * channels * sample_width
-                if len(raw) != expected_bytes:
-                    raise HTTPException(
-                        status_code=422,
-                        detail="audio file has truncated sample data",
-                    )
-                samples = _decode_pcm(raw, sample_width)
-                if len(samples) != requested_frames * channels:
-                    raise HTTPException(
-                        status_code=422,
-                        detail="audio file has malformed sample data",
-                    )
-                for index in range(0, len(samples), channels):
-                    sample = sum(samples[index : index + channels]) / channels
-                    sum_squares += sample * sample
-                    peak = max(peak, abs(sample))
-                    if abs(sample) >= 0.995:
-                        clip_count += 1
-                    if previous_sample is not None and (
-                        (previous_sample < 0 <= sample) or (previous_sample >= 0 > sample)
-                    ):
-                        zero_crossings += 1
-                    previous_sample = sample
-                    if len(start_edge) < edge_count:
-                        start_edge.append(sample)
-                    end_edge.append(sample)
-                total_frames += requested_frames
-    except (EOFError, OSError, wave.Error) as exc:
-        raise HTTPException(
-            status_code=422, detail="Listener scoring currently supports PCM WAV input"
-        ) from exc
-    if total_frames != frames:
-        raise HTTPException(status_code=422, detail="audio file has truncated sample data")
-    rms = math.sqrt(sum_squares / total_frames)
-    end_values = list(end_edge)
-    edge_delta = math.sqrt(
-        sum((a - b) * (a - b) for a, b in zip(start_edge, end_values, strict=True)) / edge_count
-    )
+    sum_squares = peak = cross = 0.0
+    zero_crossings = clip_count = 0
+    previous = None
+    with open_wav(
+        path,
+        max_bytes=settings.listener_score_max_bytes,
+        max_channels=8,
+        max_seconds=86400,
+        digest=False,
+    ) as (info, blocks):
+        frames, channels, rate = info.frames, info.channels, info.sample_rate
+        if frames > rate * settings.listener_score_max_duration_seconds:
+            raise HTTPException(413, "Audio exceeds listener scoring duration limit")
+        edge_count = min(max(1, frames // 4), max(1, int(rate * 0.02)))
+        start_edge = None
+        end_edge = np.empty((0, channels))
+        for block in blocks:
+            absolute = np.abs(block)
+            sum_squares += float(np.sum(block * block))
+            if channels==2:
+                cross += float(np.einsum("i,i->",block[:,0],block[:,1]))
+            peak = max(peak, float(absolute.max()))
+            clip_count += np.count_nonzero(absolute >= 0.995)
+            signs = block < 0
+            if previous is not None:
+                zero_crossings += np.count_nonzero(previous != signs[0])
+            zero_crossings += np.count_nonzero(signs[1:] != signs[:-1])
+            previous = signs[-1]
+            if start_edge is None:
+                start_edge = block[:edge_count].copy()
+            end_edge = np.concatenate((end_edge, block[-edge_count:]))[-edge_count:]
     return {
-        "duration": round(total_frames / sample_rate, 6),
-        "sample_rate": sample_rate,
+        "duration": round(frames / rate, 6),
+        "sample_rate": rate,
         "channels": channels,
-        "rms": round(rms, 6),
+        "excerpt": excerpt(path),
+        "mono_power_ratio": min(1.,max(0.,.5+cross/sum_squares)) if channels==2 and sum_squares else None,
+        "rms": round(math.sqrt(sum_squares / (frames * channels)), 6),
         "peak": round(peak, 6),
-        "zero_crossing_rate": round(zero_crossings / max(1, total_frames - 1), 6),
-        "clip_ratio": round(clip_count / total_frames, 6),
-        "edge_delta": round(edge_delta, 6),
+        "zero_crossing_rate": round(zero_crossings / (max(1, frames - 1) * channels), 6),
+        "clip_ratio": round(clip_count / (frames * channels), 6),
+        "edge_delta": round(math.sqrt(np.mean((start_edge - end_edge) ** 2)), 6),
     }
-
-
-def _decode_pcm(raw: bytes, sample_width: int) -> array.array:
-    if sample_width == 1:
-        return array.array("f", ((byte - 128) / 128.0 for byte in raw))
-    if sample_width == 2:
-        ints = array.array("h")
-        ints.frombytes(raw)
-        if sys.byteorder != "little":
-            ints.byteswap()
-        return array.array("f", (sample / 32768.0 for sample in ints))
-    if sample_width == 3:
-        decoded = array.array("f")
-        view = memoryview(raw)
-        for index in range(0, len(raw), 3):
-            sample = view[index] | (view[index + 1] << 8) | (view[index + 2] << 16)
-            if sample & 0x800000:
-                sample -= 0x1000000
-            decoded.append(sample / 8388608.0)
-        return decoded
-    if sample_width == 4:
-        ints = array.array("i")
-        ints.frombytes(raw)
-        if sys.byteorder != "little":
-            ints.byteswap()
-        return array.array("f", (sample / 2147483648.0 for sample in ints))
-    raise HTTPException(status_code=422, detail="unsupported PCM sample width")
 
 
 def _score_from_features(features: dict[str, Any], warnings: list[str]) -> float:

@@ -37,6 +37,7 @@ final class ShellStore: ObservableObject {
             )
         }
     }
+    @Published var daemonAddress = ""
     @Published var daemonBaseURL: String {
         didSet {
             let trimmed = daemonBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -55,6 +56,7 @@ final class ShellStore: ObservableObject {
     @Published var reloadToken = 0
 
     private let supervisor = DaemonSupervisor()
+    private var healthRequest = 0
     private var pollingTask: Task<Void, Never>?
     private var hasBootstrapped = false
 
@@ -88,10 +90,14 @@ final class ShellStore: ObservableObject {
         supervisor.onExit = { [weak self] status in
             Task { @MainActor [weak self] in
                 self?.appendDaemonLog("Managed daemon exited with status \(status)")
-                self?.managedDaemonRunning = false
+                self?.managedDaemonRunning = self?.supervisor.isManagedRunning ?? false
                 await self?.refresh()
             }
         }
+    }
+
+    var updateURL: URL? {
+        daemonOnline ? normalizedDaemonURL?.appendingPathComponent("api/updates/check") : nil
     }
 
     var dashboardURL: String {
@@ -129,25 +135,27 @@ final class ShellStore: ObservableObject {
     func bootstrap() async {
         guard !hasBootstrapped else { return }
         hasBootstrapped = true
-        startPolling()
         await refresh()
         if !daemonOnline {
             await startDaemon()
         }
+        startPolling()
     }
 
     func startPolling() {
         guard pollingTask == nil else { return }
         pollingTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                guard let self else { return }
-                await self.refresh()
+                guard self != nil else { return }
+                await self?.refresh()
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
             }
         }
     }
 
     func refresh() async {
+        healthRequest += 1
+        let requestID = healthRequest
         guard let url = normalizedDaemonURL?.appendingPathComponent("health") else {
             daemonOnline = false
             health = nil
@@ -161,12 +169,12 @@ final class ShellStore: ObservableObject {
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 throw URLError(.badServerResponse)
             }
-            let wasOffline = !daemonOnline
+            guard requestID == healthRequest, url == normalizedDaemonURL?.appendingPathComponent("health") else { return }
             health = try JSONDecoder().decode(HealthModel.self, from: data)
             daemonOnline = true
             errorMessage = nil
-            if wasOffline { reloadToken += 1 }
         } catch {
+            guard requestID == healthRequest else { return }
             daemonOnline = false
             health = nil
         }
@@ -179,7 +187,7 @@ final class ShellStore: ObservableObject {
             appendDaemonLog("Daemon is already reachable at \(daemonBaseURL)")
             return
         }
-        guard !isStartingDaemon else { return }
+        guard !isStartingDaemon, !supervisor.isManagedRunning, !supervisor.stopping else { return }
         isStartingDaemon = true
         defer { isStartingDaemon = false }
         do {
@@ -198,7 +206,7 @@ final class ShellStore: ObservableObject {
             for _ in 0..<10 {
                 try? await Task.sleep(nanoseconds: 700_000_000)
                 await refresh()
-                if daemonOnline { break }
+                if daemonOnline || !supervisor.isManagedRunning || Task.isCancelled { break }
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -207,9 +215,24 @@ final class ShellStore: ObservableObject {
     }
 
     func stopManagedDaemon() async {
+        guard supervisor.isManagedRunning, !supervisor.stopping,
+              await DashboardProtection.canLeave() else { return }
         supervisor.stop()
-        managedDaemonRunning = false
-        try? await Task.sleep(nanoseconds: 500_000_000)
+        // onExit updates the published state after confirmed termination.
+    }
+
+    func setDaemonURL(_ value: String) async {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed != daemonBaseURL {
+            guard Self.normalized(trimmed) != nil else {
+                errorMessage = "Enter an HTTP or HTTPS base URL without credentials or a path."
+                return
+            }
+            guard await DashboardProtection.canLeave() else { return }
+            daemonOnline = false
+            health = nil
+            daemonBaseURL = trimmed
+        }
         await refresh()
     }
 
@@ -219,7 +242,7 @@ final class ShellStore: ObservableObject {
     }
 
     func requestReload() {
-        reloadToken += 1
+        Task { if await DashboardProtection.canLeave() { reloadToken += 1 } }
     }
 
     func updateAppearance(theme: String?, accent: String?) {
@@ -250,7 +273,10 @@ final class ShellStore: ObservableObject {
     }
 
     private var normalizedDaemonURL: URL? {
-        let trimmed = daemonBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        Self.normalized(daemonBaseURL.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private static func normalized(_ trimmed: String) -> URL? {
         guard var components = URLComponents(string: trimmed),
               let scheme = components.scheme?.lowercased(),
               ["http", "https"].contains(scheme),

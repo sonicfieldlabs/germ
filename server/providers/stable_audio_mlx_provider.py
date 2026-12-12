@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 import os
+import re
+from hashlib import file_digest
+import json
+import tempfile
+from server.generation.mlx_profile import profile
 import platform
 import signal
 import subprocess
@@ -11,6 +16,7 @@ from pathlib import Path
 from server.config import Settings
 from server.providers.base import AudioGenerationProvider, admission_checkpoint
 from akousma.resource_admission import admitted
+from akousma.residency import ResidentPool
 from server.schemas import (
     AudioToAudioRequest,
     ContinueRequest,
@@ -26,6 +32,7 @@ class StableAudioMLXProvider(AudioGenerationProvider):
 
     def __init__(self, storage, settings: Settings) -> None:
         super().__init__(storage)
+        self._resident_pool = ResidentPool("germ")
         self.settings = settings
         self.current_device = (
             "mlx" if platform.system() == "Darwin" and platform.machine() == "arm64" else "unknown"
@@ -47,10 +54,56 @@ class StableAudioMLXProvider(AudioGenerationProvider):
     def list_models(self) -> list[str]:
         return ["sm-sfx", "sm-music", "medium", "medium-mlx"]
 
+    def supports_lora(self):
+        try:
+            source = (self.mlx_dir() / "scripts/sa3_mlx.py").read_text()
+        except (OSError, UnicodeError):
+            return False
+        return bool(re.search(r"""add_argument\(\s*['"]--lora['"]""", source))
+
+    def _adapters(self, request):
+        active = [item for item in request.lora if item.enabled]
+        if active and not self.supports_lora():
+            raise ValueError("Installed MLX command does not support LoRA adapters")
+        slots, seen = [], set()
+        for index, item in enumerate(active):
+            path = self.storage.resolve_existing_model_file_path(item.path, label="LoRA checkpoint")
+            if path in seen:
+                raise ValueError("Duplicate LoRA checkpoints are ambiguous")
+            seen.add(path)
+            with path.open("rb") as stream:
+                slots.append(
+                    dict(
+                        index=index,
+                        sha256=file_digest(stream, "sha256").hexdigest(),
+                        strength=item.strength,
+                        step_range=item.step_range,
+                    )
+                )
+        return slots
+
+    def _verify_adapters(self, request, expected):
+        if self._adapters(request) != expected:
+            raise ValueError("MLX adapters changed during generation")
+
+    def _bundle_ready(self, model_id: str, *, encoder=False) -> bool:
+        root = self.mlx_dir() / "models" / "mlx"
+        model = self._map_model(model_id)
+        codec = "l" if model == "medium" else "s"
+        files = ["t5gemma_f16.npz", f"dit_{model}_f16.npz", f"same_{codec}_decoder_f32.npz"]
+        if encoder:
+            files.append(f"same_{codec}_encoder_f32.npz")
+        if not all((root / name).is_file() for name in files):
+            self.last_error = (
+                "MLX weights missing. Provision this model explicitly with the MLX installer."
+            )
+            return False
+        return True
+
     def load_model(self, model_id: str, device: str = "auto") -> dict:
         if self._map_model(model_id) not in {"sm-music", "sm-sfx", "medium"}:
             raise ValueError(f"unknown MLX model: {model_id}")
-        if not self.is_available():
+        if not self.is_available() or not self._bundle_ready(model_id):
             return {
                 "provider": self.provider_id,
                 "model": model_id,
@@ -58,7 +111,8 @@ class StableAudioMLXProvider(AudioGenerationProvider):
                 "status": "error",
                 "detail": self.last_error,
             }
-        self.loaded_model_id = model_id
+        # The worker exits after rendering. Selection alone never implies residency.
+        self.loaded_model_id = None
         self.current_device = "mlx"
         return {
             "provider": self.provider_id,
@@ -90,9 +144,16 @@ class StableAudioMLXProvider(AudioGenerationProvider):
 
     @admitted("germ", checkpoint=admission_checkpoint)
     def _run_sa3(self, request, mode: str) -> GenerationResult:
+        with self._resident_pool.use(
+            "sa3-mlx", 12288, checkpoint=lambda: admission_checkpoint(self, request)
+        ):
+            return self._run_reserved_sa3(request, mode)
+
+    def _run_reserved_sa3(self, request, mode: str) -> GenerationResult:
         job_id = request.job_id or self.storage.new_job(
             mode, request.model_dump(exclude={"job_id"})
         )
+        request = request.model_copy(update={"job_id": job_id})
         if self.is_job_cancelled(job_id):
             result = GenerationResult(
                 job_id=job_id,
@@ -128,7 +189,9 @@ class StableAudioMLXProvider(AudioGenerationProvider):
                 model=request.model,
             )
 
-        if not self.is_available():
+        if not self.is_available() or not self._bundle_ready(
+            request.model, encoder=mode != "text-to-audio"
+        ):
             return self.storage.write_error_metadata(
                 request=request,
                 mode=mode,
@@ -138,6 +201,17 @@ class StableAudioMLXProvider(AudioGenerationProvider):
                 model=request.model,
             )
 
+        try:
+            adapters = self._adapters(request)
+        except (OSError, ValueError) as exc:
+            return self.storage.write_error_metadata(
+                request=request,
+                mode=mode,
+                job_id=job_id,
+                error=str(exc),
+                provider=self.provider_id,
+                model=request.model,
+            )
         if isinstance(request, InpaintRequest) and len(request.inpaint_ranges) > 1:
             return self._run_multi_range_inpaint(
                 request=request,
@@ -145,16 +219,67 @@ class StableAudioMLXProvider(AudioGenerationProvider):
                 job_id=job_id,
                 paths=paths[0],
                 first_seed=first_seed,
+                adapters=adapters,
             )
 
+        seeds = [
+            first_seed + i if request.seed >= 0 or i == 0 else self.storage.random_seed()
+            for i in range(count)
+        ]
+        share = (
+            os.getenv("GERM_MLX_BATCH_RESIDENCY") == "1"
+            and mode == "text-to-audio"
+            and 2 <= count <= 4
+            and not request.lora
+            and self._map_model(request.model) in {"sm-sfx", "sm-music"}
+            and request.duration <= 30
+            and (self.mlx_dir() / ".venv/bin/python").is_file()
+        )
+        if not share:
+            return self._run_items(request, mode, paths, seeds, adapters=adapters)
+        # Scratch stays on the destination filesystem. A failed child or
+        # cancellation removes all uncommitted items when this scope exits.
+        with tempfile.TemporaryDirectory(dir=paths[0][0].parent) as directory:
+            root = Path(directory)
+            targets = [root / f"item-{i}.wav" for i in range(count)]
+            manifest = root / "commands.json"
+            manifest.write_text(
+                json.dumps(
+                    [
+                        self._build_command(request, path, seed)[1:]
+                        for path, seed in zip(targets, seeds, strict=True)
+                    ]
+                )
+            )
+            worker = Path(__file__).parents[1] / "generation/mlx_batch.py"
+            started = time.monotonic()
+            result = self._run_process(
+                [str(self.mlx_dir() / ".venv/bin/python"), "-B", str(worker), str(manifest)],
+                job_id=job_id,
+            )
+            result["wall_s"] = time.monotonic() - started
+            return self._run_items(request, mode, paths, seeds, (targets, result))
+
+    def _run_items(self, request, mode, paths, seeds, batch=None, adapters=None):
+        job_id, first_seed = request.job_id, seeds[0]
         audio_files: list[str] = []
         metadata_files: list[str] = []
         for index, (audio_path, metadata_path) in enumerate(paths):
-            seed = (
-                first_seed + index
-                if request.seed >= 0
-                else (first_seed if index == 0 else self.storage.random_seed())
-            )
+            if self.is_job_cancelled(job_id):
+                result = GenerationResult(
+                    job_id=job_id,
+                    status="cancelled",
+                    mode=mode,
+                    provider=self.provider_id,
+                    model=request.model,
+                    error="job cancelled",
+                    audio_files=audio_files,
+                    metadata_files=metadata_files,
+                    seed=first_seed,
+                )
+                self.storage.record_result(result)
+                return result
+            seed = seeds[index]
             try:
                 command = self._build_command(request, audio_path, seed)
             except Exception as exc:
@@ -167,7 +292,22 @@ class StableAudioMLXProvider(AudioGenerationProvider):
                     model=request.model,
                 )
 
-            process = self._run_process(command, job_id=job_id)
+            started = time.monotonic()
+            if batch:
+                targets, common = batch
+                process = dict(common)
+                if not common["error"] and not common["returncode"]:
+                    if not targets[index].is_file():
+                        process["error"] = "MLX batch returned incomplete output"
+                    else:
+                        log = targets[index].with_suffix(".log")
+                        process["stdout"] = (
+                            log.read_text(errors="replace")[-20_000:] if log.is_file() else ""
+                        )
+                        targets[index].replace(audio_path)
+            else:
+                process = self._run_process(command, job_id=job_id)
+            wall = time.monotonic() - started
             command_text = process["command"]
             stdout = process["stdout"]
             stderr = process["stderr"]
@@ -213,8 +353,7 @@ class StableAudioMLXProvider(AudioGenerationProvider):
 
             if returncode != 0:
                 error = (
-                    f"MLX sa3 exited with code {returncode}. "
-                    f"stderr: {stderr.strip() or 'empty'}"
+                    f"MLX sa3 exited with code {returncode}. stderr: {stderr.strip() or 'empty'}"
                 )
                 audio_path.unlink(missing_ok=True)
                 self.storage.write_metadata(
@@ -253,7 +392,10 @@ class StableAudioMLXProvider(AudioGenerationProvider):
                 return result
 
             try:
+                validate_started = time.monotonic()
+                self._verify_adapters(request, adapters or [])
                 self._validate_output_wav(audio_path)
+                validation = time.monotonic() - validate_started
             except (OSError, ValueError, wave.Error) as exc:
                 error = f"MLX sa3 produced an invalid WAV output: {exc}"
                 audio_path.unlink(missing_ok=True)
@@ -305,13 +447,24 @@ class StableAudioMLXProvider(AudioGenerationProvider):
                     status="done",
                     extra={
                         "batch_index": index,
-                        "command": command_text,
+                        "command": " ".join(command) if batch else command_text,
                         "stdout": stdout,
                         "stderr": stderr,
+                        "effective_loras": adapters or [],
+                        "mlx_profile": {
+                            **profile(stdout),
+                            "validation_s": validation,
+                            "batch_resident": bool(batch),
+                            **(
+                                {"batch_wall_s": process["wall_s"]}
+                                if batch
+                                else {"process_wall_s": wall}
+                            ),
+                        },
                     },
                 )
-            except (OSError, TypeError, ValueError):
-                self._cleanup_paths([path for pair in paths for path in pair])
+            except Exception:
+                self.storage.discard_uncommitted(paths)
                 raise
             audio_files.append(self.storage.relative_path(audio_path))
             metadata_files.append(self.storage.relative_path(metadata_path))
@@ -337,9 +490,7 @@ class StableAudioMLXProvider(AudioGenerationProvider):
         if self._map_model(request.model) in {"sm-music", "sm-sfx"} and request.duration > 120:
             raise ValueError("Stable Audio 3 small models support at most 120 seconds")
         if isinstance(request, InpaintRequest) and len(request.inpaint_ranges) > 1:
-            raise ValueError(
-                "Build one MLX inpaint command per range, then run them sequentially."
-            )
+            raise ValueError("Build one MLX inpaint command per range, then run them sequentially.")
 
         command = [
             str(self.sa3_binary()),
@@ -397,6 +548,7 @@ class StableAudioMLXProvider(AudioGenerationProvider):
         job_id: str,
         paths: tuple[Path, Path],
         first_seed: int,
+        adapters: list,
     ) -> GenerationResult:
         audio_path, metadata_path = paths
         scratch_dir = self.settings.scratch_dir / "mlx-inpaint"
@@ -458,6 +610,7 @@ class StableAudioMLXProvider(AudioGenerationProvider):
                 )
             if error is None:
                 try:
+                    self._verify_adapters(request, adapters)
                     self._validate_output_wav(target_path)
                 except (OSError, ValueError, wave.Error) as exc:
                     error = (
@@ -480,6 +633,8 @@ class StableAudioMLXProvider(AudioGenerationProvider):
                     error=error,
                     extra={
                         "multi_range_strategy": "sequential_mlx_inpaint",
+                        "effective_loras": adapters,
+                        "mlx_profiles": [profile(log) for log in stdouts],
                         "failed_range_index": index,
                         "commands": commands,
                         "stdout": stdouts,
@@ -527,6 +682,8 @@ class StableAudioMLXProvider(AudioGenerationProvider):
                 status="done",
                 extra={
                     "multi_range_strategy": "sequential_mlx_inpaint",
+                    "effective_loras": adapters,
+                    "mlx_profiles": [profile(log) for log in stdouts],
                     "commands": commands,
                     "stdout": stdouts,
                     "stderr": stderrs,
@@ -537,7 +694,7 @@ class StableAudioMLXProvider(AudioGenerationProvider):
                 },
             )
         except (OSError, TypeError, ValueError):
-            self._cleanup_paths([audio_path, metadata_path])
+            self.storage.discard_uncommitted([(audio_path, metadata_path)])
             raise
         result = GenerationResult(
             job_id=job_id,
@@ -570,6 +727,12 @@ class StableAudioMLXProvider(AudioGenerationProvider):
             process = subprocess.Popen(
                 command,
                 stdin=subprocess.DEVNULL,
+                env={
+                    **os.environ,
+                    "HF_HUB_OFFLINE": "1",
+                    "TRANSFORMERS_OFFLINE": "1",
+                    "UV_OFFLINE": "1",
+                },
                 cwd=str(self.mlx_dir()),
                 text=True,
                 encoding="utf-8",
