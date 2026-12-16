@@ -27,7 +27,7 @@ override-dependencies = [
 ]
 
 [tool.uv.sources]
-akousmata = { path = "vendor/akousmata-0.10.6-py3-none-any.whl" }
+akousmata = { path = "vendor/akousmata-0.10.7-py3-none-any.whl" }
 # Reviewed wheels, with the same exact bytes in owner-separated environments.
 akousma = { path = "vendor/akousma-0.11.4-py3-none-any.whl" }
 akouo-contract = { path = "vendor/akouo_contract-0.13.2-py3-none-any.whl" }
@@ -39,7 +39,7 @@ Issues = "https://github.com/sonicfieldlabs/germ/issues"
 
 [project.optional-dependencies]
 room = ["pyroomacoustics==0.10.1", "scipy>=1.14,<2"]
-spectral = ["akousmata>=0.10.6; python_version >= '3.11'"]
+spectral = ["akousmata>=0.10.7; python_version >= '3.11'"]
 python-provider = [
     "torchcodec==0.17.0",
     "fsspec>=2026.6.0",

@@ -1,7 +1,7 @@
 # Runtime dependencies
 
 GERM requires `akousma>=0.11.4` and `akouo-contract>=0.13.2`. Its optional
-spectral extra requires `akousmata>=0.10.6` on Python >=3.11. These packages
+spectral extra requires `akousmata>=0.10.7` on Python >=3.11. These packages
 supply retained covenant policy and checked object resolution. Verify the
 versions installed by each owner before assuming cross-owner parity.
 
