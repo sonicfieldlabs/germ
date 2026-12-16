@@ -4,9 +4,14 @@ import json
 import os
 from pathlib import Path
 import resource
-import shutil
+import hashlib
 import sys
 import time
+
+
+def sha(path):
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def main():
@@ -69,7 +74,12 @@ def main():
     music = fields.get("source", {}).get("music", {})
     mode = request["mode"]
     task = {"text-to-audio": "text2music", "audio-to-audio": "cover", "inpainting": "repaint"}[mode]
+    source = fields.get("input_audio_path")
+    parent = sha(source) if source else None
     params = GenerationParams(
+        guidance_scale=1.0,
+        enable_normalization=True,
+        normalization_db=-1.0,
         task_type=task,
         caption=fields["prompt"],
         lyrics=music.get("lyrics") or "[Instrumental]",
@@ -102,11 +112,14 @@ def main():
     )
     if not result.success or len(result.audios) != 1:
         raise RuntimeError(result.error or "ACE-Step produced no single result")
-    shutil.copyfile(result.audios[0]["path"], request["output"])
+
     import soundfile as sf
     import numpy as np
 
-    samples, rate = sf.read(request["output"], always_2d=True)
+    samples, rate = sf.read(result.audios[0]["path"], always_2d=True)
+    original = len(samples)
+    if rate != 48000 or samples.shape[1] != 2:
+        raise ValueError("Expected 48 kHz stereo")
     if not np.isfinite(samples).all():
         raise ValueError("Non-finite generation output")
     expected = round(fields["duration"] * rate)
@@ -116,7 +129,33 @@ def main():
     if len(samples) < expected:
         samples = np.pad(samples, ((0, expected - len(samples)), (0, 0)))
     sf.write(request["output"], samples, rate, subtype="PCM_16")
+    samples, rate = sf.read(request["output"], always_2d=True)
+    if not np.any(samples) or np.max(np.abs(samples)) > 10 ** (-1 / 20) + 2 / 32768:
+        raise ValueError("Generated audio is silent or exceeds the peak target")
+    if source and sha(source) != parent:
+        raise ValueError("Source changed during inference")
     receipt = dict(
+        mode=mode,
+        model="acestep-v15-turbo",
+        worker_sha256=sha(__file__),
+        request_sha256=hashlib.sha256(
+            json.dumps(fields, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
+        ).hexdigest(),
+        input_sha256=parent,
+        output_sha256=sha(request["output"]),
+        edit_ranges=fields.get("inpaint_ranges", []),
+        steps=params.inference_steps,
+        cfg_scale=params.guidance_scale,
+        cover_strength=params.audio_cover_strength if task == "cover" else None,
+        normalization=dict(
+            stage="upstream",
+            enabled=params.enable_normalization,
+            target_dbfs=params.normalization_db,
+        ),
+        encoding="PCM_16",
+        original_frames=original,
+        trim_frames=max(0, original - expected),
+        pad_frames=max(0, expected - original),
         seconds=time.monotonic() - started,
         sample_rate=rate,
         channels=samples.shape[1],

@@ -204,8 +204,8 @@ listening, re-listening, sonic memory, and cultivation.
 | Component | Version / contract | GERM integration |
 | --- | --- | --- |
 | [OÍDA](https://github.com/sonicfieldlabs/oida) | `oida/gateway/v0.6` | Re-listen to generated sound, derive editable prompts, and retain a listening only when requested. |
-| [Earworm](https://github.com/sonicfieldlabs/earworm) | `akousma 0.11.3` (pinned) / Akousma spec 1.6 / `earworm/auditum/v2` | Preserve accountable listener types, route decisions, honest absence, disagreement, provenance, lineage, and additive revisions without treating them as equivalent. |
-| [Akousmata](https://github.com/sonicfieldlabs/akousmata) | `akousmata 0.10.4` (pinned; optional `spectral` extra) | Import remembered sound, prompt, or lineage; write successful generations back as child akousmata and retain supplied auditum blocks. |
+| [Earworm](https://github.com/sonicfieldlabs/earworm) | `akousma 0.11.4` (pinned) / Akousma spec 1.6 / `earworm/auditum/v2` | Preserve accountable listener types, route decisions, honest absence, disagreement, provenance, lineage, and additive revisions without treating them as equivalent. |
+| [Akousmata](https://github.com/sonicfieldlabs/akousmata) | `akousmata 0.10.7` (pinned; optional `spectral` extra) | Import remembered sound, prompt, or lineage; write successful generations back as child akousmata and retain supplied auditum blocks. |
 | [AKOÚŌ](https://github.com/sonicfieldlabs/akouo) | `akouo-contract 0.13.2` (pinned) / `akouo/v0.9` | Keeps embodied reports distinct from machine inference while structuring evidence permissions, apparatus, temporal passes, and covenants. |
 | [Algophony](https://github.com/sonicfieldlabs/algophony) | No version pinned | Can evaluate lineage-bearing generation batches without changing GERM's generation state. |
 | [ORAM](https://github.com/sonicfieldlabs/oram) | No version pinned | Uses the local GERM-compatible generation surface for constrained sound summoning and transformation. |
@@ -425,3 +425,19 @@ decisions](docs/generation-decisions.md) use A13/E16 without automatic follow-up
 See [Cosmo generation and agent assets](docs/cosmo-and-agent-packs.md) for the local integration.
 
 [Designed aperture-test sources and optional simulated rooms](docs/simulated-fields.md) use bounded oscillators and MASA descendant receipts. These are digital simulations, not measured-room evidence.
+
+
+### Optional ACE-Step Turbo
+
+Select `ace_step/acestep-v15-turbo` explicitly after local evaluation with the
+listening-stack installer. The supported modes are text generation, cover from a source,
+and repaint with one interval. Submit one 10–30 second result, eight steps and CFG 1.
+Negative prompts, LoRA and continuation are unsupported. Use `source.music` for tempo,
+key, meter, language and lyrics. For cover, strength equals one minus `init_noise_level`.
+A repaint can change samples outside the selected interval.
+
+The upstream worker enables peak normalization to −1 dBFS. GERM trims or zero-pads
+within 100 ms, writes 48 kHz stereo PCM16 and measures that file without normalizing
+again. The private `ace_step` record binds the request, parent and output hashes,
+worker, runtime, seed, edit ranges, measured peak and RMS, frame adjustments and timing.
+Removing `GERM_ACE_CONFIG` disables this optional provider. Existing selections stay explicit.

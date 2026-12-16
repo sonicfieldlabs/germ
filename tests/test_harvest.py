@@ -93,4 +93,56 @@ def test_cancel_at_publication_and_refusal(request_data, monkeypatch):
     monkeypatch.setattr(harvest, "check_source", cancel)
     response = client.post("/process/harvest", json=req)
     assert response.json()["status"] == "cancelled"
-    assert client.get("/process/results/" + req["request_id"]).status_code == 404
+    assert client.get("/process/results/" + req["request_id"]).json() == response.json()
+    assert not harvest.group_path(req["request_id"]).exists()
+    assert client.post("/process/harvest", json=req).json() == response.json()
+
+
+def test_failed_and_interrupted_groups_are_never_implicitly_retried(request_data, monkeypatch):
+    calls = []
+
+    def fail(*args):
+        calls.append(True)
+        raise RuntimeError("private worker message")
+
+    monkeypatch.setattr(harvest, "run_worker", fail)
+    identifier = request_data["request_id"]
+    assert client.post("/process/harvest", json=request_data).status_code == 422
+    failed = client.get("/process/results/" + identifier).json()
+    assert failed["status"] == "failed" and failed["outputs"] == []
+    assert "private" not in str(failed) and request_data["source"] not in str(failed)
+    assert client.post("/process/harvest", json=request_data).json() == failed
+    storage.write_json_atomic(harvest.lifecycle_path(identifier), dict(failed, status="running"))
+    assert client.post("/process/harvest", json=request_data).json()["status"] == "needs_review"
+    assert calls == [True]
+
+
+def test_child_request_ids_fit_job_schema():
+    from pydantic import ValidationError
+    from server.routes.workspace import Render
+
+    assert len(Render(mode="prompt", request_id="x" * 98).request_id + "-0") == 100
+    with pytest.raises(ValidationError):
+        Render(mode="prompt", request_id="x" * 99)
+
+
+def test_processing_pins_library_sound_revision_and_output_bytes(request_data):
+    from server.routes.library import library_items, library_key
+    from pathlib import Path
+
+    storage.touch_library()
+    item = next(i for i in library_items() if i.get("audio_file") and
+                (settings.project_root/i["audio_file"]).resolve() == Path(request_data["source"]).resolve())
+    data = dict(request_data, source_key=library_key(item), expected_revision="stale")
+    assert client.post("/process/harvest",json=data).status_code==409
+    data.update(expected_revision="fixture-v1",request_id=uuid4().hex)
+    result = client.post("/process/harvest",json=data)
+    assert result.status_code==200, result.text
+    group = result.json()
+    output = group["outputs"][0]
+    assert output["parents"]==["sha256:"+data["sha256"],item["sound_id"]]
+    row = client.get("/workspace/library", params={"sound_id":output["sound_id"]}).json()["items"][0]
+    assert row["retained"]["request_id"]==group["id"]
+    path = settings.output_root/output["file"]
+    path.write_bytes(path.read_bytes()+b"change")
+    assert client.get("/library/audio/"+row["key"]+"/resolve").status_code==409

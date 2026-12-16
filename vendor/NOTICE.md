@@ -5,7 +5,7 @@ Installation uses the vendored bytes and requires no sibling checkouts.
 
 All three wheels were reproduced byte for byte with Hatchling 1.33.0.
 AKOÚŌ 0.13.2 used the recorded commit and Hatchling's default timestamp.
-Akousma 0.11.3 and Akousmata 0.10.4 used the owners' development sources
+Akousma 0.11.4 and Akousmata 0.10.7 used the owners' development sources
 and `SOURCE_DATE_EPOCH=1796947200`. Their base commits alone cannot recreate
 those changes. Preserve these exact artifacts until the owners provide
 committed replacements. Registry publication and runtime rollout are separate.

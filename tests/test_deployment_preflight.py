@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from server.ace import contract
 from fastapi import HTTPException
 
 from server.ace.deployment import deployment as ace
@@ -22,7 +23,8 @@ def manifest(tmp_path):
              str(Path(validator_file).resolve()): "b" * 64,
              str(root / "ace/worker.py"): "c" * 64,
              str(root / "research/worker.py"): "d" * 64,
-             str(tmp_path / "evaluation.json"): "e" * 64}
+             str(tmp_path / "evaluation.json"): contract.sha(tmp_path/"evaluation.json"),
+             str(root/"ace/contract.py"): "b"*64}
     for name in ("ace/deployment.py", "research/deployment.py", "providers/ace_step_provider.py", "providers/research_provider.py"):
         files[str(root / name)] = "b" * 64
     for component in ("acestep-v15-turbo", "vae", "Qwen3-Embedding-0.6B"):
@@ -34,9 +36,9 @@ def manifest(tmp_path):
     model = tmp_path / "model.onnx"
     model.touch()
     files[str(model)] = "f" * 64
-    return dict(status="admitted", model="acestep-v15-turbo", revision="a" * 40,
-                runtime_commit="b" * 40, python=sys.executable,
-                checkpoints=str(tmp_path), evaluation_sha256="e" * 64,
+    return dict(status="admitted", model="acestep-v15-turbo", **contract.IDENTITY,
+                contract="germ/ace-deployment/v1", evaluation=str(tmp_path/"evaluation.json"), python=sys.executable,
+                checkpoints=str(tmp_path), evaluation_sha256=contract.sha(tmp_path/"evaluation.json"),
                 limits=dict(max_duration=30, max_job_seconds=300, concurrency=1, planner=False),
                 files=files, model_path=str(model), tool="basic-pitch", profile="general",
                 license="Apache-2.0")

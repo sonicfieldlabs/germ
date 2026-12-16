@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -102,6 +103,10 @@ def _project_item_fields(item: dict[str, Any], fields: set[str] | None) -> dict[
 
 
 _inventory = LibraryIndex(AUDIO_EXTENSIONS)
+_output_audio_cache = {}
+_external_metadata_cache = {}
+_digest_lock = Lock()
+_digest_index = {}
 _external_audio_cache: dict[tuple[Path, Path], tuple[tuple, dict]] = {}
 
 
@@ -414,7 +419,7 @@ def _build_library_items() -> list[dict[str, Any]]:
         entries = [(path, stamp) for path, stamp in (directory.files.items() if directory else ())
                    if path.suffix == ".json"]
         entries.sort(key=lambda entry: entry[1][3], reverse=True)
-        for path, stamp in entries[:MAX_LIBRARY_ITEMS]:
+        for path, stamp in entries:
             key = str(path)
             seen.add(key)
             cached = _metadata_item_cache.get(key)
@@ -475,7 +480,7 @@ def _build_library_items() -> list[dict[str, Any]]:
         entries = [(path, stamp) for path, stamp in (directory.files.items() if directory else ())
                    if path.suffix == ".json"]
         entries.sort(key=lambda entry: entry[1][3], reverse=True)
-        for path, stamp in entries[:MAX_LIBRARY_ITEMS]:
+        for path, stamp in entries:
             key = str(path)
             seen.add(key)
             cached = _metadata_item_cache.get(key)
@@ -491,8 +496,9 @@ def _build_library_items() -> list[dict[str, Any]]:
     for stale_key in [key for key in _metadata_item_cache if key not in seen]:
         _metadata_item_cache.pop(stale_key, None)
 
+    output_cache = {}
     if settings.output_root.exists():
-        for path in _inventory.files[settings.output_root]:
+        for path, stamp in _inventory.files[settings.output_root].items():
             if (
                 path.suffix.lower() not in AUDIO_EXTENSIONS
                 or settings.metadata_dir in path.parents
@@ -504,24 +510,40 @@ def _build_library_items() -> list[dict[str, Any]]:
             if relative in indexed_audio:
                 continue
             try:
-                item = _audio_item(path)
-                if group_name := storage.retained_group(path):
-                    item["retained_group"] = group_name
+                cached = _output_audio_cache.get(path)
+                if cached and cached[0] == stamp:
+                    item = cached[1]
+                else:
+                    item = _audio_item(path)
+                    if group_name := storage.retained_group(path):
+                        item["retained_group"] = group_name
+                output_cache[path] = (stamp, item)
                 items.append(item)
             except OSError:
                 continue
             indexed_audio.add(relative)
 
+    _output_audio_cache.clear()
+    _output_audio_cache.update(output_cache)
     external_cache = {}
+    metadata_cache = {}
     for root in settings.library_audio_roots:
         files = _inventory.files[root]
         metadata_dir = _inventory.directories.get(root / "metadata")
-        for metadata_path in (metadata_dir.files if metadata_dir else ()):
+        for metadata_path in metadata_dir.files if metadata_dir else ():
             if metadata_path.suffix != ".json":
                 continue
-            item = _metadata_item(metadata_path, library_root=root)
+            entry = (root, metadata_path)
+            cached = _external_metadata_cache.get(entry)
+            stamp = files.get(metadata_path)
+            if cached and cached[0] == stamp and files.get(cached[1]) == cached[2] and cached[2]:
+                item = cached[3]
+            else:
+                item = _metadata_item(metadata_path, library_root=root)
             if item and item.get("audio_exists") and item.get("audio_file"):
-                absolute = str((settings.project_root / item["audio_file"]).resolve())
+                target = (settings.project_root / item["audio_file"]).resolve()
+                metadata_cache[entry] = (stamp, target, files.get(target), item)
+                absolute = str(target)
                 if absolute not in indexed_audio:
                     item["read_only"] = True
                     items.append(item)
@@ -563,10 +585,12 @@ def _build_library_items() -> list[dict[str, Any]]:
                 indexed_audio.add(str(path))
             except OSError:
                 continue
+    _external_metadata_cache.clear()
+    _external_metadata_cache.update(metadata_cache)
     _external_audio_cache.clear()
     _external_audio_cache.update(external_cache)
     items.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
-    return items[:MAX_LIBRARY_ITEMS]
+    return items
 
 
 @router.get("/library", response_model=None)
@@ -624,19 +648,47 @@ def _refresh_library_unlocked(signature=None):
         memory_index = {}
         for item in items:
             ids = item.get("memory_ids")
-            if (not item.get("audio_exists") or not item.get("audio_file")
-                    or not isinstance(ids, list)
-                    or not all(isinstance(rid, str) and re.fullmatch(r"[A-Za-z0-9_:-]{1,100}", rid) for rid in ids)):
+            if (
+                not item.get("audio_exists")
+                or not item.get("audio_file")
+                or not isinstance(ids, list)
+                or not all(
+                    isinstance(rid, str) and re.fullmatch(r"[A-Za-z0-9_:-]{1,100}", rid)
+                    for rid in ids
+                )
+            ):
                 continue
             for rid in ids:
-                memory_index.setdefault(rid, {
-                    "key": library_key(item),
-                    "title": str(item.get("title") or "Retained listening audio")[:256],
-                    "memory_ids": [rid],
-                    "duration": item.get("duration"),
-                })
-        _library_cache.update(items=items, built_signature=signature, memory_index=memory_index,
-                              key_index={library_key(item): item for item in items})
+                memory_index.setdefault(
+                    rid,
+                    {
+                        "key": library_key(item),
+                        "title": str(item.get("title") or "Retained listening audio")[:256],
+                        "memory_ids": [rid],
+                        "duration": item.get("duration"),
+                    },
+                )
+        by_file, by_parent, by_sound = {}, {}, {}
+        for item in items:
+            if not item.get("audio_file") or not item.get("audio_exists"):
+                continue
+            file = settings.project_root / item["audio_file"]
+            by_file.setdefault(str(file), []).append(item)
+            if ".." in file.parts:
+                by_file.setdefault(str(file.resolve()), []).append(item)
+            by_sound.setdefault(item.get("sound_id"), []).append(item)
+            for parent in item.get("parents") or []:
+                if isinstance(parent, str):
+                    by_parent.setdefault(parent, []).append(item)
+        _library_cache.update(
+            items=items,
+            built_signature=signature,
+            memory_index=memory_index,
+            file_index=by_file,
+            parent_index=by_parent,
+            sound_index=by_sound,
+            key_index={library_key(item): item for item in items},
+        )
 
 
 def library_memory_replay(record_id: str) -> list[dict]:
@@ -654,12 +706,58 @@ def library_memory_replay(record_id: str) -> list[dict]:
     return [{**item, "memory_ids": list(item["memory_ids"])}]
 
 
+class LibraryRows(list):
+    """An immutable catalog generation plus the currently admitted subset."""
+
+    def __init__(self, items, signature):
+        super().__init__(items)
+        self.revision = hashlib.sha256(
+            (repr(signature) + "".join(library_key(item) for item in items)).encode()
+        ).hexdigest()
+
+
+def library_lookup(*, keys=(), paths=(), sounds=(), parents=()):
+    """Look up only requested identities and their visible children, regardless of page."""
+    with _library_cache_lock:
+        _refresh_library_unlocked()
+        selected = [_library_cache["key_index"].get(key) for key in keys]
+        for name, values in (
+            ("file_index", paths),
+            ("sound_index", sounds),
+            ("parent_index", parents),
+        ):
+            for value in values:
+                selected.extend(_library_cache[name].get(value, ()))
+        items = list(
+            {
+                library_key(i): i
+                for i in selected
+                if i and i.get("audio_exists") and i.get("audio_file")
+            }.values()
+        )
+        children = {
+            i["sound_id"]: _library_cache["parent_index"].get(i["sound_id"], ()) for i in items
+        }
+        signature = _library_cache.get("built_signature")
+    permitted = _permitted_items(items + [c for family in children.values() for c in family])
+    visible = {id(i) for i in permitted}
+    return LibraryRows(
+        [
+            dict(i, children=[c["sound_id"] for c in children[i["sound_id"]] if id(c) in visible])
+            for i in items
+            if id(i) in visible
+        ],
+        signature,
+    )
+
+
 def library_items() -> list[dict[str, Any]]:
     """Share Petri's cached index with other local clients."""
     with _library_cache_lock:
         _refresh_library_unlocked()
         items = list(_library_cache["items"])
-    return _permitted_items(items)
+        signature = _library_cache.get("built_signature")
+    return LibraryRows(_permitted_items(items), signature)
 
 
 def _permitted_items(items):
@@ -667,9 +765,15 @@ def _permitted_items(items):
     # but those artifacts and their prompts must not become readable results.
     # One request shares one admission session: each record is read once per request.
     from server.memory_policy import AdmissionSession, validate_context
+
     permitted = []
+
     def context_of(item):
-        return item.get("generation_context") or (item.get("lineage", {}).get("operation_params") or {}).get("generation_context") or {}
+        return (
+            item.get("generation_context")
+            or (item.get("lineage", {}).get("operation_params") or {}).get("generation_context")
+            or {}
+        )
 
     def influence_ids():
         for item in items:
@@ -706,6 +810,11 @@ def resolve_library_audio(key: str) -> tuple[dict, Path]:
         item = None
     if item is None or not item.get("audio_exists") or not item.get("audio_file"):
         raise HTTPException(404, "Sound is no longer available in the library")
+    return item, admitted_audio_path(item)
+
+
+def admitted_audio_path(item):
+    """Apply the same root and symlink checks to individual and batched resolutions."""
     source = settings.project_root / item["audio_file"]
     try:
         path = source.resolve(strict=True)
@@ -714,9 +823,34 @@ def resolve_library_audio(key: str) -> tuple[dict, Path]:
     if item.get("read_only") and source != path:
         raise HTTPException(404, "Library audio source changed")
     roots = [settings.output_root, *settings.library_audio_roots]
-    if not path.is_file() or path.suffix.lower() not in AUDIO_EXTENSIONS or not any(storage.is_within(path, root) for root in roots):
+    if (
+        not path.is_file()
+        or path.suffix.lower() not in AUDIO_EXTENSIONS
+        or not any(storage.is_within(path, root) for root in roots)
+    ):
         raise HTTPException(404, "Library audio is unavailable")
-    return item, path
+    return path
+
+
+def by_digest(rows, sha):
+    """Build the reverse content index on explicit demand, outside the catalog lock."""
+    revision = getattr(rows, "revision", None)
+    with _digest_lock:
+        if not revision or _digest_index.get("revision") != revision:
+            index = {}
+            for item in rows:
+                if not item.get("audio_file") or not item.get("audio_exists"):
+                    continue
+                try:
+                    digest = audio_details(admitted_audio_path(item))[0]
+                except (HTTPException, OSError):
+                    continue
+                index.setdefault(digest, []).append(library_key(item))
+            _digest_index.update(revision=revision, keys=index)
+        keys = _digest_index["keys"].get(sha, ())
+    # Resolve again against the current permission set and file identity.
+    selected = library_lookup(keys=keys)
+    return [row for row in selected if audio_details(admitted_audio_path(row))[0] == sha]
 
 
 @router.get("/library/audio/{key}/authorization")
@@ -725,25 +859,56 @@ def library_audio_authorization(key: str):
     if path.stat().st_size > 128 * 1024 * 1024:
         raise HTTPException(413, "Sound exceeds the Station audio limit")
     source_type = item.get("source_type")
-    kind = source_type if source_type in {"import", "discovery"} else (
-        "generated" if str(item.get("provider", "")).startswith(
-            ("stable_audio", "stability", "synthesis", "mock", "ace_step", "research")
-        ) else source_type or "audio"
+    kind = (
+        source_type
+        if source_type in {"import", "discovery"}
+        else (
+            "generated"
+            if str(item.get("provider", "")).startswith(
+                ("stable_audio", "stability", "synthesis", "mock", "ace_step", "research")
+            )
+            else source_type or "audio"
+        )
     )
-    context = ((item.get("lineage") or {}).get("operation_params") or {}).get("generation_context") or {}
-    title = (f"Memory composition · {len(context.get('memory_influences', []))} records"
-             if context.get("workspace_mode") == "memory"
-             else item.get("title") or item.get("prompt") or path.stem)
-    return {"contract": "germ/audio-authorization/v1", "path": str(path), "key": key,
-            "sound_id": item["sound_id"], "kind": kind, "title": title,
-            "memory_ids": item.get("memory_ids") or []}
+    context = ((item.get("lineage") or {}).get("operation_params") or {}).get(
+        "generation_context"
+    ) or {}
+    title = (
+        f"Memory composition · {len(context.get('memory_influences', []))} records"
+        if context.get("workspace_mode") == "memory"
+        else item.get("title") or item.get("prompt") or path.stem
+    )
+    return {
+        "contract": "germ/audio-authorization/v1",
+        "path": str(path),
+        "key": key,
+        "sound_id": item["sound_id"],
+        "kind": kind,
+        "title": title,
+        "memory_ids": item.get("memory_ids") or [],
+    }
 
 
 @router.get("/library/audio/{key}/resolve")
 def library_audio_location(key: str):
     item, path = resolve_library_audio(key)
-    # Compute only on explicit resolution, not while painting the library index.
-    before = path.stat()
+    sha, duration = audio_details(path)
+    if item.get("retained_group") and item.get("sha256") and item["sha256"] != sha:
+        raise HTTPException(409, "Retained output changed")
+    return {"path": str(path), "sound_id": item["sound_id"], "sha256": sha, "duration": duration}
+
+
+def audio_details(path):
+    stamp = file_stamp(path.stat())
+    result = _read_audio(path, stamp)
+    if file_stamp(path.stat()) != stamp:
+        raise HTTPException(409, "Library audio changed during resolution")
+    return result
+
+
+@lru_cache(maxsize=32768)
+def _read_audio(path, stamp):
+    # Permissions and root checks run before every lookup. Only byte facts are reusable.
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
@@ -756,9 +921,9 @@ def library_audio_location(key: str):
     except (OSError, RuntimeError, ValueError, ZeroDivisionError) as exc:
         raise HTTPException(422, "Cannot verify retained audio duration") from exc
     after = path.stat()
-    if file_stamp(before) != file_stamp(after):
+    if stamp != file_stamp(after):
         raise HTTPException(409, "Library audio changed during resolution")
-    return {"path": str(path), "sound_id": item["sound_id"], "sha256": digest.hexdigest(), "duration": duration}
+    return digest.hexdigest(), duration
 
 
 @router.get("/library/audio/{key}")

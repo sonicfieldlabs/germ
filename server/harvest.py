@@ -46,6 +46,7 @@ MODELS = {
 }
 guard = threading.RLock()
 active = {}
+active_receipts = {}
 pool = ResidentPool("germ")
 Id = Literal["harvest", "stems", "enhance"]
 
@@ -58,6 +59,8 @@ class Processing(BaseModel):
     wav_base64: str | None = Field(default=None, max_length=32 * 1024**2)
     sha256: str = Field(pattern="^[a-f0-9]{64}$")
     grant: Literal["derive-and-retain"]
+    source_key: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
+    expected_revision: str | None = Field(default=None, min_length=1, max_length=256)
     start: float = Field(default=0, ge=0)
     seconds: float = Field(gt=0, le=60)
     prompt: str = Field(default="", max_length=256)
@@ -195,6 +198,9 @@ def catalog():
                         model=model,
                         available=True,
                         revision=entry["revision"],
+                        max_input_seconds=(entry.get("report") or {}).get("max_input_seconds", 60),
+                        measured_peak_memory_mib=(entry.get("report") or {}).get("peak_mib"),
+                        simulated=model == "mock",
                         labels=entry.get("labels"),
                         license=entry.get("license", "synthetic"),
                         commercial_ok=entry.get("commercial_ok", True),
@@ -206,6 +212,16 @@ def catalog():
 
 
 def check_source(path, req):
+    if req.source_key:
+        from server.routes.library import resolve_library_audio
+
+        item, admitted = resolve_library_audio(req.source_key)
+        if not req.source or admitted.resolve() != path.resolve():
+            raise HTTPException(409, "Processing source no longer matches the selected sound")
+        if (item.get("generation_receipt") or {}).get("profile") == "noncommercial_research":
+            raise HTTPException(403, "Use Research instruments for restricted material")
+        if item.get("retained_group") and item.get("sha256") and item["sha256"] != req.sha256:
+            raise HTTPException(409, "Retained source digest changed")
     if path.stat().st_size > 256 * 1024**2 or file_digest(path) != req.sha256:
         raise HTTPException(409, "Source changed or exceeds input limit")
     if req.source and storage.is_within(path, settings.output_root):
@@ -317,14 +333,36 @@ def group_path(identifier):
     return destination
 
 
+def lifecycle_path(identifier: str) -> Path:
+    # Keep lifecycle information outside published groups. A failed job has no media.
+    group_path(identifier)
+    path = settings.output_root / "processing-receipts" / (identifier + ".json")
+    if path.is_symlink() or not storage.is_within(path, settings.output_root):
+        raise HTTPException(403, "Invalid processing receipt")
+    return path
+
+
 @router.get("/process/results/{identifier}")
 def result(identifier: str):
-    path = group_path(identifier) / "result.json"
-    if path.is_file() and not path.is_symlink():
-        return json.loads(path.read_text())
     with guard:
+        path = group_path(identifier) / "result.json"
+        if path.is_file() and not path.is_symlink():
+            return json.loads(path.read_text())
         if identifier in active:
-            return dict(status="running", id=identifier)
+            return dict(active_receipts.get(identifier, {}), status="running", id=identifier)
+        receipt = lifecycle_path(identifier)
+        if receipt.is_file():
+            try:
+                value = json.loads(receipt.read_text())
+                if (not isinstance(value, dict) or value.get("id") != identifier
+                    or value.get("contract") != "germ/processing-lifecycle/v1"
+                    or value.get("status") not in {"running", "cancelled", "failed"}):
+                    raise ValueError
+            except (OSError, ValueError) as exc:
+                raise HTTPException(409, "Processing receipt requires review") from exc
+            if value["status"] == "running":
+                value["status"] = "needs_review"
+            return value
     raise HTTPException(404, "No published group")
 
 
@@ -436,6 +474,13 @@ def publish(
         else ["enhanced"]
     )
     parent = "sha256:" + req.sha256
+    # The full source is hashed at admission and again just before publication.
+    # Resolve only the inexpensive identity here, without a third full-file read.
+    parent_id = None
+    if req.source_key:
+        from server.routes.library import resolve_library_audio
+
+        parent_id = resolve_library_audio(req.source_key)[0]["sound_id"]
     for label in labels:
         audio = tmp / (label + ".wav")
         if audio.is_symlink() or audio.stat().st_size > 128 * 1024**2:
@@ -467,7 +512,7 @@ def publish(
             file=relative,
             sha256=sha,
             sound_id=sound_id,
-            parents=[parent],
+            parents=[parent, parent_id] if parent_id else [parent],
             sample_rate=info.samplerate,
             channels=info.channels,
             frames=info.frames,
@@ -492,6 +537,9 @@ def publish(
             duration=info.duration,
             source_region=interval,
             operation_params=params,
+            generation_receipt={"profile": "noncommercial_research"} if config.get("commercial_ok") is False else {},
+            processing_revision=config["revision"],
+            processing_request=req.request_id,
             output_integrity=dict(
                 state="known",
                 value=dict(
@@ -548,25 +596,43 @@ def process(operation: Id, req: Processing):
     if req.model == "mock" and (req.judge or req.predict_spans or req.candidates > 1):
         raise HTTPException(422, "Mock processing cannot score or predict spans")
     params = req.model_dump(exclude={"source", "wav_base64", "request_id"})
+    # Keep identities of historic path-only requests stable.
+    for key in ("source_key", "expected_revision"):
+        if params.get(key) is None:
+            params.pop(key, None)
     request_hash = digest(dict(operation=operation, parameters=params))
     destination = group_path(req.request_id)
+    journal = lifecycle_path(req.request_id)
+    receipt = dict(
+        contract="germ/processing-lifecycle/v1", id=req.request_id,
+        operation=operation, model=req.model, source_sha256=req.sha256,
+        request_hash=request_hash, status="running", outputs=[], started_at=utc_now_iso(),
+    )
+    admitted = False
     cancel = threading.Event()
     with guard:
-        if destination.exists():
+        if req.request_id in active:
+            raise HTTPException(409, "Processing request already running")
+        if destination.exists() or journal.exists():
             saved = result(req.request_id)
-            if saved["request_hash"] != request_hash:
+            if saved.get("request_hash") != request_hash:
                 raise HTTPException(409, "Request already used")
             return saved
         if active:
             raise HTTPException(409, "Processing worker occupied")
         active[req.request_id] = cancel
+        active_receipts[req.request_id] = receipt.copy()
     try:
         config = deployment(operation, req.model)
+        if req.expected_revision and req.expected_revision != config["revision"]:
+            raise HTTPException(409, "Processing deployment changed")
         settings.scratch_dir.mkdir(parents=True, exist_ok=True)
         destination.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=settings.scratch_dir) as work:
             tmp = Path(work)
             path, interval = prepare(tmp, req, config, operation)
+            storage.write_json_atomic(journal, receipt)
+            admitted = True
             check_cancel(cancel)
             report = run_worker(tmp, config, req, operation, cancel)
             return publish(
@@ -583,7 +649,8 @@ def process(operation: Id, req: Processing):
                 path,
             )
     except Cancelled:
-        return dict(status="cancelled", id=req.request_id, outputs=[])
+        receipt.update(status="cancelled", finished_at=utc_now_iso())
+        return receipt
     except PermissionError as exc:
         raise HTTPException(403, "Input outside allowed roots") from exc
     except (
@@ -598,4 +665,13 @@ def process(operation: Id, req: Processing):
         raise HTTPException(422, "Check local deployment, source and processing bounds") from exc
     finally:
         with guard:
-            active.pop(req.request_id, None)
+            try:
+                # A successful atomic publication is itself the final receipt. If it goes
+                # missing later, the surviving journal forbids an automatic second run.
+                if admitted and not (destination / "result.json").is_file():
+                    if receipt["status"] != "cancelled":
+                        receipt.update(status="failed", finished_at=utc_now_iso())
+                    storage.write_json_atomic(journal, receipt)
+            finally:
+                active.pop(req.request_id, None)
+                active_receipts.pop(req.request_id, None)
