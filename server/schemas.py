@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from server.audio_format import ExportSubtype
 
-ProviderId = Literal["ace_music_flash", "yue2", "moss_sfx", "kokoro", "piper", "research", "ace_step", "synthesis", "mock", "stable_audio_python", "stable_audio_mlx", "stability_api"]
+ProviderId = Literal["elevenlabs", "ace_music_flash", "yue2", "moss_sfx", "kokoro", "piper", "research", "ace_step", "synthesis", "mock", "stable_audio_python", "stable_audio_mlx", "stability_api"]
 ModeId = Literal["text-to-audio", "audio-to-audio", "inpainting", "continuation"]
 SnapDivision = Literal["1/4", "1/8", "1/16", "1/32", "triplet"]
 TimeModuleType = Literal[
@@ -865,7 +865,18 @@ class BaseGenerationRequest(JSONRequestModel):
 
 
 class GenerateRequest(BaseGenerationRequest):
-    pass
+    _hosted: Any = None
+    request_id: str | None = Field(default=None, exclude=True, pattern=r"^[A-Za-z0-9_-]{1,98}$")
+    output_format: str | None = Field(default=None, exclude=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def hosted_fields(cls, data):
+        if isinstance(data,dict) and data.get("provider")=="elevenlabs":
+            from server.generation.hosted import FIELDS
+            if set(data)-FIELDS or not isinstance(data.get("duration"),(int,float)) or isinstance(data.get("duration"),bool):
+                raise ValueError("Hosted generation accepts only the reviewed fields")
+        return data
 
 
 class AudioToAudioRequest(BaseGenerationRequest):
@@ -949,6 +960,7 @@ class ProviderStatus(BaseModel):
     models: list[str]
     ready_models: list[str] | None = None
     controls: dict[str, dict] = Field(default_factory=dict)
+    capabilities: dict[str, dict] = Field(default_factory=dict)
     operations: dict[str, list[str]] = Field(default_factory=dict)
     loaded_model: str | None = None
     device: str = "unknown"
@@ -1224,6 +1236,14 @@ class JobStatus(BaseModel):
 
 
 class JobSubmitRequest(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def hosted_envelope(cls,data):
+        if isinstance(data,dict) and isinstance(data.get("request"),dict) and data["request"].get("provider")=="elevenlabs":
+            if set(data)-{"request_id","mode","request"}:
+                raise ValueError("Unexpected hosted request fields")
+        return data
+
     mode: ModeId
     request: dict[str, Any]
     request_id: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")

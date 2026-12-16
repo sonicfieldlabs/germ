@@ -10,7 +10,8 @@ from akousma.resource_admission import admitted
 from akousma.residency import ResidentPool
 from server.providers.base import AudioGenerationProvider, admission_checkpoint
 from server.schemas import GenerationResult
-from server.ace.deployment import deployment, music_parameters, sha
+from server.ace.deployment import deployment, validate_request
+from server.ace.contract import sha, validate_output
 
 
 class ACEStepProvider(AudioGenerationProvider):
@@ -56,55 +57,22 @@ class ACEStepProvider(AudioGenerationProvider):
 
     @admitted("germ", checkpoint=admission_checkpoint)
     def _run(self, request, mode):
-        with ResidentPool("germ").use("ace_step_provider", 16384,
-                                       checkpoint=lambda: admission_checkpoint(self, request)):
+        with ResidentPool("germ").use(
+            "ace_step_provider", 16384, checkpoint=lambda: admission_checkpoint(self, request)
+        ):
             return self._run_reserved(request, mode)
 
     def _run_reserved(self, request, mode):
         started = time.monotonic()
         config = deployment(verify=True)
         verification = time.monotonic() - started
-        if (
-            request.model != "acestep-v15-turbo"
-            or request.batch_size != 1
-            or not 10 <= request.duration <= 30
-        ):
-            raise ValueError(
-                "Admitted ACE-Step requests require Turbo, one output and 10–30 seconds"
-            )
-        if request.steps != 8 or request.cfg_scale != 1 or request.negative_prompt or request.lora:
-            raise ValueError("Admitted Turbo uses 8 steps, no CFG, negative prompt or LoRA")
-        if mode == "inpainting" and len(request.inpaint_ranges) != 1:
-            raise ValueError("Admitted Turbo inpainting requires one interval")
-        music_parameters(request.source.get("music", {}))
-        if len(request.prompt) > 512:
-            raise ValueError("ACE-Step caption exceeds 512 characters")
+        source_path, source_hash = validate_request(request, mode, self.storage)
         if not request.job_id:
             raise ValueError("Submit through the GERM job service")
         fields = request.model_dump()
         seed = request.seed if request.seed >= 0 else self.storage.random_seed()
         fields["seed"] = seed
-        source_path = None
-        source_hash = None
-        if mode != "text-to-audio":
-            import soundfile as sf
-
-            source_path = self.storage.resolve_existing_input_audio_path(request.input_audio_path)
-            info = sf.info(source_path)
-            if (
-                source_path.stat().st_size > 32 * 1024 * 1024
-                or not 0 < info.duration <= 30
-                or info.channels not in (1, 2)
-            ):
-                raise ValueError("ACE-Step source exceeds admitted audio bounds")
-            source_hash = sha(source_path)
-            if request.source.get("sha256") not in (None, source_hash):
-                raise ValueError("Source changed before generation")
-            if mode == "inpainting" and (
-                abs(info.duration - request.duration) > 1 / info.samplerate
-                or any(not 0 <= a < b <= info.duration for a, b in request.inpaint_ranges)
-            ):
-                raise ValueError("Inpaint interval or duration exceeds source")
+        if source_path:
             fields["input_audio_path"] = str(source_path)
         worker = Path(__file__).parents[1] / "ace/worker.py"
         if str(worker) not in config["files"]:
@@ -136,7 +104,8 @@ class ACEStepProvider(AudioGenerationProvider):
                 with (root / "worker.log").open("w") as log:
                     started = time.monotonic()
                     process = subprocess.Popen(
-                        [config["python"], str(worker), str(req), str(receipt)],
+                        [config["python"], "-IB", str(worker), str(req), str(receipt)],
+                        cwd=root,
                         env={
                             **{
                                 k: os.environ[k]
@@ -167,17 +136,17 @@ class ACEStepProvider(AudioGenerationProvider):
                             )
                         completed = time.monotonic()
                         value = json.loads(receipt.read_text())
-                        import soundfile as sf
-                        import numpy as np
-
-                        samples, rate = sf.read(output, always_2d=True)
-                        if (
-                            not np.isfinite(samples).all()
-                            or samples.shape[1] != 2
-                            or abs(len(samples) / rate - request.duration) > 0.001
-                            or np.max(np.abs(samples)) > 1
-                        ):
-                            raise ValueError("Invalid ACE-Step audio output")
+                        validate_output(
+                            output,
+                            fields,
+                            mode,
+                            config["files"][str(worker)],
+                            source_hash,
+                            completed - started,
+                            value,
+                        )
+                        rate = value["sample_rate"]
+                        check()
                         output.replace(audio)
                     finally:
                         if process.poll() is None:
@@ -210,6 +179,9 @@ class ACEStepProvider(AudioGenerationProvider):
                             "evaluation_sha256": config["evaluation_sha256"],
                             "worker_sha256": config["files"][str(worker)],
                             "input_sha256": source_hash,
+                            "lineage": request.lineage,
+                            "requested_as": config["requested_as"],
+                            "repository": config["repository"],
                             "semantics": "Generated music; not new evidence about the source environment",
                         }
                     },

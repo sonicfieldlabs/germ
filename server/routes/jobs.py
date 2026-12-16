@@ -7,6 +7,7 @@ import time
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
+from server.generation import hosted
 from server.job_runner import JobQueueFullError
 from server.job_journal import JobConflict
 from server.routes._utils import preflight_deployment, request_model_for_mode, run_provider_method_with_existing_job
@@ -24,6 +25,18 @@ def validate_retained_context(context, metrics):
     if binding is not None and binding != sha256(storage.job_journal.binding.encode()).hexdigest():
         raise HTTPException(409, "Retained job belongs to another workspace generation")
     validate_context(context)
+
+
+@router.post("/external/elevenlabs/review")
+def review_hosted(intent: hosted.Intent):
+    return hosted.review(intent,storage)
+
+
+@router.get("/external/elevenlabs/status")
+def hosted_status():
+    origin = hosted.source()
+    configured = bool(origin) and (origin!="keychain" or hosted.native("status") is not None)
+    return dict(enabled=hosted.enabled(),source=origin,configured=configured,live_qualified=False,models=hosted.MODELS)
 
 
 @router.get("/jobs/status")
@@ -73,8 +86,20 @@ def submit_job(request: JobSubmitRequest) -> JobSubmitResponse:
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    preflight_deployment(request_model)
-    request_data = request_model.model_dump(exclude={"job_id"})
+    if request_model.provider=="elevenlabs":
+        if request.mode!="text-to-audio" or not request.request_id or "request_id" in request.request:
+            raise HTTPException(422,"Hosted jobs need a single explicit request ID and prompt")
+        try:
+            intent=hosted.Intent(**request.request,request_id=request.request_id)
+        except ValidationError as exc:
+            raise HTTPException(422,"Invalid hosted payload") from exc
+        if hosted.retained(storage,request.request_id):
+            raise HTTPException(409,"Retained request. Use the request status endpoint.")
+        request_model._hosted=(intent,hosted.consume(intent))
+        request_data=intent.model_dump()
+    else:
+        preflight_deployment(request_model)
+        request_data = request_model.model_dump(exclude={"job_id"})
     try:
         job_id, created = storage.admit_job(request.mode, request_data, request_id=request.request_id)
     except JobConflict as exc:

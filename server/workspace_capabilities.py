@@ -82,15 +82,14 @@ def catalog(registry):
     for identifier in MODELS:
         entry = descriptor(identifier)
         status = statuses.get(entry["provider"])
-        ready = bool(status and status.available and entry["model"] in (status.ready_models or []))
-        ops = status.operations.get(entry["model"], []) if status else []
-        if entry["provider"] == "stable_audio_mlx" and "audio-to-audio" not in ops:
-            entry["operations"] = ["generate"]
-        entry.update(
-            available=ready,
-            detail=status.detail if status else "Local deployment not provisioned",
-            controls=status.controls.get(entry["model"], {}) if status else {},
-        )
+        info = status.capabilities.get(entry["model"]) if status else None
+        if info:
+            state = info["state"]
+            spec = info["controls"]
+            entry.update(capability=info, available=state["available"],
+                         detail=state["reason"], controls=spec, operations=spec["operations"])
+        else:
+            entry.update(available=False, detail="Local deployment not provisioned", controls={})
         result.append(entry)
     return result
 
@@ -114,7 +113,7 @@ def admit(request):
         request.negative_prompt or request.cfg_scale != 1 or request.steps != 8
     ):
         raise HTTPException(
-            422, "This admitted Turbo deployment uses 8 steps, no CFG and no negative prompt"
+            422, "This admitted Turbo deployment uses 8 steps, CFG 1 and no negative prompt"
         )
     if request.edit != "inpaint" and request.inpaint_ranges:
         raise HTTPException(422, "Intervals require inpainting")

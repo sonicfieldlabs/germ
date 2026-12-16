@@ -391,6 +391,13 @@ def memory_replay(record_id: str):
 
 @router.post("/render")
 def render(request: Render):
+    from server.generation.hosted import MODELS
+    if request.model in MODELS:
+        if request.mode!="prompt" or request.model_fields_set-{"model","mode","prompt","duration","request_id"}:
+            raise HTTPException(422,"Hosted generation requires a manual prompt only")
+        ticket=submit_job(JobSubmitRequest(mode="text-to-audio",request_id=request.request_id,
+            request=dict(provider="elevenlabs",model=MODELS[request.model],prompt=request.prompt,duration=request.duration)))
+        return dict(request_id=request.request_id,jobs=[ticket.model_dump()],errors=[],memory_count=0)
     from server.workspace_capabilities import admit
     capability = admit(request)
     provider = registry.get(capability["provider"])

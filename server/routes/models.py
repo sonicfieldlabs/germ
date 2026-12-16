@@ -47,7 +47,13 @@ def reboot_model(request: LoadModelRequest):
 @router.get("/capabilities")
 def capabilities():
     from akousma.resource_admission import admission_status
-    return dict(contract="listening-stack/capability-catalog/v1", owner="germ",
-        legacy_models=[p.model_dump() for p in registry.list_status()],
-        deployments=registry.deployments.catalog(), admission=admission_status(),
-        legacy_policy="Existing provider settings preserved; methods must be validated per checkpoint")
+
+    snapshot = admission_status()
+    return dict(
+        contract="listening-stack/capability-catalog/v1",
+        owner="germ",
+        legacy_models=[p.model_dump() for p in registry.list_status(snapshot)],
+        deployments=registry.deployments.catalog(),
+        admission=snapshot,
+        legacy_policy="Existing provider settings preserved; methods must be validated per checkpoint",
+    )

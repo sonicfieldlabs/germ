@@ -36,11 +36,21 @@ def preflight_deployment(request_model: BaseModel) -> None:
     """
     try:
         from server.generation.deployment import MODELS, deployment as generation_deployment
+        if getattr(request_model, "provider", None) == "elevenlabs":
+            raise HTTPException(403,"Hosted jobs require the owner review route")
         if getattr(request_model, "provider", None) in MODELS:
             generation_deployment(request_model.provider, request_model.model)
         elif getattr(request_model, "provider", None) == "ace_step":
-            from server.ace.deployment import deployment
+            from server.ace.deployment import deployment, validate_request
             deployment()
+            mode = next(
+                (name for name, (schema, _) in MODE_SPECS.items() if isinstance(request_model, schema)),
+                None,
+            )
+            try:
+                validate_request(request_model, mode, storage)
+            except (ValueError, OSError, RuntimeError) as exc:
+                raise HTTPException(422, "Unsupported Turbo controls or invalid source audio") from exc
         elif getattr(request_model, "provider", None) == "research":
             from server.research.deployment import deployment
             deployment(request_model.model)
