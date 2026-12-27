@@ -63,8 +63,8 @@ reference-validator tests are separate from provider competence or policy verifi
 `relisten: true` invokes GERM's existing Oída re-listening bridge after a verified
 output link exists. The returned pass is bound to the generated Akousma ID and output
 hash. Failure remains a separate subsequent-listening error; generation stays complete.
-The bridge records its existing GERM metadata context; this route requests no canonical
-listening retention and creates no decision record. See [retained decisions](generation-decisions.md) and
+This route requests a private pass. The response carries the result without adding
+listening history to the generation. See [retained decisions](generation-decisions.md) and
 [job lifecycle controls](job-lifecycle.md). No inherited hearing or improvement
 in sound quality follows merely from a returned interpretation.
 

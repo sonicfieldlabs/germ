@@ -209,7 +209,7 @@ def test_generation_can_automatically_remember_cultivated_child(
     assert child["extensions"]["germ.lineage"]["organism_id"] == metadata["sound_id"]
 
 
-def test_unremembered_relisten_stays_in_germ_metadata(seeded, store_path):
+def test_unremembered_relisten_leaves_both_records_unchanged(seeded, store_path):
     from server.listener import _persist_relisten_context
 
     metadata_path = settings.metadata_dir / "unremembered-relisten.json"
@@ -225,10 +225,10 @@ def test_unremembered_relisten_stays_in_germ_metadata(seeded, store_path):
         warnings,
     )
 
-    assert existing_id == seeded["akousma_id"]
+    assert existing_id is None
     assert not warnings
     germ_metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    assert germ_metadata["extensions"]["germ.relisten"]["latest"]["event_id"] == "evt_private"
+    assert germ_metadata["extensions"] == {}
     with akousma.AkousmataStore(store_path) as store:
         shared = store.get(seeded["akousma_id"])
     assert "germ.relisten" not in shared.get("extensions", {})

@@ -107,6 +107,7 @@ No playback grant is required or issued. `remember` must match native memory sel
 retaining derivatives additionally requires Oída's explicit permission and expiry. Incognito
 refuses persistence. Responses use `germ.oida-native-relisten/v1`, with a native outcome,
 aperture and bounded report projection; ordinary listening-event and prompt fields are empty.
-GERM metadata links the later native account and the exact inspected output hash without
-rewriting the source generation or Oída's native account. Incognito skips that metadata write.
+GERM metadata links the later native account only when the requested retained record,
+returned record ID and exact inspected output hash agree. An unremembered or incognito
+request leaves the metadata unchanged.
 Full retained evidence remains owned by Oída/Akousmata.

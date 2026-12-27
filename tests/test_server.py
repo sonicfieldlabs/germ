@@ -2130,7 +2130,7 @@ def test_generation_request_uses_modulated_prompt_as_effective_prompt() -> None:
 
 
 @pytest.mark.parametrize("changed_audio", [False, True])
-def test_listener_relisten_delegates_understanding_to_oida_and_updates_metadata(
+def test_listener_relisten_delegates_understanding_without_implicit_retention(
     monkeypatch: pytest.MonkeyPatch, changed_audio: bool,
 ) -> None:
     audio_path = settings.audio_dir / "pytest_oida_relisten.wav"
@@ -2173,10 +2173,13 @@ def test_listener_relisten_delegates_understanding_to_oida_and_updates_metadata(
                     write_sine_wav(audio_path, duration=0.25, amplitude=0.3)
                 return FakeResponse(
                     {
-                        "contract": "oida.gateway/v0.1",
+                        "contract": "oida/gateway/v0.6",
                         "listening_event": {
                             "id": "evt_reheard",
-                            "segment": {"duration_ms": 250},
+                            "source": {"type": "file"},
+                            "listening_context": {},
+                            "listening_provenance": {},
+                            "segment": {"duration_ms": 250, "data_ref": {"sha256": json["expected_source_sha256"]}},
                             "aggregate": {
                                 "title": "Brittle pulse",
                                 "short_summary": "A dry brittle pulse with a short tail.",
@@ -2191,7 +2194,8 @@ def test_listener_relisten_delegates_understanding_to_oida_and_updates_metadata(
                             ],
                             "features": {"sample_rate": 44_100, "large_array": [1, 2, 3]},
                             "tags": ["brittle", "pulse"],
-                            "privacy_mode": "session",
+                            "privacy_mode": "incognito",
+                            "raw_audio_policy": "not_stored",
                         },
                         "trace": None,
                     }
@@ -2199,6 +2203,8 @@ def test_listener_relisten_delegates_understanding_to_oida_and_updates_metadata(
             return FakeResponse(
                 {
                     "id": "gen_next_prompt",
+                    "source_event_id": "evt_reheard",
+                    "persistent": False,
                     "prompt": "Create a sparse variation of the dry brittle pulse.",
                     "negative_prompt": "Avoid blurred attacks.",
                     "source_summary": "A dry brittle pulse with a short tail.",
@@ -2215,7 +2221,14 @@ def test_listener_relisten_delegates_understanding_to_oida_and_updates_metadata(
         },
     )
 
-    assert response.status_code == 200
+    assert FakeClient.calls[0][1]["response_mode"] == "full"
+    assert FakeClient.calls[0][1]["ephemeral_delivery"] is True
+    assert json.loads(metadata_path.read_text())["extensions"] == {}
+    if changed_audio:
+        assert response.status_code == 409
+        assert len(FakeClient.calls) == 1
+        return
+    assert response.status_code == 200, response.text
     body = response.json()
     assert body["provider"] == "oida"
     assert body["listening_event_id"] == "evt_reheard"
@@ -2223,12 +2236,7 @@ def test_listener_relisten_delegates_understanding_to_oida_and_updates_metadata(
     assert body["prompt"].startswith("Create a sparse variation")
     assert "large_array" not in body["listening_result"]["features"]
     assert "private_payload" not in body["listening_result"]["routes"][0]
-    updated = json.loads(metadata_path.read_text(encoding="utf-8"))
-    latest = updated["extensions"]["germ.relisten"]["latest"]
-    assert latest["event_id"] == "evt_reheard"
-    from hashlib import sha256
-    assert latest["output_sha256"] == (None if changed_audio else sha256(audio_path.read_bytes()).hexdigest())
-    assert ("relisten_source_changed_no_output_binding" in body["warnings"]) == changed_audio
+    assert not body["remembered"] and body["akousma_id"] is None
     assert FakeClient.calls[0][0].endswith("/gateway/listen")
     assert FakeClient.calls[1][0].endswith("/generation/prompt")
 
@@ -2236,6 +2244,8 @@ def test_listener_relisten_delegates_understanding_to_oida_and_updates_metadata(
 def test_listener_relisten_uses_oida_generation_comparison_when_lineage_has_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from hashlib import sha256
+
     audio_path = settings.audio_dir / "pytest_oida_generation_relisten.wav"
     write_sine_wav(audio_path, duration=0.25, amplitude=0.2)
     metadata_path = settings.metadata_dir / "pytest_oida_generation_relisten.json"
@@ -2281,9 +2291,16 @@ def test_listener_relisten_uses_oida_generation_comparison_when_lineage_has_id(
                 assert json["generation_id"] == "gen_source_prompt"
                 return FakeResponse(
                     {
+                        "generation": {"id": "gen_source_prompt"},
+                        "retention_allowed": True,
                         "listening_event": {
                             "id": "evt_compared_output",
-                            "segment": {"duration_ms": 250},
+                            "source": {"type": "file"},
+                            "listening_context": {},
+                            "listening_provenance": {},
+                            "privacy_mode": "session",
+                            "raw_audio_policy": "external_ref",
+                            "segment": {"duration_ms": 250, "data_ref": {"sha256": sha256(audio_path.read_bytes()).hexdigest()}},
                             "aggregate": {
                                 "title": "Cultivated pulse",
                                 "short_summary": "The derived pulse is sharper.",
@@ -2304,8 +2321,8 @@ def test_listener_relisten_uses_oida_generation_comparison_when_lineage_has_id(
             if url.endswith("/memory/remember"):
                 return FakeResponse(
                     {
-                        "trace": {"id": "trace_compared_output"},
-                        "event": json["event"],
+                        "trace": {"id": "trace_compared_output", "listeningEventId": "evt_compared_output"},
+                        "event": {**json["event"], "memory": {"akousma_id": "akm_compared_output"}},
                         "akousma_id": "akm_compared_output",
                         "shared_error": None,
                     }
@@ -2313,6 +2330,8 @@ def test_listener_relisten_uses_oida_generation_comparison_when_lineage_has_id(
             return FakeResponse(
                 {
                     "id": "gen_after_comparison",
+                    "persistent": True,
+                    "source_event_id": "evt_compared_output",
                     "prompt": "Cultivate the sharper pulse into a sparse variation.",
                     "negative_prompt": "Avoid a blurred onset.",
                     "source_summary": "The derived pulse is sharper.",
@@ -2337,6 +2356,9 @@ def test_listener_relisten_uses_oida_generation_comparison_when_lineage_has_id(
     assert body["route_comparison"]["base_event_id"] == "evt_source"
     assert body["remembered"] is True
     assert body["akousma_id"] == "akm_compared_output"
+    history = json.loads(metadata_path.read_text())["extensions"]["germ.relisten"]["history"]
+    assert len(history) == 1 and history[0]["event_id"] == "evt_compared_output"
+    assert history[0]["output_sha256"] == sha256(audio_path.read_bytes()).hexdigest()
     assert FakeClient.calls[0][0].endswith("/generation/relisten")
     assert FakeClient.calls[1][0].endswith("/memory/remember")
     assert FakeClient.calls[2][0].endswith("/generation/prompt")
