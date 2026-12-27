@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import math
+from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from uuid import uuid4
 
@@ -24,6 +26,7 @@ from server.schemas import (
 )
 
 MAX_LISTENER_METADATA_BYTES = 10_000_000
+_RELISTEN_WRITE_LOCK = Lock()
 
 MATERIAL_WORDS = {
     "glass",
@@ -197,6 +200,7 @@ def _join_prompt_fragments(prompt: str, fragments: list[Any]) -> str:
     return ", ".join(dict.fromkeys(values))
 
 
+@contextmanager
 def _listening_view(audio_path, interval):
     import struct
     import tempfile
@@ -214,7 +218,7 @@ def _listening_view(audio_path, interval):
         samples = stream.read(last - first, dtype="float32", always_2d=True)
         if not samples.size or not np.isfinite(samples).all():
             raise HTTPException(422, "Empty or invalid excerpt")
-    with tempfile.TemporaryDirectory(dir=storage.metadata_dir) as tmp:
+    with tempfile.TemporaryDirectory(prefix="germ-relisten-") as tmp:
         view = Path(tmp) / "view.wav"
         # libsndfile's float WAV includes a timestamped PEAK chunk, changing the
         # receipt for identical excerpts. Keep the original float samples.
@@ -229,9 +233,51 @@ def _listening_view(audio_path, interval):
             ))
             samples.astype("<f4", copy=False).tofile(output)
         digest = sha256(view.read_bytes()).hexdigest()
-        target = storage.metadata_dir / ("view-" + digest + ".wav")
-        view.replace(target)
-    return target, dict(start_seconds=first / rate, end_seconds=last / rate, sha256=digest)
+        yield view, dict(start_seconds=first / rate, end_seconds=last / rate, sha256=digest)
+
+
+def _object(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _identifier(value: Any) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= 256 and value == value.strip()
+
+
+def _full_event(body, expected_hash, *, private, gateway):
+    """Only an inline owner event may be handed back for a transform or save."""
+    if gateway and body.get("contract") not in ("oida/gateway/v0.5", "oida/gateway/v0.6"):
+        raise HTTPException(502, "Unsupported Oída gateway contract")
+    event = _object(body.get("listening_event"))
+    segment = _object(event.get("segment"))
+    aggregate = _object(event.get("aggregate"))
+    if (
+        body.get("response_mode", "full") != "full"
+        or body.get("outcome", "listened") != "listened"
+        or body.get("status", "complete") != "complete"
+        or not _identifier(event.get("id"))
+        or event.get("representation")
+        or not segment
+        or not all(isinstance(event.get(key), dict)
+                   for key in ("source", "listening_context", "listening_provenance"))
+        or not any(isinstance(aggregate.get(key), str) and aggregate[key].strip()
+                   for key in ("title", "short_summary", "detailed_summary"))
+        or not isinstance(event.get("routes"), list)
+        or not all(isinstance(route, dict) and not route.get("representation") for route in event["routes"])
+        or event.get("privacy_mode") not in ("session", "incognito")
+        or event.get("raw_audio_policy") not in ("not_stored", "temp", "external_ref")
+        or segment.get("privacy_mode", event["privacy_mode"]) != event["privacy_mode"]
+        or _object(segment.get("metadata")).get("raw_audio_policy", event["raw_audio_policy"])
+        != event["raw_audio_policy"]
+    ):
+        raise HTTPException(502, "Oída did not provide a complete listening event and policy")
+    if private and event["privacy_mode"] != "incognito":
+        raise HTTPException(423, "Oída did not confirm private listening")
+    if _object(segment.get("data_ref")).get("sha256") != expected_hash:
+        raise HTTPException(409, "Oída did not confirm the selected audio bytes")
+    if _object(body.get("route_comparison")).get("current_event_id", event["id"]) != event["id"]:
+        raise HTTPException(409, "Oída compared a different listening event")
+    return event
 
 
 def relisten_with_oida(request: ListenerRelistenRequest) -> ListenerRelistenResult:
@@ -247,6 +293,17 @@ def relisten_with_oida(request: ListenerRelistenRequest) -> ListenerRelistenResu
         return digest.hexdigest()
 
     before_hash = audio_hash()
+    if request.context.get("output_sha256", before_hash) != before_hash:
+        raise HTTPException(409, "Source differs from the generation receipt")
+    metadata = {}
+    if metadata_path:
+        try:
+            metadata = _object(json.loads(metadata_path.read_text(encoding="utf-8")))
+        except (OSError, ValueError, RecursionError) as exc:
+            raise HTTPException(422, "Invalid generation metadata") from exc
+        output = metadata.get("output_audio_path")
+        if not isinstance(output, str) or storage.resolve_path(output) != audio_path:
+            raise HTTPException(409, "Generation metadata does not match the selected audio")
     selected = request.model_id or request.specialist_deployments or request.excerpt
     if request.speech_task == "translate" and not request.specialist_deployments.get("transcribe"):
         raise HTTPException(422, "Select a translation-capable transcription deployment")
@@ -256,14 +313,29 @@ def relisten_with_oida(request: ListenerRelistenRequest) -> ListenerRelistenResu
         return _native_relisten(request, audio_path, metadata_path, before_hash, audio_hash)
     if request.native_options is not None:
         raise HTTPException(422, "native_options require the agent-native route")
-    source_generation_id = _source_oida_generation_id(metadata_path, request.context)
+    view = _listening_view(audio_path, request.excerpt) if request.excerpt else nullcontext((audio_path, None))
+    generation_id = _source_oida_generation_id(metadata, request.context)
+    with view as (path, excerpt_receipt):
+        return _ordinary_relisten(
+            request, audio_path, metadata_path, before_hash, audio_hash, path, excerpt_receipt, generation_id
+        )
+
+
+def _ordinary_relisten(
+    request, audio_path, metadata_path, before_hash, audio_hash, path, excerpt_receipt, source_generation_id
+):
+    private = not request.remember or request.privacy_mode == "incognito"
+    expected_hash = excerpt_receipt["sha256"] if excerpt_receipt else before_hash
     listen_payload = {
-        "path": str(audio_path),
+        "path": str(path),
+        "expected_source_sha256": expected_hash,
         "route_preset": request.route_preset,
-        "privacy_mode": request.privacy_mode,
+        "response_mode": "full",
+        "privacy_mode": "incognito" if private else "session",
+        "ephemeral_delivery": private,
         "source_type": "file",
         "source_label": audio_path.name,
-        "raw_audio_policy": "external_ref",
+        "raw_audio_policy": "not_stored" if private or excerpt_receipt else "external_ref",
         # Shared-memory retention is requested explicitly through Oída's
         # /memory/remember route after listening. This avoids treating a
         # compatibility trace as an Akousmata record.
@@ -280,9 +352,8 @@ def relisten_with_oida(request: ListenerRelistenRequest) -> ListenerRelistenResu
         listen_payload.update(specialist_tasks=list(request.specialist_deployments),
                               specialist_deployments=request.specialist_deployments,
                               speech_task=request.speech_task)
-    if request.excerpt:
-        view, selection["excerpt"] = _listening_view(audio_path, request.excerpt)
-        listen_payload["path"] = str(view)
+    if excerpt_receipt:
+        selection["excerpt"] = excerpt_receipt
         if audio_hash() != before_hash:
             raise HTTPException(409, "Source changed while preparing excerpt")
     warnings: list[str] = []
@@ -293,18 +364,18 @@ def relisten_with_oida(request: ListenerRelistenRequest) -> ListenerRelistenResu
             headers=_oida_workspace_headers(),
             trust_env=False,
         ) as client:
-            if source_generation_id and not selected:
+            if source_generation_id and not selection:
                 listen_response = client.post(
                     f"{settings.oida_url}/generation/relisten",
                     json={
                         "generation_id": source_generation_id,
                         "path": str(audio_path),
                         "route_preset": request.route_preset,
-                        "privacy_mode": request.privacy_mode,
+                        "privacy_mode": listen_payload["privacy_mode"],
                         "remember": False,
                     },
                 )
-                if listen_response.status_code == 404:
+                if listen_response.status_code == 404 and _generation_missing(listen_response):
                     warnings.append("oida_generation_context_missing_fell_back_to_gateway")
                     listen_response = client.post(
                         f"{settings.oida_url}/gateway/listen",
@@ -317,13 +388,26 @@ def relisten_with_oida(request: ListenerRelistenRequest) -> ListenerRelistenResu
                     f"{settings.oida_url}/gateway/listen",
                     json=listen_payload,
                 )
-            _raise_oida_error(listen_response, "re-listening")
             listen_body = _response_object(listen_response, "re-listening")
-            event = listen_body.get("listening_event")
-            if not isinstance(event, dict) or not event.get("id"):
-                raise HTTPException(status_code=502, detail="Oída returned no listening event")
+            event = _full_event(
+                listen_body, expected_hash, private=private, gateway=relisten_mode == "gateway_listen"
+            )
+            if relisten_mode == "generation_relisten" and (
+                _object(listen_body.get("generation")).get("id") != source_generation_id
+            ):
+                raise HTTPException(409, "Oída compared a different generation")
+            if excerpt_receipt and event["raw_audio_policy"] == "external_ref":
+                raise HTTPException(423, "Oída cannot retain a temporary excerpt reference")
+            if audio_hash() != before_hash:
+                raise HTTPException(409, "Source changed during re-listening")
             memory_body: dict[str, Any] = {}
-            if request.remember and request.privacy_mode != "incognito":
+            if not private and event["privacy_mode"] == "session":
+                if (
+                    listen_body.get("retention_allowed") is not True
+                    or listen_body.get("memory_status") in ("withheld", "failed")
+                    or _object(event.get("covenant")).get("withheld")
+                ):
+                    raise HTTPException(423, "Oída did not authorize retention")
                 memory_response = client.post(
                     f"{settings.oida_url}/memory/remember",
                     json={
@@ -332,11 +416,23 @@ def relisten_with_oida(request: ListenerRelistenRequest) -> ListenerRelistenResu
                         "tags": ["germ-generation", "relisten"],
                     },
                 )
-                _raise_oida_error(memory_response, "Akousmata retention")
                 memory_body = _response_object(memory_response, "Akousmata retention")
-                remembered_event = memory_body.get("event")
-                if isinstance(remembered_event, dict):
-                    event = remembered_event
+                returned = _object(memory_body.get("event"))
+                trace = _object(memory_body.get("trace"))
+                record_id = memory_body.get("akousma_id")
+                if memory_body.get("shared_error") or not _identifier(record_id):
+                    raise HTTPException(502, "Oída could not confirm shared retention")
+                if (
+                    returned.get("id") != event["id"]
+                    or returned.get("privacy_mode") != event["privacy_mode"]
+                    or returned.get("raw_audio_policy") != event["raw_audio_policy"]
+                    or _object(returned.get("memory")).get("akousma_id") != record_id
+                    or not _identifier(trace.get("id"))
+                    or trace.get("listeningEventId") != event["id"]
+                ):
+                    raise HTTPException(409, "Oída retention receipt did not match this event")
+                if audio_hash() != before_hash:
+                    raise HTTPException(409, "Source changed during retention")
             prompt_response = client.post(
                 f"{settings.oida_url}/generation/prompt",
                 json={
@@ -349,14 +445,20 @@ def relisten_with_oida(request: ListenerRelistenRequest) -> ListenerRelistenResu
                     "generate": False,
                 },
             )
-            _raise_oida_error(prompt_response, "prompt derivation")
             generation = _response_object(prompt_response, "prompt derivation")
+            if (
+                not _identifier(generation.get("id"))
+                or generation.get("source_event_id") != event["id"]
+                or generation.get("persistent") is not bool(memory_body)
+                or not isinstance(generation.get("prompt"), str)
+            ):
+                raise HTTPException(409, "Oída prompt did not match the listening event and retention")
     except HTTPException:
         raise
     except (httpx.HTTPError, ValueError, json.JSONDecodeError) as exc:
         raise HTTPException(
             status_code=503,
-            detail=f"Oída is unavailable at {settings.oida_url}: {exc}",
+            detail="Oída re-listening is unavailable",
         ) from exc
 
     compact = _compact_oida_result(event)
@@ -366,36 +468,15 @@ def relisten_with_oida(request: ListenerRelistenRequest) -> ListenerRelistenResu
             {k: lane.get(k) for k in ("task", "deployment_id", "status")}
             for lane in event.get("specialist_evidence", []) if isinstance(lane, dict)
         ]
-    trace = (
-        memory_body.get("trace")
-        if isinstance(memory_body.get("trace"), dict)
-        else listen_body.get("trace")
-        if isinstance(listen_body.get("trace"), dict)
-        else {}
-    )
     raw_route_comparison = listen_body.get("route_comparison")
     route_comparison = (
         _compact_external_json(raw_route_comparison)
         if isinstance(raw_route_comparison, dict)
         else {}
     )
-    memory = event.get("memory") if isinstance(event.get("memory"), dict) else {}
-    new_akousma_id = (
-        str(
-            memory_body.get("akousma_id")
-            or memory.get("akousma_id")
-            or trace.get("akousma_id")
-            or ""
-        )
-        or None
-    )
+    new_akousma_id = memory_body.get("akousma_id")
     remembered = bool(new_akousma_id)
-    shared_error = str(memory_body.get("shared_error") or "").strip()
-    if shared_error:
-        warnings.append(f"oida_akousmata_retention_failed:{shared_error}")
-    elif request.remember and not remembered:
-        warnings.append("oida_akousmata_retention_not_performed")
-    if request.remember and request.privacy_mode == "incognito":
+    if request.remember and not remembered:
         warnings.append("oida_retention_skipped_in_incognito")
     raw_prompt = str(generation.get("prompt") or "")
     raw_negative_prompt = str(generation.get("negative_prompt") or "")
@@ -427,12 +508,8 @@ def relisten_with_oida(request: ListenerRelistenRequest) -> ListenerRelistenResu
         "listening_result": compact,
         "route_comparison": route_comparison,
     }
-    existing_akousma_id = _persist_relisten_context(
-        metadata_path,
-        extension,
-        warnings,
-        akousma_id_to_update=new_akousma_id if remembered else None,
-    )
+    if remembered and before_hash == after_hash:
+        _persist_relisten_context(metadata_path, extension, warnings)
     return ListenerRelistenResult(
         audio_path=storage.relative_path(audio_path),
         metadata_path=storage.relative_path(metadata_path) if metadata_path else None,
@@ -447,7 +524,7 @@ def relisten_with_oida(request: ListenerRelistenRequest) -> ListenerRelistenResu
         listening_result=compact,
         route_comparison=route_comparison,
         remembered=remembered,
-        akousma_id=new_akousma_id or existing_akousma_id,
+        akousma_id=new_akousma_id,
         warnings=warnings,
     )
 
@@ -484,10 +561,10 @@ def _native_relisten(request, audio_path, metadata_path, before_hash, audio_hash
                     "native_options": options,
                     "remember": request.remember,
                     "retain_library_audio": memory == "record_audio",
-                    "privacy_mode": request.privacy_mode,
+                    "privacy_mode": request.privacy_mode if request.remember else "incognito",
+                    "ephemeral_delivery": not request.remember,
                 },
             )
-            _raise_oida_error(response, "native digital re-listening")
             body = _response_object(response, "native digital re-listening")
     except httpx.HTTPError as exc:
         raise HTTPException(503, "Oída native digital re-listening is unavailable") from exc
@@ -500,6 +577,17 @@ def _native_relisten(request, audio_path, metadata_path, before_hash, audio_hash
     if not same_bytes:
         warnings.append("relisten_source_changed_no_output_binding")
     record = body.get("record") if isinstance(body.get("record"), dict) else {}
+    retained = body.get("akousma_id")
+    if retained is not None and (
+        not request.remember
+        or not _identifier(retained)
+        or body["outcome"] != "measured"
+        or record.get("akousma_id") != retained
+        or _object(body.get("aperture")).get("source_sha256") != before_hash
+    ):
+        raise HTTPException(409, "Native retention receipt does not match the request")
+    if request.remember and not retained:
+        warnings.append("oida_akousmata_retention_not_performed")
     native = {
         "outcome": body["outcome"],
         "record_ref": record.get("akousma_id"),
@@ -521,7 +609,7 @@ def _native_relisten(request, audio_path, metadata_path, before_hash, audio_hash
         "akousma_id": body.get("akousma_id"),
     }
     # Link the later account from GERM metadata; Oída owns its native validation/retention.
-    if request.privacy_mode != "incognito":
+    if same_bytes and retained:
         _persist_relisten_context(metadata_path, extension, warnings)
     return ListenerRelistenResult(
         contract=extension["contract"],
@@ -541,85 +629,65 @@ def _native_relisten(request, audio_path, metadata_path, before_hash, audio_hash
 
 
 def _source_oida_generation_id(
-    metadata_path: Path | None,
-    context: dict[str, Any],
+    metadata: dict[str, Any], context: dict[str, Any],
 ) -> str | None:
-    candidates: list[Any] = [
-        context.get("source_generation_id"),
-        context.get("generation_id"),
-    ]
-    if metadata_path is not None:
-        try:
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError, RecursionError):
-            metadata = {}
-        if isinstance(metadata, dict):
-            generation_context = (
-                metadata.get("generation_context")
-                if isinstance(metadata.get("generation_context"), dict)
-                else {}
-            )
-            listening_context = (
-                metadata.get("listening_context")
-                if isinstance(metadata.get("listening_context"), dict)
-                else {}
-            )
-            extensions = (
-                metadata.get("extensions") if isinstance(metadata.get("extensions"), dict) else {}
-            )
-            relisten_extension = (
-                extensions.get("germ.relisten")
-                if isinstance(extensions.get("germ.relisten"), dict)
-                else {}
-            )
-            latest = (
-                relisten_extension.get("latest")
-                if isinstance(relisten_extension.get("latest"), dict)
-                else {}
-            )
-            for container in (generation_context, listening_context):
-                relisten = (
-                    container.get("oida_relisten")
-                    if isinstance(container.get("oida_relisten"), dict)
-                    else {}
-                )
-                candidates.append(relisten.get("generation_id"))
-            candidates.append(latest.get("generation_id"))
+    candidates = [context.get("source_generation_id"), context.get("generation_id")]
+    for key in ("generation_context", "listening_context"):
+        container = _object(metadata.get(key))
+        candidates.append(_object(container.get("oida_relisten")).get("generation_id"))
+    previous = _object(_object(metadata.get("extensions")).get("germ.relisten"))
+    candidates.append(_object(previous.get("latest")).get("generation_id"))
     for value in candidates:
-        cleaned = str(value or "").strip()
-        if cleaned:
-            return cleaned[:256]
+        if value:
+            if not _identifier(value):
+                raise HTTPException(422, "Invalid source generation ID")
+            return value
     return None
 
 
-def _raise_oida_error(response: httpx.Response, action: str) -> None:
-    if response.is_success:
-        return
+def _generation_missing(response: httpx.Response) -> bool:
     try:
-        body = response.json()
-        detail = body.get("detail") if isinstance(body, dict) else body
-    except (ValueError, json.JSONDecodeError, RecursionError):
-        detail = response.text[:500]
-    compact_detail = str(detail)[:1_000]
-    raise HTTPException(
-        status_code=502,
-        detail=f"Oída {action} failed ({response.status_code}): {compact_detail}",
+        body = _object(response.json())
+    except (ValueError, RecursionError):
+        return False
+    detail = body.get("detail")
+    return (
+        not body.get("outcome") and not body.get("route_outcome")
+        and isinstance(detail, str)
+        and detail.lower().startswith(("unknown generation record", "generation not found"))
     )
 
 
 def _response_object(response: httpx.Response, action: str) -> dict[str, Any]:
     try:
         body = response.json()
-    except (ValueError, json.JSONDecodeError, RecursionError) as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Oída {action} returned invalid JSON",
-        ) from exc
+    except (ValueError, RecursionError) as exc:
+        if response.status_code == 423:
+            raise HTTPException(423, "Oída withheld this request") from exc
+        raise HTTPException(502, f"Oída {action} returned invalid JSON") from exc
+    data = _object(body)
+    detail = _object(data.get("detail"))
+    outcome = _object(data.get("route_outcome")) or _object(detail.get("route_outcome"))
+    decision = _object(outcome.get("route_decision"))
+    if (
+        response.status_code == 423
+        or data.get("outcome") in ("refused", "withheld")
+        or data.get("status") in ("refused", "withheld")
+        or decision.get("outcome") in ("refuse", "withhold")
+    ):
+        receipt = _object(outcome.get("receipt"))
+        reason = decision.get("reason") or receipt.get("result")
+        recovery = receipt.get("recovery")
+        raise HTTPException(423, {
+            "outcome": "refused",
+            "reason": reason[:500] if isinstance(reason, str) else "Oída withheld this request",
+            "recovery": recovery[:500] if isinstance(recovery, str) else None,
+        })
+    if not response.is_success:
+        status = response.status_code if response.status_code in (400, 409, 422) else 502
+        raise HTTPException(status, f"Oída {action} failed ({response.status_code})")
     if not isinstance(body, dict):
-        raise HTTPException(
-            status_code=502,
-            detail=f"Oída {action} returned a non-object response",
-        )
+        raise HTTPException(502, f"Oída {action} returned a non-object response")
     return body
 
 
@@ -680,6 +748,10 @@ def _compact_oida_result(event: dict[str, Any]) -> dict[str, Any]:
                 if route.get(key) not in (None, "", [], {})
             }
         )
+        structured = _object(route.get("structured"))
+        for key in ("skill_id", "listening_mode", "route_preset", "akouo_mode", "mode_status", "evidence_level"):
+            if isinstance(structured.get(key), str):
+                routes[-1][key] = structured[key][:256]
         for key in ("skill_ids", "uncertainty", "suggested_next_routes"):
             values = route.get(key)
             if isinstance(values, list):
@@ -698,8 +770,29 @@ def _compact_oida_result(event: dict[str, Any]) -> dict[str, Any]:
         if isinstance(raw_tags, list)
         else []
     )
+    identity = _object(event.get("listening_identity"))
+    passes = event.get("pass_provenance")
+    plan = _object(event.get("listening_plan"))
     return {
         "event_id": str(event.get("id") or "")[:256],
+        "privacy_mode": event.get("privacy_mode"),
+        "raw_audio_policy": event.get("raw_audio_policy"),
+        "listening_plan": {
+            key: _compact_external_json(plan[key])
+            for key in ("requested_preset", "resolved_preset", "modes", "mode_status", "pass_status")
+            if key in plan
+        },
+        "listening_identity": {
+            key: _compact_external_json(identity[key])
+            for key in ("sha256", "application", "applied_to") if key in identity
+        },
+        "pass_provenance": [
+            {key: row[key][:256] for key in (
+                "pass_id", "model", "model_id", "model_kind", "model_kind_basis",
+                "provider", "provider_id", "role", "status",
+            ) if isinstance(row.get(key), str)}
+            for row in (passes[:64] if isinstance(passes, list) else []) if isinstance(row, dict)
+        ],
         "aggregate": aggregate,
         "routes": routes,
         "features": scalar_features,
@@ -779,61 +872,36 @@ def _persist_relisten_context(
     metadata_path: Path | None,
     extension: dict[str, Any],
     warnings: list[str],
-    *,
-    akousma_id_to_update: str | None = None,
-) -> str | None:
-    if metadata_path is None:
-        return None
-    try:
-        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError, RecursionError) as exc:
-        warnings.append(f"metadata_update_failed:{str(exc)[:500]}")
-        return None
-    if not isinstance(metadata, dict):
-        warnings.append("metadata_update_failed:not_an_object")
-        return None
-    extensions = metadata.setdefault("extensions", {})
-    if not isinstance(extensions, dict):
-        extensions = {}
-        metadata["extensions"] = extensions
-    previous = extensions.get("germ.relisten")
-    previous_history = previous.get("history") if isinstance(previous, dict) else []
-    history = list(previous_history) if isinstance(previous_history, list) else []
-    history.append(extension)
-    extensions["germ.relisten"] = {"latest": extension, "history": history[-12:]}
-    try:
-        storage.write_json_atomic(metadata_path, metadata, touch_library=True)
-    except (OSError, TypeError, ValueError) as exc:
-        warnings.append(f"metadata_update_failed:{str(exc)[:500]}")
-
-    akousmata = metadata.get("akousmata") if isinstance(metadata.get("akousmata"), dict) else {}
-    akousma_id = str(metadata.get("akousma_id") or akousmata.get("akousma_id") or "") or None
-    if not akousma_id_to_update:
-        return akousma_id
-    try:
-        from server.akousma_store import open_store
-
-        with open_store() as store:
-            record = store.get(akousma_id_to_update)
-            if not isinstance(record, dict):
-                warnings.append("akousma_relisten_update_failed:record_missing")
-                return akousma_id
-            record_extensions = record.get("extensions")
-            if not isinstance(record_extensions, dict):
-                record_extensions = {}
-                record["extensions"] = record_extensions
-            old = record_extensions.get("germ.relisten")
-            old_history = old.get("history") if isinstance(old, dict) else []
-            record_history = list(old_history) if isinstance(old_history, list) else []
-            record_history.append(extension)
-            record_extensions["germ.relisten"] = {
-                "latest": extension,
-                "history": record_history[-12:],
-            }
-            store.put(record)
-    except Exception as exc:  # Akousmata is optional; the re-listen remains valid.
-        warnings.append(f"akousma_relisten_update_failed:{str(exc)[:500]}")
-    return akousma_id
+) -> None:
+    """Link a confirmed account locally. The owner has already written it once."""
+    if (
+        metadata_path is None or extension.get("remembered") is not True
+        or not _identifier(extension.get("akousma_id")) or not extension.get("output_sha256")
+    ):
+        return
+    with _RELISTEN_WRITE_LOCK:
+        try:
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            if not isinstance(metadata, dict):
+                raise ValueError("invalid metadata")
+            if extension.get("audio_path") and (
+                not isinstance(metadata.get("output_audio_path"), str)
+                or storage.resolve_path(metadata["output_audio_path"]) != storage.resolve_path(extension["audio_path"])
+            ):
+                warnings.append("metadata_source_changed")
+                return
+            extensions = metadata.setdefault("extensions", {})
+            if not isinstance(extensions, dict):
+                raise ValueError("invalid metadata extensions")
+            previous = _object(extensions.get("germ.relisten")).get("history")
+            history = list(previous) if isinstance(previous, list) else []
+            if any(_object(item).get("akousma_id") == extension["akousma_id"] for item in history):
+                return
+            history.append(extension)
+            extensions["germ.relisten"] = {"latest": extension, "history": history[-12:]}
+            storage.write_json_atomic(metadata_path, metadata, touch_library=True)
+        except (OSError, TypeError, ValueError, RecursionError):
+            warnings.append("metadata_update_failed")
 
 
 def _resolve_audio_path(raw_path: str) -> Path:

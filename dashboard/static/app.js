@@ -15509,6 +15509,11 @@ async function runListenerRelistenSelected() {
   if (!asset?.audioPath) throw new Error("Select a saved generated sound first.");
   timeEnsureWavAsset(asset);
   beginWork("Oída Re-listen", timeAssetLabel(asset));
+  const remember = Boolean($("listenerRemember")?.checked);
+  const sourceNode = canvasSelectedSoundNode()
+    || canvasNodes.find((node) => node.id === canvasLastSelectedSoundNodeId && node.type === "sound")
+    || null;
+  const cultureId = activeCulture.id;
   const result = await api("/listener/relisten", {
     method: "POST",
     body: JSON.stringify({
@@ -15516,8 +15521,8 @@ async function runListenerRelistenSelected() {
       metadata_path: asset.metadataPath || null,
       route_preset: $("listenerRoutePreset")?.value || "generative",
       intent: "variation",
-      privacy_mode: "session",
-      remember: Boolean($("listenerRemember")?.checked),
+      privacy_mode: remember ? "session" : "incognito",
+      remember,
     }),
   });
   if ($("listenerPrompt")) $("listenerPrompt").value = result.prompt || "";
@@ -15527,9 +15532,16 @@ async function runListenerRelistenSelected() {
   renderListenerSummary({ ...result, provider: "oida" });
   if ($("listenerResult")) showJson($("listenerResult"), result);
 
-  const sourceNode = canvasSelectedSoundNode()
-    || canvasNodes.find((node) => node.id === canvasLastSelectedSoundNodeId && node.type === "sound")
-    || null;
+  if (!remember || !result.remembered || !result.akousma_id) {
+    finishWork("Oída Heard It", "ok", `${result.route_preset} · prompt ready · unsaved`);
+    return;
+  }
+
+  if (activeCulture.id !== cultureId || (sourceNode && !canvasNodes.includes(sourceNode))
+      || result.warnings?.some((warning) => ["relisten_source_changed_no_output_binding", "metadata_source_changed"].includes(warning))) {
+    finishWork("Oída Heard It", "muted", "Source changed · prompt left off the canvas");
+    return;
+  }
   const point = sourceNode ? canvasConnectPointFor(sourceNode, { x: 56, y: 8 }) : canvasBoardDefaultPoint();
   const promptNode = canvasCreatePromptNode({
     text: result.prompt || "",

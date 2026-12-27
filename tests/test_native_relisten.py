@@ -68,9 +68,9 @@ def test_native_relisten_binds_original_bytes_without_prompt_or_playback(
     assert result.prompt == result.listening_event_id == ""
     assert not result.remembered
     assert result.native_result["aperture"]["sample_rate"] == rate
-    latest = json.loads(metadata.read_text())["extensions"]["germ.relisten"]["latest"]
-    assert latest["output_sha256"] == (None if changed else expected_hash)
-    assert latest["native_result"]["record_ref"] == "later-native-account"
+    assert "extensions" not in json.loads(metadata.read_text())
+    assert ("relisten_source_changed_no_output_binding" in result.warnings) == changed
+    assert result.native_result["record_ref"] == "later-native-account"
 
 
 @pytest.mark.parametrize(
@@ -109,17 +109,21 @@ def test_listening_excerpt_binds_float_frames_and_bounds(monkeypatch, tmp_path):
     source = tmp_path / "source.wav"
     frames = np.linspace(-1.1, 1.1, 16000, dtype="float32").reshape(-1, 2)
     sf.write(source, frames, 8000, subtype="FLOAT")
-    view, receipt = _listening_view(source, (0.125, 0.375))
-    assert receipt == dict(
-        start_seconds=0.125, end_seconds=0.375,
-        sha256=hashlib.sha256(view.read_bytes()).hexdigest(),
-    )
-    assert b"PEAK" not in view.read_bytes()[:56]
-    samples, rate = sf.read(view, dtype="float32")
-    assert rate == 8000
-    np.testing.assert_array_equal(samples, frames[1000:3000])
-    assert _listening_view(source, (0.125, 0.375)) == (view, receipt)
+    with _listening_view(source, (0.125, 0.375)) as (view, receipt):
+        assert receipt == dict(
+            start_seconds=0.125, end_seconds=0.375,
+            sha256=hashlib.sha256(view.read_bytes()).hexdigest(),
+        )
+        assert b"PEAK" not in view.read_bytes()[:56]
+        samples, rate = sf.read(view, dtype="float32")
+        assert rate == 8000
+        np.testing.assert_array_equal(samples, frames[1000:3000])
+        with _listening_view(source, (0.125, 0.375)) as (other, second_receipt):
+            assert other != view and second_receipt == receipt
+        assert not other.exists() and view.exists()
+    assert not view.parent.exists()
     for invalid in [(-1, 0.5), (0.5, 0.5), (0.25, 1.1)]:
         with pytest.raises(HTTPException) as error:
-            _listening_view(source, invalid)
+            with _listening_view(source, invalid):
+                pytest.fail("invalid excerpt was accepted")
         assert error.value.status_code == 422

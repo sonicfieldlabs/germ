@@ -920,11 +920,15 @@ signal check, not semantic listening.
 
 Uses Oída's `/generation/relisten` route when the sound metadata carries an earlier
 Oída generation id, preserving Oída's source/output route comparison. Otherwise it
-starts with `/gateway/listen`. It then asks the prompt-only generation bridge for the
-next editable prompt. Germ stores a compact derived result under
-`extensions["germ.relisten"]`; all audio understanding remains owned by Oída.
-`remember=true` calls Oída's explicit `/memory/remember` route and returns its shared
-Akousma id. Without that opt-in, germ does not append the result to shared Akousmata.
+starts with `/gateway/listen` in full response mode. The ordinary path returns an
+editable prompt. Unremembered and incognito requests run privately and leave the
+generation metadata and saved canvas unchanged. A refusal returns HTTP 423.
+
+With `remember=true` outside incognito, the owner must confirm `retention_allowed`
+before GERM calls `/memory/remember`. Matching audio, event, shared record and prompt
+receipts permit a compact link under `extensions["germ.relisten"]`. A selected excerpt
+is temporary even when the account is saved. Native re-listening has its own
+[explicit memory selection and receipt](spectral-generation.md#native-digital-listen-back-api).
 
 ```json
 {

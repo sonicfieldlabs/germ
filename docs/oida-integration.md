@@ -46,12 +46,16 @@ store.put(child)
 ## germ's oída module
 
 `POST /listener/relisten` uses oída's `/generation/relisten` comparison route when the source
-lineage carries an oída generation id, falling back to `/gateway/listen` for a first pass. It then
-asks `/generation/prompt` for a new editable prompt. Germ keeps only a compact, provenance-aware
-result under `extensions["germ.relisten"]`; when retention is requested, germ calls oída's explicit
-`/memory/remember` route and receives the shared Akousma id. An unremembered result stays in local
-germ metadata and is not appended to an existing shared record. Germ does not load an
-audio-understanding model. The lineage explorer walks `store.parents()/children()/ancestors()`.
+lineage carries an oída generation id. A first pass, a missing generation, or an explicit
+selection uses `/gateway/listen` with full evidence. Each selected excerpt has its own temporary
+directory. The bridge checks the returned event against the submitted audio hash before
+asking `/generation/prompt` for an editable prompt.
+
+By default the prompt stays in the current response. Incognito also suppresses saving when
+`remember` is set. Saving requires `remember: true`, an affirmative owner retention decision,
+and matching listening, shared memory and prompt receipts. Germ then links the account under
+`extensions["germ.relisten"]` on the matching generation. Oída owns the shared record.
+The lineage explorer walks `store.parents()/children()/ancestors()`.
 
 ## Status
 
