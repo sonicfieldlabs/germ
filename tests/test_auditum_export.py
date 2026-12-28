@@ -503,3 +503,446 @@ def test_private_observation_policy_and_current_managed_view(isolated_store, tmp
         with pytest.raises(HTTPException) as exc:
             admitted_record(isolated_store, record, session=session)
         assert exc.value.status_code == 423
+
+
+def _extract_bundle_layers(archive_path):
+    container = auditum.load_container(archive_path)
+    return (
+        container.manifest,
+        {
+            "sha256:" + name.removeprefix("layers/sha256/").removesuffix(".json"): auditum.parse_json_strict(
+                raw
+            )
+            for name, raw in container.payloads.items()
+            if name.startswith("layers/sha256/") and name.endswith(".json")
+        },
+    )
+
+
+def _make_external_tier0_archive(tmp_path, name: str, *, restricted: bool = False):
+    ext_dir = tmp_path / f"{name}.auditum.d"
+    _, _, genesis_id = auditum.init_bundle(
+        ext_dir,
+        subject=f"External field capture {name}",
+        environment={"setting": "wetland dawn"},
+        media_absence={
+            "absence_kind": "not_retained",
+            "attributed_to": "archive-policy",
+        },
+        profiles=["auditum.governance/1"] if restricted else [],
+        projection="absent",
+        created_at="2026-12-27T05:00:00Z",
+    )
+    obs_id, _ = auditum.append_layer(
+        ext_dir,
+        {
+            "kind": "observation",
+            "listener": {"type": "model", "id": "detector-1", "label": "Detector 1"},
+            "time_basis": "unanchored",
+            "summary": "Distant amphibian chorus over marsh wind",
+            "tiers": [
+                {
+                    "name": "acoustic_events",
+                    "events": [
+                        {"label": "amphibian chorus", "basis": "inferred"},
+                        {
+                            "label": "WITHHELD-SPEECH-LABEL",
+                            "value_status": "withheld",
+                            "absence_reason": "privacy-policy",
+                        },
+                    ],
+                }
+            ],
+        },
+        parent_ids=[genesis_id],
+        created_at="2026-12-27T05:01:00Z",
+    )
+    if restricted:
+        auditum.append_layer(
+            ext_dir,
+            {
+                "kind": "governance",
+                "subtype": "policy_ref",
+                "authority": "local-covenant/1",
+                "policy_id": "local-covenant/1",
+                "policy_sha256": "1" * 64,
+                "content_included": False,
+                "rules_applied": ["no-derivatives"],
+            },
+            parent_ids=[obs_id],
+            created_at="2026-12-27T05:02:00Z",
+        )
+    archive_path = tmp_path / f"{name}.auditum"
+    auditum.pack(ext_dir, archive_path)
+    return archive_path, genesis_id
+
+
+def test_derivation_layer_populates_draft2_conditioning_fields_and_verifies(
+    isolated_store, tmp_path
+):
+    wav = _wav_bytes()
+    parent_uri = isolated_store.put_audio(wav, ext="wav")
+    parent = akousma.new_akousma(
+        audio={"asset_id": "cap_parent_d2", "uri": parent_uri, "duration_seconds": 0.05},
+        originating_app="oida",
+        source_type="recorded",
+        origin="live-input",
+        summary="wet iron roof rain",
+    )
+    parent["provenance"]["consent_status"] = "owned"
+    isolated_store.put(parent)
+    parent_raw = isolated_store.export_record_as_auditum(
+        parent["akousma_id"], include_audio=False, local_only=True
+    )
+    parent_gid = isolated_store.put_auditum(parent_raw)["genesis_id"]
+
+    ext_archive, ext_gid = _make_external_tier0_archive(tmp_path, "marsh")
+    isolated_store.put_auditum(ext_archive)
+
+    child_wav = tmp_path / "derived_d2.wav"
+    child_wav.write_bytes(wav)
+    prompt_text = "resonant metallic rain shimmer over marsh wind"
+    child = record_generation(
+        audio_path=child_wav,
+        prompt=prompt_text,
+        model="stable-audio-3",
+        operation="audio-to-audio",
+        params={
+            "duration": 4,
+            "steps": 8,
+            "input_audio_path": "/Users/private/local/input.wav",
+            "prompt": prompt_text,
+        },
+        parent_akousma_ids=[parent["akousma_id"]],
+        source_genesis_ids=[ext_gid],
+        listening={
+            "germ.prompt-source": {
+                "summary": "Prompt and provenance context used to cultivate this sound.",
+                "source": {
+                    "kind": "akousma",
+                    "akousma_id": parent["akousma_id"],
+                    "auditum_genesis_id": parent_gid,
+                },
+            }
+        },
+        germ_lineage=organism_lineage_extension(
+            {
+                "sound_id": "org_d2",
+                "operation": "audio-to-audio",
+                "model": "stable-audio-3",
+                "provider": "mock",
+                "seed": 77,
+            }
+        ),
+        retain_audio=True,
+        store=isolated_store,
+    )
+    child["provenance"]["consent_status"] = "owned"
+    isolated_store.put(child)
+    cid = child["akousma_id"]
+
+    out_path = tmp_path / f"{cid}-full.auditum"
+    export_generation_auditum(
+        cid,
+        output_path=out_path,
+        include_audio=True,
+        target_projection="full",
+        owner_authorized=True,
+        store=isolated_store,
+    )
+
+    report = auditum.verify(out_path, verify_signatures=False)
+    assert report.ok, f"auditum.verify failed: {report}"
+
+    _, layers = _extract_bundle_layers(out_path)
+    derivations = [layer for layer in layers.values() if layer.get("kind") == "derivation"]
+    assert len(derivations) == 1
+    derivation = derivations[0]
+    assert derivation["new_subject"] is True
+    assert derivation["reversibility"] == "irreversible"
+    assert derivation["operation"] == "audio-to-audio"
+    assert derivation["output_media_refs"] == ["m0"]
+    assert derivation["software"]["name"] == "germ"
+    assert derivation["prompt_sha256"] == hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
+    assert derivation["source_genesis_ids"] == sorted([parent_gid, ext_gid])
+    assert derivation["conditioning_layer_ids"]
+    for cond_id in derivation["conditioning_layer_ids"]:
+        assert cond_id in layers
+        assert layers[cond_id]["kind"] == "observation"
+    assert derivation["parameters"]["duration"] == 4
+    assert derivation["parameters"]["steps"] == 8
+    assert derivation["parameters"]["seed"] == 77
+    assert "input_audio_path" not in derivation["parameters"]
+    assert "prompt" not in derivation["parameters"]
+    assert prompt_text not in str(derivation)
+
+    reconstructed = auditum_to_akousma(out_path, verify_signatures=False, verify_legacy_digest=True)
+    assert reconstructed["akousma_id"] == cid
+    assert reconstructed["lineage"]["parent_akousma_ids"] == [parent["akousma_id"]]
+
+
+@pytest.mark.parametrize("projection", ["redacted", "absent"])
+def test_public_projections_preserve_prompt_sha256_without_leaking_prompt_or_ungranted_sources(
+    isolated_store, tmp_path, projection
+):
+    wav = _wav_bytes()
+
+    granted_uri = isolated_store.put_audio(wav, ext="wav")
+    granted_parent = akousma.new_akousma(
+        audio={"asset_id": "cap_granted", "uri": granted_uri, "duration_seconds": 0.05},
+        originating_app="oida",
+        summary="public rain capture",
+    )
+    granted_parent["provenance"]["consent_status"] = "owned"
+    isolated_store.put(granted_parent)
+    granted_gid = isolated_store.put_auditum(
+        isolated_store.export_record_as_auditum(
+            granted_parent["akousma_id"], include_audio=False, local_only=True
+        )
+    )["genesis_id"]
+
+    ungranted_uri = isolated_store.put_audio(wav, ext="wav")
+    ungranted_parent = akousma.new_akousma(
+        audio={"asset_id": "cap_ungranted", "uri": ungranted_uri, "duration_seconds": 0.05},
+        originating_app="oida",
+        summary="ungranted field study",
+    )
+    isolated_store.put(ungranted_parent)
+    ungranted_gid = isolated_store.put_auditum(
+        isolated_store.export_record_as_auditum(
+            ungranted_parent["akousma_id"], include_audio=False, local_only=True
+        )
+    )["genesis_id"]
+
+    unindexed_gid = "sha256:" + "ab" * 32
+    secret_prompt = "PRIVATE-STUDIO-PROMPT-SENTINEL-42"
+
+    child_wav = tmp_path / f"pub_{projection}.wav"
+    child_wav.write_bytes(wav)
+    child = record_generation(
+        audio_path=child_wav,
+        prompt=secret_prompt,
+        model="stable-audio-3",
+        operation="audio-to-audio",
+        parent_akousma_ids=[granted_parent["akousma_id"], ungranted_parent["akousma_id"]],
+        source_genesis_ids=[unindexed_gid],
+        listening={
+            "germ.prompt-source": {
+                "summary": "Prompt and provenance context used to cultivate this sound.",
+                "source": {
+                    "kind": "akousma",
+                    "akousma_id": ungranted_parent["akousma_id"],
+                    "auditum_genesis_id": ungranted_gid,
+                },
+                "context": {
+                    "prompt_handoff": {
+                        "prompt": secret_prompt,
+                        "source": {"genesis_id": unindexed_gid},
+                    }
+                },
+            }
+        },
+        extensions={
+            "germ.prompt-contract": {
+                "contract": PROMPT_HANDOFF_CONTRACT,
+                "prompt": secret_prompt,
+                "base_prompt": secret_prompt,
+                "source": {"kind": "auditum", "genesis_id": unindexed_gid},
+            }
+        },
+        retain_audio=False,
+        store=isolated_store,
+    )
+    child["provenance"]["consent_status"] = "owned"
+    isolated_store.put(child)
+    cid = child["akousma_id"]
+    sha_before = isolated_store.record_sha256(cid)
+
+    out_path = tmp_path / f"{cid}-{projection}.auditum"
+    export_generation_auditum(
+        cid,
+        output_path=out_path,
+        include_audio=False,
+        target_projection=projection,
+        owner_authorized=True,
+        store=isolated_store,
+    )
+
+    report = auditum.verify(out_path, verify_signatures=False)
+    assert report.ok, f"auditum.verify failed: {report}"
+    manifest, layers = _extract_bundle_layers(out_path)
+    assert manifest["projection"] == projection
+    assert all(item["status"] != "embedded" for item in manifest["media"])
+
+    derivations = [layer for layer in layers.values() if layer.get("kind") == "derivation"]
+    assert len(derivations) == 1
+    derivation = derivations[0]
+    assert derivation["prompt_sha256"] == hashlib.sha256(secret_prompt.encode("utf-8")).hexdigest()
+    assert derivation["source_genesis_ids"] == [granted_gid]
+    assert derivation["conditioning_layer_ids"]
+    for cond_id in derivation["conditioning_layer_ids"]:
+        assert cond_id in layers
+
+    receipts = [
+        layer
+        for layer in layers.values()
+        if layer.get("kind") == "governance" and layer.get("subtype") == "projection_receipt"
+    ]
+    assert receipts and receipts[0]["stripped_disclosure_ids"]
+
+    forbidden = (
+        secret_prompt.encode("utf-8"),
+        ungranted_parent["akousma_id"].encode("utf-8"),
+        ungranted_gid.encode("utf-8"),
+        ungranted_gid.removeprefix("sha256:").encode("utf-8"),
+        unindexed_gid.encode("utf-8"),
+        unindexed_gid.removeprefix("sha256:").encode("utf-8"),
+    )
+    raw_bytes = out_path.read_bytes()
+    for sentinel in forbidden:
+        assert sentinel not in raw_bytes
+
+    unpacked = tmp_path / f"unpacked_{projection}.auditum.d"
+    auditum.unpack(out_path, unpacked)
+    for file_path in unpacked.rglob("*"):
+        if file_path.is_file():
+            content = file_path.read_bytes()
+            for sentinel in forbidden:
+                assert sentinel not in content, f"Leaked {sentinel!r} in {file_path.name}"
+
+    assert isolated_store.record_sha256(cid) == sha_before
+
+
+def test_derivation_export_refuses_forgotten_or_restricted_conditioning_source(
+    isolated_store, tmp_path
+):
+    wav = _wav_bytes()
+    child_wav = tmp_path / "refused_src.wav"
+    child_wav.write_bytes(wav)
+
+    with pytest.raises(ValueError, match="invalid source_genesis_id"):
+        record_generation(
+            audio_path=child_wav,
+            prompt="bad ref",
+            source_genesis_ids=["not-a-sha256-ref"],
+            store=isolated_store,
+        )
+
+    ext_archive, ext_gid = _make_external_tier0_archive(tmp_path, "forgettable")
+    isolated_store.put_auditum(ext_archive)
+    child = record_generation(
+        audio_path=child_wav,
+        prompt="conditioned on forgettable source",
+        source_genesis_ids=[ext_gid],
+        store=isolated_store,
+    )
+    child["provenance"]["consent_status"] = "owned"
+    isolated_store.put(child)
+    cid = child["akousma_id"]
+
+    isolated_store.forget_auditum(ext_gid, actor="owner", reason="withdrawn")
+
+    with pytest.raises(ValueError, match="forgotten"):
+        record_generation(
+            audio_path=child_wav,
+            prompt="new child of forgotten source",
+            source_genesis_ids=[ext_gid],
+            store=isolated_store,
+        )
+
+    for proj in ("full", "redacted"):
+        with pytest.raises(PermissionError, match="forgotten"):
+            export_generation_auditum(
+                cid,
+                target_projection=proj,
+                owner_authorized=True,
+                store=isolated_store,
+            )
+
+    client = TestClient(
+        app, client=("127.0.0.1", 55000), headers={"Authorization": "Bearer owner-test"}
+    )
+    resp = client.get(f"/akousma/auditum/{cid}?projection=redacted")
+    assert resp.status_code == 403
+    assert ext_gid not in resp.text
+
+    restricted_archive, restricted_gid = _make_external_tier0_archive(
+        tmp_path, "restricted_ext", restricted=True
+    )
+    isolated_store.put_auditum(restricted_archive)
+    restricted_child = record_generation(
+        audio_path=child_wav,
+        prompt="conditioned on restricted source",
+        source_genesis_ids=[restricted_gid],
+        store=isolated_store,
+    )
+    restricted_child["provenance"]["consent_status"] = "owned"
+    isolated_store.put(restricted_child)
+
+    for proj in ("full", "redacted"):
+        with pytest.raises(PermissionError, match="restricted"):
+            export_generation_auditum(
+                restricted_child["akousma_id"],
+                target_projection=proj,
+                owner_authorized=True,
+                store=isolated_store,
+            )
+
+
+def test_generate_with_auditum_handoff_propagates_source_genesis_id_into_derivation(
+    isolated_store, tmp_path
+):
+    ext_archive, ext_gid = _make_external_tier0_archive(tmp_path, "handoff_ext")
+    isolated_store.put_auditum(ext_archive)
+
+    handoff = derive_prompt_contract_from_auditum(ext_archive)
+    assert handoff["source"]["genesis_id"] == ext_gid
+    assert "WITHHELD-SPEECH-LABEL" not in handoff["prompt"]
+    assert "amphibian chorus" in handoff["prompt"]
+
+    prompt_text = "PRIVATE-HANDOFF-PROMPT-99: " + handoff["prompt"]
+    client = TestClient(app)
+    gen_resp = client.post(
+        "/generate",
+        json={
+            "provider": "mock",
+            "model": "mock-sine",
+            "prompt": prompt_text,
+            "duration": 0.1,
+            "output_name": "auditum-handoff-child",
+            "source": handoff["source"],
+            "generation_context": {"prompt_contract": {**handoff, "prompt": prompt_text}},
+            "remember_to_akousmata": True,
+        },
+    )
+    assert gen_resp.status_code == 200, gen_resp.text
+    result = gen_resp.json()
+    assert result["status"] == "done"
+
+    import json
+    from pathlib import Path
+
+    metadata = json.loads(Path(result["metadata_files"][0]).read_text(encoding="utf-8"))
+    cid = metadata["akousma_id"]
+    stored = isolated_store.get(cid)
+    stored["provenance"]["consent_status"] = "owned"
+    isolated_store.put(stored)
+
+    out_path = tmp_path / "handoff-redacted.auditum"
+    export_generation_auditum(
+        cid,
+        output_path=out_path,
+        include_audio=False,
+        target_projection="redacted",
+        owner_authorized=True,
+        store=isolated_store,
+    )
+
+    report = auditum.verify(out_path, verify_signatures=False)
+    assert report.ok, f"auditum.verify failed: {report}"
+    _, layers = _extract_bundle_layers(out_path)
+    derivations = [layer for layer in layers.values() if layer.get("kind") == "derivation"]
+    assert len(derivations) == 1
+    assert derivations[0]["source_genesis_ids"] == [ext_gid]
+    assert derivations[0]["prompt_sha256"] == hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
+    assert b"PRIVATE-HANDOFF-PROMPT-99" not in out_path.read_bytes()

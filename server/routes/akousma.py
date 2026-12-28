@@ -296,6 +296,7 @@ class GenerationAkousmaRequest(JSONRequestModel):
     operation: str = Field(default="generate", min_length=1, max_length=200)
     params: dict[str, Any] = Field(default_factory=dict)
     parent_akousma_ids: list[str] = Field(default_factory=list, max_length=64)
+    source_genesis_ids: list[str] = Field(default_factory=list, max_length=64)
     relations: list[dict[str, Any]] = Field(default_factory=list, max_length=128)
     listening: dict[str, Any] = Field(default_factory=dict)
     tags: list[str] = Field(default_factory=list, max_length=128)
@@ -323,6 +324,7 @@ def write_generation_akousma(request: GenerationAkousmaRequest) -> dict[str, Any
                 operation=request.operation,
                 params=request.params,
                 parent_akousma_ids=request.parent_akousma_ids,
+                source_genesis_ids=request.source_genesis_ids or None,
                 relations=request.relations,
                 listening=request.listening,
                 tags=request.tags,

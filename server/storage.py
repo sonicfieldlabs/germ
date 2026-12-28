@@ -851,7 +851,12 @@ class StorageManager:
             return {**state, "status": "not_recorded", "reason": f"generation_status:{status}"}
 
         try:
-            from server.akousma_store import organism_lineage_extension, record_generation, open_store
+            from server.akousma_store import (
+                _extract_source_genesis_refs,
+                open_store,
+                organism_lineage_extension,
+                record_generation,
+            )
             from server.memory_policy import validate_context
             validate_context(request_data.get("generation_context") or {})
 
@@ -882,6 +887,18 @@ class StorageManager:
             simulation = (metadata.get("synthesis") or {}).get("simulated")
             if simulation:
                 extensions["germ.simulated"] = simulation
+            source_genesis_ids: list[str] = []
+            for candidate_source in (
+                source,
+                prompt_contract.get("source") if isinstance(prompt_contract, dict) else None,
+                (
+                    listening_context.get("prompt_handoff", {}).get("source")
+                    if isinstance(listening_context, dict)
+                    and isinstance(listening_context.get("prompt_handoff"), dict)
+                    else None
+                ),
+            ):
+                source_genesis_ids.extend(_extract_source_genesis_refs(candidate_source))
             record = record_generation(
                 designed=bool(simulation),
                 audio_path=output_audio_path,
@@ -894,6 +911,7 @@ class StorageManager:
                     else {}
                 ),
                 parent_akousma_ids=parents,
+                source_genesis_ids=sorted(set(source_genesis_ids)) or None,
                 relations=(
                     request_data.get("akousma_relations")
                     if isinstance(request_data.get("akousma_relations"), list)
