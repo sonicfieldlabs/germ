@@ -20,6 +20,7 @@ import math
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import tempfile
 from typing import Any
 from urllib.parse import urlsplit
@@ -28,6 +29,19 @@ from urllib.request import url2pathname
 
 class AkousmaUnavailable(RuntimeError):
     """The akousma reference package is not installed."""
+
+
+class _LedgerUnavailableError(PermissionError):
+    """Raised fail-closed when the archive identity or store ledger cannot be read."""
+
+
+def _call_ledger(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except _LedgerUnavailableError:
+        raise
+    except (sqlite3.Error, OSError, PermissionError) as exc:
+        raise _LedgerUnavailableError("Archive identity ledger unavailable") from exc
 
 
 def _akousma():
@@ -620,11 +634,16 @@ def _check_derivative(store, record, effective):
         ):
             raise ValueError("Spectral binding changed")
         authorized_bundle(store, record["akousma_id"])
+    except _LedgerUnavailableError:
+        raise
+    except (sqlite3.Error, OSError) as exc:
+        raise _LedgerUnavailableError("Archive identity ledger unavailable") from exc
     except (ImportError, ValueError, KeyError) as exc:
         raise PermissionError("Current derivative grant required") from exc
 
 
 _SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_CONTENT_HASH_RE = re.compile(r"^(?:sha256:)?[0-9a-f]{64}$")
 _EXPORTABLE_CONSENT = frozenset({"owned", "licensed", "public_domain"})
 _SENSITIVE_PARAM_MARKERS = (
     "prompt",
@@ -656,7 +675,7 @@ _PUBLIC_GERM_LINEAGE_STR_KEYS = frozenset(
 _PUBLIC_GERM_LINEAGE_INT_KEYS = frozenset({"seed", "generation_index"})
 _PUBLIC_GERM_LINEAGE_BOOL_KEYS = frozenset({"has_latents"})
 _PUBLIC_PROVENANCE_CANONICAL_KEYS = frozenset(
-    {"originating_app", "origin", "source_type", "consent_status", "created_at"}
+    {"originating_app", "origin", "source_type", "consent_status"}
 )
 _KNOWN_AKOUSMA_TOP_KEYS = frozenset(
     {
@@ -892,7 +911,7 @@ def _inspect_indexed_archive(store, genesis_id: str) -> tuple[dict[str, Any], di
 
     if not hasattr(store, "read_auditum_bytes"):
         return None
-    raw = store.read_auditum_bytes(genesis_id)
+    raw = _call_ledger(store.read_auditum_bytes, genesis_id)
     if raw is None:
         return None
     try:
@@ -917,9 +936,26 @@ def _layers_have_restricted_governance(layers: dict[str, dict[str, Any]]) -> boo
 _PRIVATE_SCOPE_KEYS = frozenset({"privacy", "visibility", "disclosure", "audience", "scope"})
 _PRIVATE_SCOPE_VALUES = frozenset({"private", "owner_local", "restricted", "incognito"})
 _RFC3339_RE = re.compile(
-    r"^(?!0000)[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])"
-    r"T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,9})?Z$"
+    r"^(?!0000)([0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])"
+    r"T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9])"
+    r"(?:\.([0-9]{1,9}))?"
+    r"(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$"
 )
+
+
+def _is_valid_rfc3339(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    match = _RFC3339_RE.fullmatch(value)
+    if not match:
+        return False
+    head, frac, tz = match.groups()
+    iso = head + (f".{frac[:6]}" if frac else "") + ("+00:00" if tz == "Z" else tz)
+    try:
+        datetime.fromisoformat(iso)
+    except ValueError:
+        return False
+    return True
 
 
 def _is_private_scope_mapping(obj: Any) -> bool:
@@ -952,17 +988,30 @@ def _is_private_overlay(
     if has_inline_audio_payload(value):
         return True
 
+    private_field_names_low = {name.casefold() for name in _PRIVATE_FIELD_NAMES}
+    private_ns_low = {ns.casefold() for ns in private_namespaces if isinstance(ns, str)}
+
+    def _is_private_key_or_ns(name: Any) -> bool:
+        if not isinstance(name, str):
+            return False
+        low = name.strip().casefold()
+        return (
+            name in private_namespaces
+            or low in private_ns_low
+            or name in _PRIVATE_FIELD_NAMES
+            or low in private_field_names_low
+            or low.startswith(("_private", "private."))
+        )
+
     def _walk(node: Any) -> bool:
         if isinstance(node, dict):
             if _is_private_scope_mapping(node) or _is_private_or_restricted_scope(node):
                 return True
+            for key in node:
+                if _is_private_key_or_ns(key):
+                    return True
             for ns_key in ("namespace", "report_namespace", "key"):
-                ns_val = node.get(ns_key)
-                if isinstance(ns_val, str) and (
-                    ns_val in private_namespaces
-                    or ns_val in _PRIVATE_FIELD_NAMES
-                    or ns_val.startswith(("_private", "private."))
-                ):
+                if _is_private_key_or_ns(node.get(ns_key)):
                     return True
             return any(_walk(v) for v in node.values())
         if isinstance(node, list):
@@ -989,6 +1038,11 @@ def _collect_archive_linked_akousma_ids(
 ) -> set[str]:
     import json
     from akousma.auditum_bridge import AUDITUM_AKOUSMA_PROFILE_ID
+
+    if manifest is None and layers is None and hasattr(store, "read_auditum_bytes"):
+        inspected = _inspect_indexed_archive(store, genesis_id)
+        if inspected is not None:
+            manifest, layers = inspected
 
     linked: set[str] = set()
     if isinstance(summary, dict):
@@ -1031,14 +1085,14 @@ def _collect_archive_linked_akousma_ids(
                         if isinstance(lid, str) and lid.startswith("urn:sfl:akousma:"):
                             linked.add(lid.removeprefix("urn:sfl:akousma:"))
         except Exception as exc:
-            raise PermissionError("Archive identity ledger unavailable") from exc
+            raise _LedgerUnavailableError("Archive identity ledger unavailable") from exc
     return linked
 
 
 def _linked_archives_for_akousma(store, akousma_id: str) -> set[str]:
     gids: set[str] = set()
     if hasattr(store, "list_auditums"):
-        for item in store.list_auditums(akousma_id=akousma_id):
+        for item in _call_ledger(store.list_auditums, akousma_id=akousma_id):
             gid = _valid_genesis_ref(item.get("genesis_id"))
             if gid:
                 gids.add(gid)
@@ -1057,7 +1111,7 @@ def _linked_archives_for_akousma(store, akousma_id: str) -> set[str]:
                 if ref:
                     gids.add(ref)
         except Exception as exc:
-            raise PermissionError("Archive identity ledger unavailable") from exc
+            raise _LedgerUnavailableError("Archive identity ledger unavailable") from exc
     return gids
 
 
@@ -1080,14 +1134,14 @@ def _authorize_candidate_genesis_id(
     from fastapi import HTTPException
     from server.memory_policy import admitted_record, check_retained_policy, private_observation
 
-    if hasattr(store, "forgotten") and store.forgotten(gid):
+    if hasattr(store, "forgotten") and _call_ledger(store.forgotten, gid):
         raise PermissionError("Conditioning source was forgotten")
 
-    summary = store.get_auditum(gid) if hasattr(store, "get_auditum") else None
+    summary = _call_ledger(store.get_auditum, gid) if hasattr(store, "get_auditum") else None
     if summary is None:
         hidden_links = _collect_archive_linked_akousma_ids(store, gid, None, None, None)
         if hidden_links and hasattr(store, "forgotten"):
-            if any(store.forgotten(lid) for lid in hidden_links):
+            if any(_call_ledger(store.forgotten, lid) for lid in hidden_links):
                 raise PermissionError("Conditioning source was forgotten")
         return ("omit", hidden_links) if is_public else ("authorized", set())
 
@@ -1120,15 +1174,18 @@ def _authorize_candidate_genesis_id(
     if linked_ids:
         ungranted_links: set[str] = set()
         for lid in sorted(linked_ids):
-            if hasattr(store, "forgotten") and store.forgotten(lid):
+            if hasattr(store, "forgotten") and _call_ledger(store.forgotten, lid):
                 raise PermissionError("Conditioning source was forgotten")
-            linked = store.get(lid)
+            linked = _call_ledger(store.get, lid)
             if linked is None:
                 if is_public:
                     ungranted_links.add(lid)
                 continue
-            admitted_record(store, linked)
-            linked_effective = store.effective_record(lid)
+            try:
+                admitted_record(store, linked)
+            except (sqlite3.Error, OSError) as exc:
+                raise _LedgerUnavailableError("Archive identity ledger unavailable") from exc
+            linked_effective = _call_ledger(store.effective_record, lid)
             check_retained_policy(linked_effective)
             _check_derivative(store, linked, linked_effective)
             linked_consent = (linked_effective.get("provenance") or {}).get("consent_status")
@@ -1162,11 +1219,14 @@ def _resolve_export_conditioning_sources(
 
     parent_ids = list((record.get("lineage") or {}).get("parent_akousma_ids") or [])
     for parent_id in parent_ids:
-        parent = store.get(parent_id)
+        parent = _call_ledger(store.get, parent_id)
         if parent is None:
             raise PermissionError("Missing source authorization")
-        admitted_record(store, parent)
-        parent_effective = store.effective_record(parent_id)
+        try:
+            admitted_record(store, parent)
+        except (sqlite3.Error, OSError) as exc:
+            raise _LedgerUnavailableError("Archive identity ledger unavailable") from exc
+        parent_effective = _call_ledger(store.effective_record, parent_id)
         check_retained_policy(parent_effective)
         _check_derivative(store, parent, parent_effective)
 
@@ -1202,55 +1262,147 @@ def _resolve_export_conditioning_sources(
     )
 
 
-def _relation_target_authorized_for_public(store, rel: dict[str, Any]) -> bool:
+def _rejected_linked_ids_for_archive(store, gid: str) -> set[str]:
+    """Identify linked akousma IDs on a rejected archive, propagating any ledger failure."""
     from fastapi import HTTPException
     from server.memory_policy import admitted_record, check_retained_policy
 
+    linked_ids = _collect_archive_linked_akousma_ids(store, gid, None, None, None)
+    if not linked_ids:
+        return set()
+    rejected: set[str] = set()
+    for lid in sorted(linked_ids):
+        if hasattr(store, "forgotten") and _call_ledger(store.forgotten, lid):
+            rejected.add(lid)
+            continue
+        rec = _call_ledger(store.get, lid)
+        if rec is None:
+            rejected.add(lid)
+            continue
+        try:
+            admitted_record(store, rec)
+            eff = _call_ledger(store.effective_record, lid)
+            check_retained_policy(eff)
+            _check_derivative(store, rec, eff)
+        except _LedgerUnavailableError:
+            raise
+        except (sqlite3.Error, OSError) as exc:
+            raise _LedgerUnavailableError("Archive identity ledger unavailable") from exc
+        except (HTTPException, PermissionError, ValueError, KeyError):
+            rejected.add(lid)
+            continue
+        if (eff.get("provenance") or {}).get("consent_status") not in _EXPORTABLE_CONSENT:
+            rejected.add(lid)
+    return rejected or set(linked_ids)
+
+
+def _evaluate_public_relation_target(store, rel: dict[str, Any]) -> tuple[bool, set[str]]:
+    """Authorize a relation target for public export, never swallowing PermissionError."""
+    from fastapi import HTTPException
+    from server.memory_policy import admitted_record, check_retained_policy
+
+    rejected: set[str] = set()
+
+    def _add_aid(aid: str) -> None:
+        aid_clean = aid.strip()
+        if aid_clean:
+            rejected.add(aid_clean)
+            rejected.add(f"urn:sfl:akousma:{aid_clean}")
+
     if not isinstance(rel, dict):
-        return False
+        return False, rejected
     target_id = rel.get("target_akousma_id")
     target_gid = rel.get("target_genesis_id")
     if target_id is None and target_gid is None:
-        return False
+        return False, rejected
+
+    authorized = True
 
     if target_id is not None:
         if not isinstance(target_id, str) or not target_id.strip():
-            return False
-        if hasattr(store, "forgotten") and store.forgotten(target_id):
-            return False
-        target_rec = store.get(target_id)
-        if target_rec is None or target_rec.get("record_kind") == "representation_record":
-            return False
-        try:
-            admitted_record(store, target_rec)
-            target_eff = store.effective_record(target_id)
-            check_retained_policy(target_eff)
-            _check_derivative(store, target_rec, target_eff)
-        except (HTTPException, PermissionError, ValueError, KeyError):
-            return False
-        if (target_eff.get("provenance") or {}).get("consent_status") not in _EXPORTABLE_CONSENT:
-            return False
+            return False, rejected
+        tid = target_id.strip()
+        if hasattr(store, "forgotten") and _call_ledger(store.forgotten, tid):
+            _add_aid(tid)
+            authorized = False
+        else:
+            target_rec = _call_ledger(store.get, tid)
+            if target_rec is None or target_rec.get("record_kind") == "representation_record":
+                _add_aid(tid)
+                authorized = False
+            else:
+                try:
+                    admitted_record(store, target_rec)
+                    target_eff = _call_ledger(store.effective_record, tid)
+                    check_retained_policy(target_eff)
+                    _check_derivative(store, target_rec, target_eff)
+                except _LedgerUnavailableError:
+                    raise
+                except (sqlite3.Error, OSError) as exc:
+                    raise _LedgerUnavailableError("Archive identity ledger unavailable") from exc
+                except (HTTPException, ValueError, KeyError):
+                    _add_aid(tid)
+                    authorized = False
+                else:
+                    if (
+                        (target_eff.get("provenance") or {}).get("consent_status")
+                        not in _EXPORTABLE_CONSENT
+                    ):
+                        _add_aid(tid)
+                        authorized = False
+
+        linked_gids = _linked_archives_for_akousma(store, tid)
+        for gid in sorted(linked_gids):
+            if authorized:
+                try:
+                    verdict, rejected_links = _authorize_candidate_genesis_id(
+                        store, gid, is_public=True
+                    )
+                except (HTTPException, ValueError, KeyError):
+                    for lid in _rejected_linked_ids_for_archive(store, gid):
+                        _add_aid(lid)
+                else:
+                    for lid in rejected_links:
+                        _add_aid(lid)
+            else:
+                for lid in _rejected_linked_ids_for_archive(store, gid):
+                    _add_aid(lid)
 
     if target_gid is not None:
         valid_gid = _valid_genesis_ref(target_gid)
         if not valid_gid:
-            return False
+            return False, rejected
         try:
-            verdict, _ = _authorize_candidate_genesis_id(store, valid_gid, is_public=True)
-        except (HTTPException, PermissionError, ValueError, KeyError):
-            return False
-        if verdict != "authorized":
-            return False
+            verdict, rejected_links = _authorize_candidate_genesis_id(
+                store, valid_gid, is_public=True
+            )
+        except (HTTPException, ValueError, KeyError):
+            for lid in _rejected_linked_ids_for_archive(store, valid_gid):
+                _add_aid(lid)
+            authorized = False
+        else:
+            for lid in rejected_links:
+                _add_aid(lid)
+            if verdict != "authorized":
+                authorized = False
 
-    return True
+    return authorized, rejected
 
 
-def _target_layer_id_in_authorized_target(store, rel: dict[str, Any], target_layer_id: str) -> bool:
+def _relation_target_authorized_for_public(store, rel: dict[str, Any]) -> bool:
+    authorized, _ = _evaluate_public_relation_target(store, rel)
+    return authorized
+
+
+def _target_layer_id_in_authorized_target(
+    store, rel: dict[str, Any], target_layer_id: str
+) -> tuple[bool, set[str]]:
     """Verify that target_layer_id is an actual member layer of the authorized target archive."""
     from fastapi import HTTPException
 
-    if hasattr(store, "forgotten") and store.forgotten(target_layer_id):
-        return False
+    rejected: set[str] = set()
+    if hasattr(store, "forgotten") and _call_ledger(store.forgotten, target_layer_id):
+        return False, rejected
 
     candidate_gids: set[str] = set()
     valid_gid = _valid_genesis_ref(rel.get("target_genesis_id"))
@@ -1259,15 +1411,20 @@ def _target_layer_id_in_authorized_target(store, rel: dict[str, Any], target_lay
     else:
         target_id = rel.get("target_akousma_id")
         if isinstance(target_id, str) and target_id.strip():
-            try:
-                linked_gids = _linked_archives_for_akousma(store, target_id.strip())
-            except PermissionError:
-                return False
+            linked_gids = _linked_archives_for_akousma(store, target_id.strip())
             for gid in sorted(linked_gids):
                 try:
-                    verdict, _ = _authorize_candidate_genesis_id(store, gid, is_public=True)
-                except (HTTPException, PermissionError, ValueError, KeyError):
+                    verdict, rejected_links = _authorize_candidate_genesis_id(
+                        store, gid, is_public=True
+                    )
+                except (HTTPException, ValueError, KeyError):
+                    for lid in _rejected_linked_ids_for_archive(store, gid):
+                        rejected.add(lid)
+                        rejected.add(f"urn:sfl:akousma:{lid}")
                     continue
+                for lid in rejected_links:
+                    rejected.add(lid)
+                    rejected.add(f"urn:sfl:akousma:{lid}")
                 if verdict == "authorized":
                     candidate_gids.add(gid)
 
@@ -1277,8 +1434,8 @@ def _target_layer_id_in_authorized_target(store, rel: dict[str, Any], target_lay
             continue
         _, layers = inspected
         if target_layer_id in layers:
-            return True
-    return False
+            return True, rejected
+    return False, rejected
 
 
 def _collect_ungranted_relation_targets(
@@ -1298,7 +1455,8 @@ def _collect_ungranted_relation_targets(
     def _inspect_rel(rel: Any) -> None:
         if not isinstance(rel, dict):
             return
-        authorized = _relation_target_authorized_for_public(store, rel)
+        authorized, rejected_tokens = _evaluate_public_relation_target(store, rel)
+        ungranted.update(rejected_tokens)
         if not authorized:
             tid = rel.get("target_akousma_id")
             if isinstance(tid, str) and tid.strip():
@@ -1308,9 +1466,14 @@ def _collect_ungranted_relation_targets(
             _add_ref_tokens(rel.get("target_layer_id"))
         else:
             t_lid = _valid_genesis_ref(rel.get("target_layer_id"))
-            if t_lid and not _target_layer_id_in_authorized_target(store, rel, t_lid):
-                _add_ref_tokens(t_lid)
-            elif rel.get("target_layer_id") is not None and not t_lid:
+            if t_lid:
+                valid_layer, layer_rejected = _target_layer_id_in_authorized_target(
+                    store, rel, t_lid
+                )
+                ungranted.update(layer_rejected)
+                if not valid_layer:
+                    _add_ref_tokens(t_lid)
+            elif rel.get("target_layer_id") is not None:
                 _add_ref_tokens(rel.get("target_layer_id"))
 
     for rel in (record.get("lineage") or {}).get("relations") or []:
@@ -1360,7 +1523,7 @@ def _sanitize_public_relation(
             and not _contains_forbidden(
                 t_lid, canonical_prompt=canonical_prompt, omitted_ids=omitted_ids
             )
-            and _target_layer_id_in_authorized_target(store, rel, t_lid)
+            and _target_layer_id_in_authorized_target(store, rel, t_lid)[0]
         ):
             clean["target_layer_id"] = t_lid
         else:
@@ -1517,6 +1680,157 @@ def _validate_public_governance_attribution(
                     )
 
 
+def _sanitize_public_audio(
+    audio: dict[str, Any],
+    *,
+    fallback_asset_id: str,
+    canonical_prompt: str | None,
+    omitted_ids: set[str],
+) -> tuple[dict[str, Any], bool]:
+    clean: dict[str, Any] = {}
+    redacted = False
+
+    if "uri" in audio:
+        clean["uri"] = audio["uri"]
+
+    asset_id = audio.get("asset_id")
+    if _is_safe_public_text(
+        asset_id,
+        canonical_prompt=canonical_prompt,
+        omitted_ids=omitted_ids,
+        max_length=256,
+    ):
+        clean["asset_id"] = asset_id
+    else:
+        clean["asset_id"] = fallback_asset_id
+        if "asset_id" in audio:
+            redacted = True
+
+    for key, max_len in (("type", 128), ("provenance_id", 256)):
+        if key not in audio:
+            continue
+        if _is_safe_public_text(
+            audio[key],
+            canonical_prompt=canonical_prompt,
+            omitted_ids=omitted_ids,
+            max_length=max_len,
+        ):
+            clean[key] = audio[key]
+        else:
+            redacted = True
+
+    if "content_hash" in audio:
+        ch = audio["content_hash"]
+        if (
+            isinstance(ch, str)
+            and _CONTENT_HASH_RE.fullmatch(ch)
+            and not _contains_forbidden(
+                ch, canonical_prompt=canonical_prompt, omitted_ids=omitted_ids
+            )
+        ):
+            clean["content_hash"] = ch
+        else:
+            redacted = True
+
+    if "duration_seconds" in audio:
+        val = audio["duration_seconds"]
+        if type(val) in (int, float) and math.isfinite(val) and val >= 0:
+            clean["duration_seconds"] = val
+        else:
+            redacted = True
+
+    if "sample_rate" in audio:
+        val = audio["sample_rate"]
+        if type(val) in (int, float) and math.isfinite(val) and val > 0:
+            clean["sample_rate"] = val
+        else:
+            redacted = True
+
+    if "channels" in audio:
+        val = audio["channels"]
+        if type(val) is int and val >= 1:
+            clean["channels"] = val
+        else:
+            redacted = True
+
+    if "media" in audio:
+        raw_media = audio["media"]
+        if isinstance(raw_media, dict):
+            clean_media: dict[str, Any] = {}
+            for mkey in ("container", "codec"):
+                if mkey not in raw_media:
+                    continue
+                if _is_safe_public_text(
+                    raw_media[mkey],
+                    canonical_prompt=canonical_prompt,
+                    omitted_ids=omitted_ids,
+                    max_length=128,
+                ):
+                    clean_media[mkey] = raw_media[mkey]
+                else:
+                    redacted = True
+            if "bit_depth" in raw_media:
+                bd = raw_media["bit_depth"]
+                if type(bd) is int and bd >= 0:
+                    clean_media["bit_depth"] = bd
+                else:
+                    redacted = True
+            if "codec_history" in raw_media:
+                raw_hist = raw_media["codec_history"]
+                if isinstance(raw_hist, list):
+                    safe_hist = [
+                        step
+                        for step in raw_hist
+                        if _is_safe_public_text(
+                            step,
+                            canonical_prompt=canonical_prompt,
+                            omitted_ids=omitted_ids,
+                            max_length=256,
+                        )
+                    ]
+                    if len(safe_hist) != len(raw_hist):
+                        redacted = True
+                    if safe_hist:
+                        clean_media["codec_history"] = safe_hist
+                else:
+                    redacted = True
+            if set(raw_media) - {"container", "codec", "bit_depth", "codec_history"}:
+                redacted = True
+            if clean_media:
+                clean["media"] = clean_media
+        else:
+            redacted = True
+
+    handled = {
+        "uri",
+        "asset_id",
+        "type",
+        "provenance_id",
+        "content_hash",
+        "duration_seconds",
+        "sample_rate",
+        "channels",
+        "media",
+    }
+    for extra_key, extra_val in audio.items():
+        if extra_key in handled:
+            continue
+        if not _is_safe_public_key(
+            extra_key, canonical_prompt=canonical_prompt, omitted_ids=omitted_ids
+        ):
+            redacted = True
+            continue
+        cleaned_val = _scrub_public_value(
+            extra_val, canonical_prompt=canonical_prompt, omitted_ids=omitted_ids
+        )
+        if cleaned_val != extra_val:
+            redacted = True
+        if cleaned_val is not None:
+            clean[extra_key] = cleaned_val
+
+    return clean, redacted
+
+
 def _redact_record_for_public_export(
     store,
     record: dict[str, Any],
@@ -1567,6 +1881,36 @@ def _redact_record_for_public_export(
         else "generate"
     )
     safe_summary = f"germ {safe_operation} ({record['akousma_id']})"
+
+    raw_created_at = redacted.get("created_at")
+    if (
+        raw_created_at is not None
+        and (
+            not _is_valid_rfc3339(raw_created_at)
+            or not _is_safe_public_text(
+                raw_created_at,
+                canonical_prompt=canonical_prompt,
+                omitted_ids=omitted_tokens,
+                max_length=128,
+            )
+        )
+    ):
+        redacted["created_at"] = "1970-01-01T00:00:00Z"
+        prompt_redacted = True
+    safe_record_ts = (
+        str(redacted["created_at"])
+        if _is_valid_rfc3339(redacted.get("created_at"))
+        else "1970-01-01T00:00:00Z"
+    )
+
+    if "record_kind" in redacted and not _is_safe_public_text(
+        redacted["record_kind"],
+        canonical_prompt=canonical_prompt,
+        omitted_ids=omitted_tokens,
+        max_length=128,
+    ):
+        redacted.pop("record_kind", None)
+        prompt_redacted = True
 
     if "operation" in lineage and lineage["operation"] != safe_operation:
         lineage["operation"] = safe_operation
@@ -1660,8 +2004,18 @@ def _redact_record_for_public_export(
 
     provenance = redacted.get("provenance")
     if isinstance(provenance, dict):
+        if "created_at" in provenance:
+            prov_ts = provenance["created_at"]
+            if not _is_valid_rfc3339(prov_ts) or not _is_safe_public_text(
+                prov_ts,
+                canonical_prompt=canonical_prompt,
+                omitted_ids=omitted_tokens,
+                max_length=128,
+            ):
+                provenance.pop("created_at", None)
+                prompt_redacted = True
         for pkey in list(provenance):
-            if pkey in _PUBLIC_PROVENANCE_CANONICAL_KEYS:
+            if pkey in _PUBLIC_PROVENANCE_CANONICAL_KEYS or pkey == "created_at":
                 continue
             pval = provenance[pkey]
             if not _is_safe_public_key(
@@ -1677,6 +2031,8 @@ def _redact_record_for_public_export(
                 provenance.pop(pkey, None)
                 prompt_redacted = True
             else:
+                if cleaned_pv != pval:
+                    prompt_redacted = True
                 provenance[pkey] = cleaned_pv
 
     if "capture" in redacted:
@@ -1685,6 +2041,11 @@ def _redact_record_for_public_export(
             cleaned_cap = _scrub_public_value(
                 raw_cap, canonical_prompt=canonical_prompt, omitted_ids=omitted_tokens
             )
+            if isinstance(cleaned_cap, dict):
+                for ts_key in ("armed_at", "triggered_at"):
+                    if ts_key in cleaned_cap and not _is_valid_rfc3339(cleaned_cap[ts_key]):
+                        cleaned_cap.pop(ts_key, None)
+                        prompt_redacted = True
             if cleaned_cap != raw_cap:
                 prompt_redacted = True
             if isinstance(cleaned_cap, dict) and cleaned_cap:
@@ -1701,9 +2062,20 @@ def _redact_record_for_public_export(
             cleaned_aud = _scrub_public_value(
                 raw_aud, canonical_prompt=canonical_prompt, omitted_ids=omitted_tokens
             )
+            if isinstance(cleaned_aud, dict) and isinstance(cleaned_aud.get("listenings"), list):
+                for item in cleaned_aud["listenings"]:
+                    if isinstance(item, dict) and "created_at" in item:
+                        if not _is_valid_rfc3339(item["created_at"]):
+                            item.pop("created_at", None)
+                            prompt_redacted = True
             if cleaned_aud != raw_aud:
                 prompt_redacted = True
-            if isinstance(cleaned_aud, dict) and cleaned_aud:
+            if (
+                isinstance(cleaned_aud, dict)
+                and cleaned_aud.get("contract")
+                in {"earworm/auditum/v1", "earworm/auditum/v2", "earworm/auditum/v3"}
+                and isinstance(cleaned_aud.get("listenings"), list)
+            ):
                 redacted["auditum"] = cleaned_aud
             else:
                 redacted.pop("auditum", None)
@@ -1764,11 +2136,17 @@ def _redact_record_for_public_export(
                     clean_payload["source"] = safe_source
                 if _is_listening_envelope(entry):
                     raw_ts = entry.get("created_at")
-                    safe_ts = (
-                        raw_ts
-                        if isinstance(raw_ts, str) and _RFC3339_RE.fullmatch(raw_ts)
-                        else str(record.get("created_at") or "1970-01-01T00:00:00Z")
-                    )
+                    if _is_valid_rfc3339(raw_ts) and _is_safe_public_text(
+                        raw_ts,
+                        canonical_prompt=canonical_prompt,
+                        omitted_ids=omitted_tokens,
+                        max_length=128,
+                    ):
+                        safe_ts = raw_ts
+                    else:
+                        safe_ts = safe_record_ts
+                        if raw_ts is not None:
+                            prompt_redacted = True
                     env: dict[str, Any] = {
                         "created_at": safe_ts,
                         "summary": clean_payload["summary"],
@@ -1797,6 +2175,15 @@ def _redact_record_for_public_export(
                 cleaned = _scrub_public_value(
                     entry, canonical_prompt=canonical_prompt, omitted_ids=omitted_tokens
                 )
+                if isinstance(cleaned, dict) and "created_at" in cleaned:
+                    if not _is_valid_rfc3339(cleaned["created_at"]) or not _is_safe_public_text(
+                        cleaned["created_at"],
+                        canonical_prompt=canonical_prompt,
+                        omitted_ids=omitted_tokens,
+                        max_length=128,
+                    ):
+                        cleaned.pop("created_at", None)
+                        prompt_redacted = True
                 if cleaned != entry:
                     prompt_redacted = True
                 if cleaned:
@@ -1879,21 +2266,14 @@ def _redact_record_for_public_export(
 
     audio = redacted.get("audio")
     if isinstance(audio, dict):
-        if "provenance_id" in audio and not _is_safe_public_text(
-            audio["provenance_id"],
+        clean_audio, audio_redacted = _sanitize_public_audio(
+            audio,
+            fallback_asset_id=record["akousma_id"],
             canonical_prompt=canonical_prompt,
             omitted_ids=omitted_tokens,
-            max_length=256,
-        ):
-            audio.pop("provenance_id", None)
-            prompt_redacted = True
-        if "asset_id" in audio and not _is_safe_public_text(
-            audio["asset_id"],
-            canonical_prompt=canonical_prompt,
-            omitted_ids=omitted_tokens,
-            max_length=256,
-        ):
-            audio["asset_id"] = record["akousma_id"]
+        )
+        redacted["audio"] = clean_audio
+        if audio_redacted:
             prompt_redacted = True
 
     for extra_key in list(redacted):
@@ -1984,7 +2364,7 @@ def _sanitize_akousmata_curation(
             redacted = True
     if "edited_at" in curation:
         ts = curation["edited_at"]
-        if isinstance(ts, str) and _RFC3339_RE.fullmatch(ts):
+        if _is_valid_rfc3339(ts):
             safe_cur["edited_at"] = ts
         else:
             redacted = True
@@ -2198,13 +2578,25 @@ def _project_overlays_for_public_export(
             else:
                 ov_redacted = True
 
+        raw_ov_ts = ov.get("created_at")
+        if _is_valid_rfc3339(raw_ov_ts) and _is_safe_public_text(
+            raw_ov_ts,
+            canonical_prompt=canonical_prompt,
+            omitted_ids=omitted_ids,
+            max_length=128,
+        ):
+            safe_ov_ts = raw_ov_ts
+        else:
+            safe_ov_ts = str(export_record.get("created_at") or "1970-01-01T00:00:00Z")
+            ov_redacted = True
+
         body: dict[str, Any] = {
             "contract": str(ov.get("contract") or OVERLAY_CONTRACT),
             "target_akousma_id": akousma_id,
             "target_record_sha256": target_sha,
             "parent_overlay_ids": resolved_parents,
             "kind": proj_kind,
-            "created_at": str(ov["created_at"]),
+            "created_at": safe_ov_ts,
             "actor": safe_actor,
             "payload": safe_payload,
         }
@@ -2508,7 +2900,7 @@ def export_generation_auditum(
                 )
                 work_container = auditum.load_container(work_dir)
                 work_genesis_id = work_container.manifest["genesis_id"]
-                if hasattr(store, "forgotten") and store.forgotten(work_genesis_id):
+                if hasattr(store, "forgotten") and _call_ledger(store.forgotten, work_genesis_id):
                     raise ValueError("Cannot export a forgotten Auditum encounter")
                 genesis_layer = auditum.parse_json_strict(
                     work_container.payloads[
