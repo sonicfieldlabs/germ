@@ -24,13 +24,14 @@ import os
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import Field
 
 from server.akousma_store import (
     AkousmaUnavailable,
     derive_prompt,
     derive_prompt_contract,
+    export_generation_auditum,
     open_store,
     record_generation,
     resolve_audio_path,
@@ -89,7 +90,7 @@ async def import_akousma(akousma: str, mode: str = "sound", format: str = "html"
             return HTMLResponse(_page_imported(record, payload))
 
         if mode == "prompt":
-            contract = derive_prompt_contract(record)
+            contract = derive_prompt_contract(record, store=store)
             if format == "json":
                 return JSONResponse(
                     {
@@ -187,6 +188,36 @@ def get_akousma_record(akousma_id: str) -> dict[str, Any]:
     store = _store()
     try:
         return _get_record(store, akousma_id)
+    finally:
+        store.close()
+
+
+@router.get("/akousma/auditum/{akousma_id}")
+def get_akousma_auditum(
+    akousma_id: str,
+    projection: str = "full",
+    include_audio: bool = True,
+) -> Response:
+    if projection not in ("full", "thin", "redacted", "absent"):
+        raise HTTPException(status_code=400, detail=f"invalid projection: {projection}")
+    store = _store()
+    try:
+        _get_record(store, akousma_id)
+        try:
+            archive_bytes = export_generation_auditum(
+                akousma_id,
+                include_audio=include_audio,
+                target_projection=projection,
+                store=store,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        assert isinstance(archive_bytes, bytes)
+        return Response(
+            content=archive_bytes,
+            media_type="application/vnd.auditum+zip",
+            headers={"Content-Disposition": f'attachment; filename="{akousma_id}.auditum"'},
+        )
     finally:
         store.close()
 

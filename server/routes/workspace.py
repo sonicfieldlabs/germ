@@ -93,7 +93,12 @@ def memory_context(record_ids=None, prompt_budget=9400):
                     }
                 )
                 continue
-            contract = derive_prompt_contract(record)
+            prompt_record = (
+                store.effective_record(record["akousma_id"]) or record
+                if hasattr(store, "effective_record") and record.get("akousma_id")
+                else record
+            )
+            contract = derive_prompt_contract(prompt_record)
             text = contract["prompt"].strip()
             if not text:
                 excluded.append(

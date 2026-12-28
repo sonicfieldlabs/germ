@@ -38,14 +38,19 @@ def test_runtime_entrypoints_share_the_canonical_germ_port() -> None:
 
 def test_akousma_dependency_matches_the_current_earworm_store_contract() -> None:
     project = _read("pyproject.toml")
-    assert '"akousma>=0.11.4"' in project
-    # Current policy APIs and object safety must survive an isolated wheel install.
-    assert 'path = "vendor/akousma-0.11.4-py3-none-any.whl"' in project
+    assert '"auditum>=0.1.0"' in project
+    assert 'path = "vendor/auditum-0.1.0-py3-none-any.whl"' in project
+    assert '"akousma>=0.12.0"' in project
+    # Current policy APIs, overlays, Auditum bridge, and object safety must survive an isolated wheel install.
+    assert 'path = "vendor/akousma-0.12.0-py3-none-any.whl"' in project
     assert '"akouo-contract>=0.13.2"' in project
     assert 'path = "vendor/akouo_contract-0.13.2-py3-none-any.whl"' in project
+    import auditum
     from akouo_contract.record_workflows import derivation_plan
+    from akousma.auditum_bridge import akousma_to_auditum, auditum_to_akousma
     from akousma.record_evolution import next_record_errors
     from akousma.retained_policy import retained_covenant, blocks_untyped_prose
+    assert callable(auditum.verify) and callable(akousma_to_auditum) and callable(auditum_to_akousma)
     assert callable(derivation_plan) and callable(next_record_errors)
     assert blocks_untyped_prose(retained_covenant({"provenance": {"consent_status": "restricted"}}))
 
