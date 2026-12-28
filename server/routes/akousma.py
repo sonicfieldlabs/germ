@@ -18,19 +18,23 @@ JSON surface for the dashboard and agents:
 
 from __future__ import annotations
 
+import hmac
 import html
+import re
 import json
 import os
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse
+import auditum
+from fastapi import APIRouter, HTTPException, Request, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import Field
 
 from server.akousma_store import (
     AkousmaUnavailable,
     derive_prompt,
     derive_prompt_contract,
+    export_generation_auditum,
     open_store,
     record_generation,
     resolve_audio_path,
@@ -89,7 +93,7 @@ async def import_akousma(akousma: str, mode: str = "sound", format: str = "html"
             return HTMLResponse(_page_imported(record, payload))
 
         if mode == "prompt":
-            contract = derive_prompt_contract(record)
+            contract = derive_prompt_contract(record, store=store)
             if format == "json":
                 return JSONResponse(
                     {
@@ -104,6 +108,8 @@ async def import_akousma(akousma: str, mode: str = "sound", format: str = "html"
         if format == "json":
             return JSONResponse(payload)
         return HTMLResponse(_page_lineage(record, payload))
+    except ValueError as exc:
+        raise HTTPException(422, "Record cannot be used for this import") from exc
     finally:
         store.close()
 
@@ -191,6 +197,66 @@ def get_akousma_record(akousma_id: str) -> dict[str, Any]:
         store.close()
 
 
+@router.get("/akousma/auditum/{akousma_id}")
+def get_akousma_auditum(
+    request: Request,
+    akousma_id: str,
+    projection: str = "redacted",
+    include_audio: bool = False,
+) -> Response:
+    token = os.getenv("GERM_AUTH_TOKEN", "")
+    if not token.strip() or not hmac.compare_digest(
+        request.headers.get("authorization", "").encode(), ("Bearer " + token).encode()
+    ):
+        raise HTTPException(401, "Owner authorization required")
+    if request.headers.get("sec-fetch-site") not in {
+        None,
+        "none",
+        "same-origin",
+    } or request.headers.get("origin") not in {None, str(request.base_url).rstrip("/")}:
+        raise HTTPException(403, "Owner origin required")
+    if projection == "full" and (
+        not request.client or request.client.host not in {"::1", "127.0.0.1"}
+    ):
+        raise HTTPException(403, "Full archives are local only")
+    if (
+        projection not in ("full", "thin", "redacted", "absent")
+        or not re.fullmatch(r"[A-Za-z0-9_:-]{1,100}", akousma_id)
+        or any(
+            key not in {"projection", "include_audio"}
+            or len(request.query_params.getlist(key)) != 1
+            for key in request.query_params
+        )
+    ):
+        raise HTTPException(400, "Invalid export parameters")
+    store = _store()
+    try:
+        try:
+            archive_bytes = export_generation_auditum(
+                akousma_id,
+                include_audio=include_audio,
+                target_projection=projection,
+                store=store,
+                owner_authorized=True,
+            )
+        except PermissionError as exc:
+            raise HTTPException(403, "Archive export is not authorized") from exc
+        except KeyError as exc:
+            raise HTTPException(404, "Generation not found") from exc
+        except (auditum.AuditumError, ValueError) as exc:
+            raise HTTPException(422, "Archive refused by policy or validation") from exc
+        return Response(
+            content=archive_bytes,
+            media_type="application/vnd.auditum+zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{akousma_id}.auditum"',
+                "Cache-Control": "private, no-store",
+            },
+        )
+    finally:
+        store.close()
+
+
 def _lineage_payload(store, record: dict[str, Any]) -> dict[str, Any]:
     akousma_id = record["akousma_id"]
     parents = [store.get(pid) or {"akousma_id": pid} for pid in store.parents(akousma_id)]
@@ -230,6 +296,7 @@ class GenerationAkousmaRequest(JSONRequestModel):
     operation: str = Field(default="generate", min_length=1, max_length=200)
     params: dict[str, Any] = Field(default_factory=dict)
     parent_akousma_ids: list[str] = Field(default_factory=list, max_length=64)
+    source_genesis_ids: list[str] = Field(default_factory=list, max_length=64)
     relations: list[dict[str, Any]] = Field(default_factory=list, max_length=128)
     listening: dict[str, Any] = Field(default_factory=dict)
     tags: list[str] = Field(default_factory=list, max_length=128)
@@ -257,6 +324,7 @@ def write_generation_akousma(request: GenerationAkousmaRequest) -> dict[str, Any
                 operation=request.operation,
                 params=request.params,
                 parent_akousma_ids=request.parent_akousma_ids,
+                source_genesis_ids=request.source_genesis_ids or None,
                 relations=request.relations,
                 listening=request.listening,
                 tags=request.tags,

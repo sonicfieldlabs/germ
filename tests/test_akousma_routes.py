@@ -99,7 +99,8 @@ def test_import_as_prompt_derives_from_listening(client, seeded):
     assert handoff["contract"] == "oida-germ.prompt/v0.1"
     assert handoff["editable"] is True
     assert handoff["parent_akousma_ids"] == [seeded["akousma_id"]]
-    assert handoff["remember_to_akousmata"] is True
+    assert handoff["remember_to_akousmata"] is False
+    assert handoff["trusted"] is False
     assert handoff["source"]["originating_app"] == "oida"
     assert handoff["covenant"]["id"] == "river-covenant/2"
 

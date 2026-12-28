@@ -110,7 +110,8 @@ _WORKSPACE_BINDING = hashlib.sha256(
 
 @app.middleware("http")
 async def workspace_admission(request: Request, call_next):
-    if request.method.upper() not in {"GET", "HEAD", "OPTIONS"}:
+    if (request.method.upper() not in {"GET", "HEAD", "OPTIONS"}
+            or request.url.path.startswith("/akousma/auditum/")):
         try:
             supplied = workspace_binding_headers(request.headers)
         except ValueError:

@@ -160,6 +160,21 @@ canvas, where the text remains editable before cultivation.
 Returns the raw akousma record from the shared store (404 if unknown, 503 if the
 `akousma` package is not installed).
 
+## GET /akousma/auditum/{akousma_id}
+
+Requires a bearer token matching a configured `GERM_AUTH_TOKEN` even on loopback.
+Managed requests also need the current workspace binding. Only retained GERM
+generations with explicit export consent and current source permissions qualify.
+The default is `projection=redacted&include_audio=false`. An owner on loopback can
+request `projection=full&include_audio=true` for a local copy containing private
+disclosures and retained audio. Exported generation archives append a Core
+`derivation` layer (`new_subject: true`) carrying `prompt_sha256` and authorized
+`source_genesis_ids` / `conditioning_layer_ids`; public (`redacted` / `absent`)
+projections omit raw prompt text and ungranted source IDs while preserving the
+cryptographic prompt digest. External media references require a separate
+release workflow. Imported archive observations are untrusted and have no
+default permission to write back to Akousmata.
+
 ## GET /akousma/lineage/{akousma_id}
 
 Returns `{record, parents, children, ancestor_ids}` with parent/child records

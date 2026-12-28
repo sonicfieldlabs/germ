@@ -239,6 +239,11 @@ def test_the_rights_free_digest_is_computed_only_when_needed():
 def test_a_validation_that_owns_its_session_prefetches_every_influence(monkeypatch):
     from server import memory_policy as mp
 
+    from types import SimpleNamespace
+    def record(rid):
+        return {"akousma_id": rid}
+    monkeypatch.setattr(mp.AdmissionSession, "store",
+                        SimpleNamespace(get=record, effective_record=record))
     fetched = []
     monkeypatch.setattr(mp.AdmissionSession, "prefetch", lambda self, ids: fetched.append(list(ids)))
     monkeypatch.setattr(mp.AdmissionSession, "admitted_digest", lambda self, rid: mp.Admitted({"akousma_id": rid}, "a" * 64))

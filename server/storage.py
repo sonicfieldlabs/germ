@@ -851,7 +851,12 @@ class StorageManager:
             return {**state, "status": "not_recorded", "reason": f"generation_status:{status}"}
 
         try:
-            from server.akousma_store import organism_lineage_extension, record_generation, open_store
+            from server.akousma_store import (
+                _extract_source_genesis_refs,
+                open_store,
+                organism_lineage_extension,
+                record_generation,
+            )
             from server.memory_policy import validate_context
             validate_context(request_data.get("generation_context") or {})
 
@@ -882,6 +887,18 @@ class StorageManager:
             simulation = (metadata.get("synthesis") or {}).get("simulated")
             if simulation:
                 extensions["germ.simulated"] = simulation
+            source_genesis_ids: list[str] = []
+            for candidate_source in (
+                source,
+                prompt_contract.get("source") if isinstance(prompt_contract, dict) else None,
+                (
+                    listening_context.get("prompt_handoff", {}).get("source")
+                    if isinstance(listening_context, dict)
+                    and isinstance(listening_context.get("prompt_handoff"), dict)
+                    else None
+                ),
+            ):
+                source_genesis_ids.extend(_extract_source_genesis_refs(candidate_source))
             record = record_generation(
                 designed=bool(simulation),
                 audio_path=output_audio_path,
@@ -894,6 +911,7 @@ class StorageManager:
                     else {}
                 ),
                 parent_akousma_ids=parents,
+                source_genesis_ids=sorted(set(source_genesis_ids)) or None,
                 relations=(
                     request_data.get("akousma_relations")
                     if isinstance(request_data.get("akousma_relations"), list)
@@ -1320,7 +1338,7 @@ class StorageManager:
                 "status": job.status, "created_at": job.created_at, "recorded_at": utc_now_iso(),
                 "provider": job.provider, "model": job.model, "mode": job.mode,
                 "request_sha256": request_hash,
-                "memory_conditioning": {"memory_influences": [{"record_id": item.get("record_id"), "sha256": item.get("sha256")} for item in (job.request.get("generation_context") or {}).get("memory_influences", [])]},
+                "memory_conditioning": {"memory_influences": [{key: item[key] for key in ("record_id", "sha256", "effective_sha256") if key in item} for item in (job.request.get("generation_context") or {}).get("memory_influences", [])]},
                 "audio_files": job.audio_files, "metadata_files": job.metadata_files,
                 "metrics": {k: v for k, v in job.metrics.items() if k not in {"receipt_ready", "lifecycle_receipt_error"}}, "error": str(job.error)[:2000] if job.error else None,
                 "scope": "Local runner lifecycle; artifact pointers do not certify audio or remote cancellation",
