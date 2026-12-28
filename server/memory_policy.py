@@ -266,12 +266,42 @@ def admitted_pure(store, identifier, pure, session):
     return (pure["full"], pure["bare"])
 
 
+def private_observation(value):
+    """Private markers can be nested in an Oída event, route or listening envelope."""
+    if isinstance(value, list):
+        return any(private_observation(item) for item in value)
+    if not isinstance(value, dict):
+        return False
+    if (
+        value.get("privacy_mode") == "incognito"
+        or value.get("ephemeral_delivery") is True
+        or value.get("privacy") in ("private", "restricted")
+        or value.get("incognito") is True
+    ):
+        return True
+    return any(
+        private_observation(item) for item in value.values() if isinstance(item, (dict, list))
+    )
+
+
+def check_retained_policy(record):
+    if not isinstance(record, dict):
+        raise HTTPException(423, "Memory unavailable")
+    covenant = retained_covenant(record)
+    if (
+        private_observation(record)
+        or blocks_untyped_prose(covenant)
+        or any(covenant.get(key) for key in ("withheld", "rules_applied", "commitments"))
+    ):
+        raise HTTPException(423, "Selected memory is withheld or forgotten")
+
+
 def admitted_record(store, record, session=None, with_digest=False):
     identifier = record["akousma_id"]
     own = None
     forgotten = getattr(store, "forgotten", lambda _: None)(identifier)
-    covenant = retained_covenant(record)
-    if forgotten or blocks_untyped_prose(covenant) or any(covenant.get(key) for key in ("withheld", "rules_applied", "commitments")):
+    check_retained_policy(record)
+    if forgotten:
         raise HTTPException(423, "Selected memory is withheld or forgotten")
     # In a managed workspace Oída owns the current (not only archived) policy.
     # Standalone GERM uses the canonical store and cumulative covenant above.
@@ -321,3 +351,16 @@ def validate_context(context, session=None):
             raise HTTPException(422, "Invalid memory conditioning dependency")
         if not matches_admitted(session.admitted_digest(item["record_id"]), item.get("sha256")):
             raise HTTPException(423, "Memory changed or was forgotten before generation admission")
+        store = getattr(session, "store", None)
+        if hasattr(store, "effective_record"):
+            current = store.effective_record(item["record_id"])
+            check_retained_policy(current)
+            effective = item.get("effective_sha256")
+            if effective is None:
+                # Pre-overlay receipts may only authorize the same unmodified record.
+                if current != store.get(item["record_id"]):
+                    raise HTTPException(423, "Missing effective memory digest")
+            elif digest(current) != effective:
+                raise HTTPException(423, "Effective memory changed before generation admission")
+        elif "effective_sha256" in item and item["effective_sha256"] != item["sha256"]:
+            raise HTTPException(423, "Effective memory cannot be verified")

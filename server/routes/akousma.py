@@ -18,12 +18,15 @@ JSON surface for the dashboard and agents:
 
 from __future__ import annotations
 
+import hmac
 import html
+import re
 import json
 import os
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, UploadFile
+import auditum
+from fastapi import APIRouter, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import Field
 
@@ -105,6 +108,8 @@ async def import_akousma(akousma: str, mode: str = "sound", format: str = "html"
         if format == "json":
             return JSONResponse(payload)
         return HTMLResponse(_page_lineage(record, payload))
+    except ValueError as exc:
+        raise HTTPException(422, "Record cannot be used for this import") from exc
     finally:
         store.close()
 
@@ -194,29 +199,59 @@ def get_akousma_record(akousma_id: str) -> dict[str, Any]:
 
 @router.get("/akousma/auditum/{akousma_id}")
 def get_akousma_auditum(
+    request: Request,
     akousma_id: str,
-    projection: str = "full",
-    include_audio: bool = True,
+    projection: str = "redacted",
+    include_audio: bool = False,
 ) -> Response:
-    if projection not in ("full", "thin", "redacted", "absent"):
-        raise HTTPException(status_code=400, detail=f"invalid projection: {projection}")
+    token = os.getenv("GERM_AUTH_TOKEN", "")
+    if not token.strip() or not hmac.compare_digest(
+        request.headers.get("authorization", "").encode(), ("Bearer " + token).encode()
+    ):
+        raise HTTPException(401, "Owner authorization required")
+    if request.headers.get("sec-fetch-site") not in {
+        None,
+        "none",
+        "same-origin",
+    } or request.headers.get("origin") not in {None, str(request.base_url).rstrip("/")}:
+        raise HTTPException(403, "Owner origin required")
+    if projection == "full" and (
+        not request.client or request.client.host not in {"::1", "127.0.0.1"}
+    ):
+        raise HTTPException(403, "Full archives are local only")
+    if (
+        projection not in ("full", "thin", "redacted", "absent")
+        or not re.fullmatch(r"[A-Za-z0-9_:-]{1,100}", akousma_id)
+        or any(
+            key not in {"projection", "include_audio"}
+            or len(request.query_params.getlist(key)) != 1
+            for key in request.query_params
+        )
+    ):
+        raise HTTPException(400, "Invalid export parameters")
     store = _store()
     try:
-        _get_record(store, akousma_id)
         try:
             archive_bytes = export_generation_auditum(
                 akousma_id,
                 include_audio=include_audio,
                 target_projection=projection,
                 store=store,
+                owner_authorized=True,
             )
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        assert isinstance(archive_bytes, bytes)
+        except PermissionError as exc:
+            raise HTTPException(403, "Archive export is not authorized") from exc
+        except KeyError as exc:
+            raise HTTPException(404, "Generation not found") from exc
+        except (auditum.AuditumError, ValueError) as exc:
+            raise HTTPException(422, "Archive refused by policy or validation") from exc
         return Response(
             content=archive_bytes,
             media_type="application/vnd.auditum+zip",
-            headers={"Content-Disposition": f'attachment; filename="{akousma_id}.auditum"'},
+            headers={
+                "Content-Disposition": f'attachment; filename="{akousma_id}.auditum"',
+                "Cache-Control": "private, no-store",
+            },
         )
     finally:
         store.close()

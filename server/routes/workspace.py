@@ -80,9 +80,12 @@ def memory_context(record_ids=None, prompt_budget=9400):
             )
         fragments, influences, excluded = [], [], []
         for record in records:
-            from server.memory_policy import admitted_record
+            from server.memory_policy import admitted_record, check_retained_policy
             try:
                 admitted_record(store, record)
+                prompt_record = (store.effective_record(record["akousma_id"])
+                                 if hasattr(store, "effective_record") else record)
+                check_retained_policy(prompt_record)
             except HTTPException as exc:
                 if record_ids or exc.status_code != 423:
                     raise
@@ -93,11 +96,6 @@ def memory_context(record_ids=None, prompt_budget=9400):
                     }
                 )
                 continue
-            prompt_record = (
-                store.effective_record(record["akousma_id"]) or record
-                if hasattr(store, "effective_record") and record.get("akousma_id")
-                else record
-            )
             contract = derive_prompt_contract(prompt_record)
             text = contract["prompt"].strip()
             if not text:
@@ -110,6 +108,7 @@ def memory_context(record_ids=None, prompt_budget=9400):
                 {
                     "record_id": record["akousma_id"],
                     "sha256": digest(record),
+                    "effective_sha256": digest(prompt_record),
                     "handoff_contract": contract["contract"],
                 }
             )

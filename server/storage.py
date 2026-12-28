@@ -1320,7 +1320,7 @@ class StorageManager:
                 "status": job.status, "created_at": job.created_at, "recorded_at": utc_now_iso(),
                 "provider": job.provider, "model": job.model, "mode": job.mode,
                 "request_sha256": request_hash,
-                "memory_conditioning": {"memory_influences": [{"record_id": item.get("record_id"), "sha256": item.get("sha256")} for item in (job.request.get("generation_context") or {}).get("memory_influences", [])]},
+                "memory_conditioning": {"memory_influences": [{key: item[key] for key in ("record_id", "sha256", "effective_sha256") if key in item} for item in (job.request.get("generation_context") or {}).get("memory_influences", [])]},
                 "audio_files": job.audio_files, "metadata_files": job.metadata_files,
                 "metrics": {k: v for k, v in job.metrics.items() if k not in {"receipt_ready", "lifecycle_receipt_error"}}, "error": str(job.error)[:2000] if job.error else None,
                 "scope": "Local runner lifecycle; artifact pointers do not certify audio or remote cancellation",

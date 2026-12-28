@@ -13,7 +13,6 @@ still boots without it; the routes degrade to 503.
 
 from __future__ import annotations
 
-from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 import tempfile
@@ -72,7 +71,6 @@ _PROMPT_KEYS = (
     "detailed_summary",
     "caption",
     "description",
-    "notes",
     "text",
 )
 _NESTED_PROMPT_KEYS = (
@@ -90,7 +88,6 @@ _PREFERRED_NAMESPACES = (
     "oida.listen",
     "oida.moss",
     "oida.signal",
-    "human.note",
 )
 
 GERM_CONTRACT = "germ/v0.1"
@@ -157,8 +154,14 @@ def derive_prompt_contract(record: dict[str, Any], *, store=None) -> dict[str, A
         if isinstance(effective, dict):
             record = effective
 
+    from server.memory_policy import private_observation
+
+    if private_observation(record):
+        raise ValueError("Private observations cannot condition a prompt")
     evidence: list[dict[str, Any]] = []
     listening = record.get("listening") if isinstance(record.get("listening"), dict) else {}
+    listening = {key: value for key, value in listening.items()
+                 if not any(marker in str(key).casefold() for marker in ("private", "disclosure", "transcript"))}
     record_summary = record.get("summary")
 
     # A producer may use versioned/dynamic AKOÚŌ namespace names. Prefer an
@@ -199,12 +202,6 @@ def derive_prompt_contract(record: dict[str, Any], *, store=None) -> dict[str, A
         and record_summary.strip()
     ):
         evidence.append({"namespace": "record.summary", "text": record_summary.strip()})
-    if not evidence:
-        for namespace, value in listening.items():
-            text = _prompt_text(value)
-            if text:
-                evidence.append({"namespace": str(namespace), "text": text})
-                break
 
     if not evidence and record.get("record_kind") == "observation_account":
         # A retained non-audio observation can condition a new composition. Keep
@@ -285,15 +282,17 @@ def derive_prompt_contract(record: dict[str, Any], *, store=None) -> dict[str, A
         "base_prompt": prompt,
         "prompt": prompt,
         "negative_prompt": "",
-        "evidence": unique_evidence[:8],
+        "trusted": False,
+        "evidence": [{**item, "trusted": False} for item in unique_evidence[:8]],
         "generation_context": {
             "bridge": "oida-hears-germ-cultivates",
+            "trust_boundary": "untrusted_observations",
             "source_operation": lineage.get("operation"),
             "source_model": lineage.get("model"),
             "listening_namespaces": [item["namespace"] for item in unique_evidence[:8]],
         },
         "parent_akousma_ids": [source_id] if source_id else [],
-        "remember_to_akousmata": True,
+        "remember_to_akousmata": False,
         "covenant": safe_covenant,
     }
 
@@ -303,67 +302,128 @@ def derive_prompt(record: dict[str, Any], *, store=None) -> str:
     return str(derive_prompt_contract(record, store=store)["prompt"])
 
 
-def _apply_exported_overlays(
-    record: dict[str, Any],
-    layers: list[dict[str, Any]],
-    profile_id: str,
-) -> dict[str, Any]:
-    """Fold exported annotation overlay layers onto a reconstructed SFL akousma copy."""
-    effective = deepcopy(record)
-    for layer in layers:
-        if layer.get("kind") != "annotation":
-            continue
-        ext = layer.get("ext")
-        if not isinstance(ext, dict):
-            continue
-        ov = ext.get(profile_id)
-        if not isinstance(ov, dict):
-            continue
-        ov_kind = ov.get("overlay_kind")
-        payload = ov.get("payload") if isinstance(ov.get("payload"), dict) else {}
-        if ov_kind == "summary_rename":
-            if isinstance(payload.get("summary"), str):
-                effective["summary"] = payload["summary"]
-            if isinstance(payload.get("tags"), list):
-                tags = list(effective.get("tags") or [])
-                for tag in payload["tags"]:
-                    if tag not in tags:
-                        tags.append(tag)
-                effective["tags"] = tags
-        elif ov_kind == "evaluation":
-            exts = effective.setdefault("extensions", {})
-            if isinstance(payload.get("namespace"), str) and "value" in payload:
-                exts[payload["namespace"]] = deepcopy(payload["value"])
-        elif ov_kind == "relation":
-            lineage = effective.setdefault("lineage", {"parent_akousma_ids": []})
-            rels = list(lineage.get("relations") or [])
-            rel_item = payload.get("relation") if isinstance(payload.get("relation"), dict) else None
-            if rel_item is not None and rel_item not in rels:
-                rels.append(deepcopy(rel_item))
-            lineage["relations"] = rels
-    return effective
+MAX_PROMPT_ARCHIVE_BYTES = 64 * 1024 * 1024
 
 
-def _load_verified_auditum_layers(source: str | Path | bytes) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Load manifest and chronologically ordered layers from a verified .auditum or .auditum.d/."""
-    import json
+def _prompt_snapshot(source, verify_signatures):
+    """Verify one bounded snapshot. Never open disclosures to derive a prompt."""
     import auditum
+    from akousma.auditum_bridge import read_archive_bytes
 
-    def _read_path(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        container = auditum.load_container(path)
-        layers: list[dict[str, Any]] = []
-        for rel_path, raw in sorted(container.payloads.items()):
-            if rel_path.startswith("layers/sha256/") and rel_path.endswith(".json"):
-                layers.append(json.loads(raw.decode("utf-8")))
-        layers.sort(key=lambda item: (str(item.get("created_at") or ""), str(item.get("kind") or "")))
-        return container.manifest, layers
-
-    if isinstance(source, bytes):
+    limits = auditum.ContainerLimits(
+        max_media_bytes=MAX_PROMPT_ARCHIVE_BYTES, max_metadata_bytes=MAX_PROMPT_ARCHIVE_BYTES
+    )
+    path = None if isinstance(source, bytes) else Path(source)
+    digest = None
+    if path is not None and path.is_symlink():
+        raise ValueError("Auditum input must not be a symlink")
+    if path is not None and path.is_dir():
+        size = 0
+        for index, member in enumerate(path.rglob("*")):
+            if member.is_symlink() or index > limits.max_entries * 2:
+                raise ValueError("Unsupported Auditum directory")
+            if member.is_file():
+                size += member.stat().st_size
+                if size > MAX_PROMPT_ARCHIVE_BYTES:
+                    raise ValueError("Auditum input exceeds the prompt archive budget")
+        container = auditum.load_container(path, limits=limits)
+    else:
+        if path is not None and not path.is_file():
+            raise ValueError("Expected a regular Auditum archive")
+        size = path.stat().st_size if path is not None else len(source)
+        if size > MAX_PROMPT_ARCHIVE_BYTES:
+            raise ValueError("Auditum input exceeds the prompt archive budget")
+        raw, digest = read_archive_bytes(source)
+        if len(raw) > MAX_PROMPT_ARCHIVE_BYTES:
+            raise ValueError("Auditum input exceeds the prompt archive budget")
         with tempfile.TemporaryDirectory(prefix="germ-auditum-read-") as tmp_dir:
-            tmp_file = Path(tmp_dir) / "input.auditum"
-            tmp_file.write_bytes(source)
-            return _read_path(tmp_file)
-    return _read_path(Path(source))
+            snapshot = Path(tmp_dir) / "input.auditum"
+            snapshot.write_bytes(raw)
+            container = auditum.load_container(snapshot, limits=limits)
+    if sum(size for size, _ in container.entry_digests.values()) > MAX_PROMPT_ARCHIVE_BYTES:
+        raise ValueError("Auditum contents exceed the prompt archive budget")
+    report = auditum.verify_container(container, limits=limits, verify_signatures=verify_signatures)
+    report.raise_if_invalid()
+    if report.pruning != "intact":
+        raise ValueError("Incomplete policy history cannot authorize a prompt")
+    layers = {
+        "sha256:" + Path(name).stem: auditum.parse_json_strict(raw)
+        for name, raw in container.payloads.items()
+        if name.startswith("layers/sha256/") and name.endswith(".json")
+    }
+    return container.manifest, layers, digest
+
+
+def _public_prompt_record(profile, layers, profile_id):
+    """Allow only public summary/tag edits. No private restoration or arbitrary listening fields."""
+    from akousma import fold_overlays
+    from akousma.auditum_bridge import validate_auditum_akousma_profile
+    from akousma.retained_policy import retained_covenant
+
+    from server.memory_policy import private_observation
+
+    if validate_auditum_akousma_profile(profile):
+        raise ValueError("Invalid Akousma prompt profile")
+    covenant = retained_covenant(profile)
+    if any(
+        covenant.get(k) for k in ("rules_applied", "commitments", "withheld")
+    ) or private_observation(profile):
+        raise ValueError("Restricted evidence cannot condition a prompt")
+    base = {
+        key: profile[key]
+        for key in ("akousma_id", "schema_version", "summary", "tags")
+        if key in profile
+    }
+    base["provenance"] = {
+        key: profile["provenance"][key]
+        for key in ("originating_app", "source_type", "origin")
+        if key in profile.get("provenance", {})
+    }
+    if covenant.get("id"):
+        base["covenant"] = {"id": covenant["id"]}
+    overlays = []
+    for layer in layers:
+        ext = (layer.get("ext") or {}).get(profile_id)
+        if layer["kind"] != "annotation" or not isinstance(ext, dict) or "overlay_id" not in ext:
+            continue
+        if (
+            ext.get("target_akousma_id") != base["akousma_id"]
+            or ext.get("target_record_sha256") != profile["legacy_source_sha256"]
+        ):
+            raise ValueError("Overlay does not identify this record")
+        raw = ext.get("payload") or {}
+        if private_observation(raw):
+            raise ValueError("Private curation cannot condition a prompt")
+        payload = {key: raw[key] for key in ("summary", "tags") if key in raw}
+        curation = raw.get("akousmata_curation")
+        if isinstance(curation, dict):
+            payload["akousmata_curation"] = {
+                key: curation[key]
+                for key in ("summary_set", "summary_cleared", "tags_set")
+                if key in curation
+            }
+        # Preserve all causal edges, even when an overlay supplies no permitted text.
+        overlays.append(
+            {
+                "kind": "summary_rename"
+                if ext["overlay_kind"] == "summary_rename"
+                else "annotation",
+                "overlay_id": ext["overlay_id"],
+                "parent_overlay_ids": ext.get("parent_overlay_ids", []),
+                "created_at": ext.get("original_created_at") or layer["created_at"],
+                "payload": payload
+                if "akousmata_curation" in payload or ext["overlay_kind"] == "summary_rename"
+                else {},
+            }
+        )
+    record = fold_overlays(base, overlays)
+    if not isinstance(record.get("summary", ""), str):
+        raise ValueError("Invalid public summary")
+    if not isinstance(record.get("tags", []), list) or not all(
+        isinstance(tag, str) for tag in record.get("tags", [])
+    ):
+        raise ValueError("Invalid public tags")
+    return record
 
 
 def derive_prompt_contract_from_auditum(
@@ -371,29 +431,47 @@ def derive_prompt_contract_from_auditum(
     *,
     verify_signatures: bool = False,
 ) -> dict[str, Any]:
-    """Derive a provenance-preserving GERM prompt handoff from any verified ``.auditum`` archive.
+    """Read public observations as attributed, untrusted data with no retention authority."""
+    import auditum
 
-    Supports both Sonic Field Labs ``org.sonicfieldlabs.akousma/1`` archives and
-    plain external Tier 0 Core ``.auditum`` files (zero SFL fields).
-    """
-    _akousma()
-    from akousma.auditum_bridge import (
-        AUDITUM_AKOUSMA_PROFILE_ID,
-        auditum_summary_for_index,
-        auditum_to_akousma,
-    )
+    try:
+        manifest, layers, digest = _prompt_snapshot(source, verify_signatures)
+        contract = _prompt_from_layers(manifest, layers)
+    except (auditum.AuditumError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+        raise ValueError("Invalid Auditum prompt evidence") from exc
+    contract["source"]["archive_sha256"] = digest
+    contract["trusted"] = False
+    contract["remember_to_akousmata"] = False
+    contract["generation_context"]["trust_boundary"] = "untrusted_observations"
+    for item in contract["evidence"]:
+        item["trusted"] = False
+    return contract
 
-    summary = auditum_summary_for_index(source, verify_signatures=verify_signatures)
-    manifest, layers = _load_verified_auditum_layers(source)
 
-    if summary.get("is_sfl_akousma"):
-        record = auditum_to_akousma(source, verify_signatures=verify_signatures)
-        record = _apply_exported_overlays(record, layers, AUDITUM_AKOUSMA_PROFILE_ID)
-        contract = derive_prompt_contract(record)
-        contract["source"]["auditum_genesis_id"] = summary["genesis_id"]
-        contract["source"]["auditum_head_ids"] = list(summary["head_ids"])
-        contract["source"]["auditum_profiles"] = list(summary["profiles"])
-        contract["source"]["auditum_projection"] = summary["projection"]
+def _prompt_from_layers(manifest, by_id):
+    from akousma.auditum_bridge import AUDITUM_AKOUSMA_PROFILE_ID as profile_id
+
+    genesis = by_id[manifest["genesis_id"]]
+    layers = sorted(by_id.values(), key=lambda layer: layer["created_at"])
+    for layer in layers:
+        if layer["kind"] == "governance" and (
+            layer.get("subtype") == "policy_ref"
+            and (layer.get("rules_applied") or layer.get("withheld"))
+            or layer.get("subtype") == "refusal"
+            and not layer.get("absence_kind") == "unavailable"
+        ):
+            raise ValueError("Restricted evidence requires an owner decision")
+    if profile_id in manifest["profiles"] or profile_id in genesis.get("ext", {}):
+        profile = genesis["ext"][profile_id]
+        contract = derive_prompt_contract(_public_prompt_record(profile, layers, profile_id))
+        contract["source"].update(
+            {
+                "auditum_genesis_id": manifest["genesis_id"],
+                "auditum_head_ids": manifest["head_ids"],
+                "auditum_profiles": manifest["profiles"],
+                "auditum_projection": manifest["projection"],
+            }
+        )
         return contract
 
     # Plain external Tier 0 Core .auditum (no SFL akousma profile)
@@ -418,7 +496,9 @@ def derive_prompt_contract_from_auditum(
                 labels = [
                     str(ev.get("label")).strip()
                     for ev in (tier.get("events") or [])
-                    if isinstance(ev, dict) and isinstance(ev.get("label"), str) and ev["label"].strip()
+                    if isinstance(ev, dict)
+                    and isinstance(ev.get("label"), str)
+                    and ev["label"].strip()
                 ]
                 if labels:
                     observation_evidence.append(
@@ -427,18 +507,26 @@ def derive_prompt_contract_from_auditum(
         elif kind == "annotation":
             title = layer.get("title")
             if isinstance(title, str) and title.strip():
-                annotation_evidence.append({"namespace": "auditum.annotation.title", "text": title.strip()})
+                annotation_evidence.append(
+                    {"namespace": "auditum.annotation.title", "text": title.strip()}
+                )
             for tag in layer.get("tags") or []:
+                if len(tags) >= 8:
+                    break
                 if isinstance(tag, str) and tag.strip() and tag.strip() not in tags:
                     tags.append(tag.strip())
         elif kind == "encounter":
             subject = layer.get("subject")
             if isinstance(subject, str) and subject.strip():
-                encounter_evidence.append({"namespace": "auditum.encounter.subject", "text": subject.strip()})
+                encounter_evidence.append(
+                    {"namespace": "auditum.encounter.subject", "text": subject.strip()}
+                )
             env = layer.get("environment") if isinstance(layer.get("environment"), dict) else {}
             setting = env.get("setting")
             if isinstance(setting, str) and setting.strip():
-                encounter_evidence.append({"namespace": "auditum.encounter.environment", "text": setting.strip()})
+                encounter_evidence.append(
+                    {"namespace": "auditum.encounter.environment", "text": setting.strip()}
+                )
         elif kind == "governance":
             subtype = layer.get("subtype")
             if subtype == "policy_ref" and not safe_covenant:
@@ -488,11 +576,11 @@ def derive_prompt_contract_from_auditum(
         "editable": True,
         "source": {
             "kind": "auditum",
-            "genesis_id": summary["genesis_id"],
-            "head_ids": list(summary["head_ids"]),
-            "profiles": list(summary["profiles"]),
-            "projection": summary["projection"],
-            "logical_ids": list(summary["logical_ids"]),
+            "genesis_id": manifest["genesis_id"],
+            "head_ids": list(manifest["head_ids"]),
+            "profiles": list(manifest["profiles"]),
+            "projection": manifest["projection"],
+            "logical_ids": list(manifest.get("logical_ids", [])),
         },
         "base_prompt": prompt,
         "prompt": prompt,
@@ -503,40 +591,88 @@ def derive_prompt_contract_from_auditum(
             "source_format": manifest.get("format", "auditum/1"),
             "listening_namespaces": [item["namespace"] for item in unique_evidence[:8]],
             "media_statuses": media_statuses,
-            "has_absences": bool(summary.get("has_absences")),
+            "has_absences": any(
+                v in {"absent", "withheld", "ephemeral_local"} for v in media_statuses
+            ),
         },
         "parent_akousma_ids": [],
-        "remember_to_akousmata": True,
+        "remember_to_akousmata": False,
         "covenant": safe_covenant,
     }
+
+
+def _check_derivative(store, record, effective):
+    if record.get("schema_version") != "1.8.0" and not any(
+        "oida.spectral" in rec.get("extensions", {}) for rec in (record, effective)
+    ):
+        return
+    try:
+        from akousmata_app.derivatives import authorized_bundle
+
+        if record.get("extensions", {}).get("oida.spectral") != effective.get("extensions", {}).get(
+            "oida.spectral"
+        ):
+            raise ValueError("Spectral binding changed")
+        authorized_bundle(store, record["akousma_id"])
+    except (ImportError, ValueError, KeyError) as exc:
+        raise PermissionError("Current derivative grant required") from exc
 
 
 def export_generation_auditum(
     akousma_id: str,
     output_path: str | Path | None = None,
     *,
-    include_audio: bool = True,
-    target_projection: str = "full",
+    include_audio: bool = False,
+    target_projection: str = "redacted",
+    owner_authorized: bool = False,
     store=None,
-    **kwargs: Any,
 ) -> Path | bytes:
-    """Export a GERM generation akousma (preserving ``extensions["germ.lineage"]``,
-    parent lineage IDs, overlays, and authorized audio) as a verified ``.auditum`` archive."""
+    """Export an owner-approved GERM generation. Raw snapshots stay owner-local."""
+    from akousma import fold_overlays
+    from akousma.auditum_bridge import akousma_to_auditum
+    from server.memory_policy import admitted_record, check_retained_policy
+
+    if owner_authorized is not True:
+        raise PermissionError("Explicit owner authorization required")
+    if target_projection == "thin" or (include_audio and target_projection != "full"):
+        raise PermissionError("External media require a separate release")
     owns_store = store is None
     store = store or open_store()
     try:
-        if not hasattr(store, "export_record_as_auditum"):
-            raise AkousmaUnavailable(
-                "py-akousma >= 0.12 (with export_record_as_auditum) is required for Auditum export"
-            )
-        if store.get(akousma_id) is None:
-            raise KeyError(f"akousma not found: {akousma_id}")
-        return store.export_record_as_auditum(
-            akousma_id,
+        record = store.get(akousma_id)
+        if record is None:
+            raise KeyError(akousma_id)
+        provenance = record.get("provenance") or {}
+        if (
+            record.get("akousma_id") != akousma_id
+            or provenance.get("originating_app") != "germ"
+            or provenance.get("origin") != "generated"
+            or provenance.get("source_type") not in {"designed", "generated"}
+            or provenance.get("consent_status") not in {"owned", "licensed", "public_domain"}
+            or record.get("record_kind") == "representation_record"
+        ):
+            raise PermissionError("Generation is not authorized for export")
+        admitted_record(store, record)
+        overlays = store.list_overlays(akousma_id)
+        effective = fold_overlays(record, overlays)
+        check_retained_policy(effective)
+        _check_derivative(store, record, effective)
+        for parent_id in (record.get("lineage") or {}).get("parent_akousma_ids", []):
+            parent = store.get(parent_id)
+            if parent is None:
+                raise PermissionError("Missing source authorization")
+            admitted_record(store, parent)
+            parent_effective = store.effective_record(parent_id)
+            check_retained_policy(parent_effective)
+            _check_derivative(store, parent, parent_effective)
+        return akousma_to_auditum(
+            record,
+            store=store,
+            overlays=overlays,
             output_path=output_path,
             include_audio=include_audio,
             target_projection=target_projection,
-            **kwargs,
+            local_only=target_projection == "full",
         )
     finally:
         if owns_store:
