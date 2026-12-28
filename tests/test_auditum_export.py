@@ -254,3 +254,57 @@ def test_derive_prompt_contract_from_auditum_supports_sfl_and_tier0_external(iso
     # 3. Fail-closed on invalid/tampered bytes
     with pytest.raises(ValueError):
         derive_prompt_contract_from_auditum(b"not-a-valid-auditum-archive")
+
+
+def test_redacted_export_strips_patched_gps_curation_overlay(isolated_store, tmp_path):
+    wav_path = tmp_path / "gen.wav"
+    wav_path.write_bytes(_wav_bytes())
+    child = record_generation(
+        audio_path=wav_path,
+        prompt="mist over valley floor",
+        model="stable-audio-3",
+        operation="generate",
+        retain_audio=False,
+        store=isolated_store,
+    )
+    cid = child["akousma_id"]
+    sha_before = isolated_store.record_sha256(cid)
+
+    isolated_store.append_overlay(
+        cid,
+        kind="annotation",
+        payload={
+            "location_set": {
+                "lat": 6.2442,
+                "lon": -75.5812,
+                "label": "PATCHED-GPS-SENTINEL",
+            }
+        },
+        actor="curator",
+    )
+
+    out_path = tmp_path / f"{cid}-redacted.auditum"
+    export_generation_auditum(
+        cid,
+        output_path=out_path,
+        include_audio=False,
+        target_projection="redacted",
+        store=isolated_store,
+    )
+    report = auditum.verify(out_path, verify_signatures=False)
+    assert report.ok, f"auditum.verify failed: {report}"
+    assert report.manifest["projection"] == "redacted"
+
+    # Zero GPS leaks across raw archive bytes and every unpacked entry
+    raw_bytes = out_path.read_bytes()
+    for sentinel in (b"PATCHED-GPS-SENTINEL", b"6.2442", b"-75.5812"):
+        assert sentinel not in raw_bytes
+    unpacked = tmp_path / "redacted.auditum.d"
+    auditum.unpack(out_path, unpacked)
+    for file_path in unpacked.rglob("*"):
+        if file_path.is_file():
+            content = file_path.read_bytes()
+            for sentinel in (b"PATCHED-GPS-SENTINEL", b"6.2442", b"-75.5812"):
+                assert sentinel not in content
+
+    assert isolated_store.record_sha256(cid) == sha_before
