@@ -502,7 +502,7 @@ def _prompt_from_layers(manifest, by_id):
                     str(ev.get("label")).strip()
                     for ev in (tier.get("events") or [])
                     if isinstance(ev, dict)
-                    and ev.get("value_status") != "withheld"
+                    and ev.get("value_status") in (None, "known")
                     and isinstance(ev.get("label"), str)
                     and ev["label"].strip()
                 ]
@@ -632,10 +632,53 @@ _SENSITIVE_PARAM_MARKERS = (
     "secret",
     "token",
     "password",
+    "passwd",
     "transcript",
     "path",
     "uri",
     "url",
+    "apikey",
+    "api_key",
+    "credential",
+    "auth",
+    "bearer",
+    "cookie",
+)
+_CREDENTIAL_RE = re.compile(
+    r"(?i:\bbearer\s+[A-Za-z0-9._~+/=-]{8,})"
+    r"|(?i:\bbasic\s+[A-Za-z0-9+/=]{12,})"
+    r"|(?i:\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|private[_-]?key)\s*[:=]\s*\S+)"
+    r"|\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16})\b"
+)
+_PUBLIC_GERM_LINEAGE_STR_KEYS = frozenset(
+    {"organism_id", "operation", "model", "provider", "germinator_mode"}
+)
+_PUBLIC_GERM_LINEAGE_INT_KEYS = frozenset({"seed", "generation_index"})
+_PUBLIC_GERM_LINEAGE_BOOL_KEYS = frozenset({"has_latents"})
+_PUBLIC_PROVENANCE_CANONICAL_KEYS = frozenset(
+    {"originating_app", "origin", "source_type", "consent_status", "created_at"}
+)
+_KNOWN_AKOUSMA_TOP_KEYS = frozenset(
+    {
+        "akousma_id",
+        "schema_version",
+        "created_at",
+        "session_id",
+        "record_kind",
+        "subject",
+        "summary",
+        "audio",
+        "provenance",
+        "capture",
+        "covenant",
+        "listening",
+        "auditum",
+        "lineage",
+        "tags",
+        "annotations",
+        "extensions",
+        "location",
+    }
 )
 
 
@@ -720,175 +763,6 @@ def _declared_source_genesis_ids(record: dict[str, Any]) -> list[str]:
     return sorted(found)
 
 
-def _safe_scalar_param(key: str, value: Any) -> bool:
-    from auditum.manifest import unsafe_text
-
-    low = str(key).casefold()
-    if any(marker in low for marker in _SENSITIVE_PARAM_MARKERS):
-        return False
-    if isinstance(value, bool):
-        return True
-    if isinstance(value, (int, float)):
-        return math.isfinite(value)
-    if isinstance(value, str):
-        return 0 < len(value) <= 256 and not unsafe_text(value)
-    return False
-
-
-def _safe_derivation_parameters(record: dict[str, Any]) -> dict[str, Any]:
-    params: dict[str, Any] = {}
-    extensions = record.get("extensions") if isinstance(record.get("extensions"), dict) else {}
-    germ_lineage = (
-        extensions.get("germ.lineage") if isinstance(extensions.get("germ.lineage"), dict) else {}
-    )
-    lineage = record.get("lineage") if isinstance(record.get("lineage"), dict) else {}
-    for key in ("model", "provider", "seed", "generation_index", "germinator_mode", "has_latents"):
-        val = germ_lineage.get(key)
-        if val is not None and _safe_scalar_param(key, val):
-            params[key] = val
-    if "model" not in params and _safe_scalar_param("model", lineage.get("model")):
-        params["model"] = lineage["model"]
-    for block in (germ_lineage.get("operation_params"), lineage.get("params")):
-        if not isinstance(block, dict):
-            continue
-        for key, val in sorted(block.items()):
-            if key not in params and _safe_scalar_param(key, val):
-                params[key] = val
-    return params
-
-
-def _archive_has_restricted_governance(store, genesis_id: str) -> bool:
-    import auditum
-
-    if not hasattr(store, "read_auditum_bytes"):
-        return False
-    raw = store.read_auditum_bytes(genesis_id)
-    if raw is None:
-        return True
-    try:
-        _, layers, _ = _prompt_snapshot(raw, verify_signatures=False)
-    except (auditum.AuditumError, ValueError, KeyError, TypeError):
-        return True
-    for layer in layers.values():
-        if layer.get("kind") == "governance" and (
-            layer.get("subtype") == "policy_ref"
-            and (layer.get("rules_applied") or layer.get("withheld"))
-            or layer.get("subtype") == "refusal"
-            and layer.get("absence_kind") != "unavailable"
-        ):
-            return True
-    return False
-
-
-def _resolve_export_conditioning_sources(
-    store,
-    record: dict[str, Any],
-    *,
-    target_projection: str,
-) -> tuple[set[str], set[str], list[str], set[str]]:
-    from server.memory_policy import admitted_record, check_retained_policy
-
-    is_public = target_projection != "full"
-    granted_parent_ids: set[str] = set()
-    omitted_parent_ids: set[str] = set()
-    authorized_genesis_ids: set[str] = set()
-    omitted_genesis_ids: set[str] = set()
-
-    parent_ids = list((record.get("lineage") or {}).get("parent_akousma_ids") or [])
-    for parent_id in parent_ids:
-        parent = store.get(parent_id)
-        if parent is None:
-            raise PermissionError("Missing source authorization")
-        admitted_record(store, parent)
-        parent_effective = store.effective_record(parent_id)
-        check_retained_policy(parent_effective)
-        _check_derivative(store, parent, parent_effective)
-
-        parent_consent = (parent_effective.get("provenance") or {}).get("consent_status")
-        parent_granted = (not is_public) or (parent_consent in _EXPORTABLE_CONSENT)
-        if parent_granted:
-            granted_parent_ids.add(parent_id)
-        else:
-            omitted_parent_ids.add(parent_id)
-
-        if hasattr(store, "list_auditums"):
-            for item in store.list_auditums(akousma_id=parent_id):
-                gid = _valid_genesis_ref(item.get("genesis_id"))
-                if not gid:
-                    continue
-                if hasattr(store, "forgotten") and store.forgotten(gid):
-                    raise PermissionError("Conditioning source was forgotten")
-                if item.get("pruning") != "intact":
-                    continue
-                if parent_granted:
-                    if not is_public or not _archive_has_restricted_governance(store, gid):
-                        authorized_genesis_ids.add(gid)
-                else:
-                    omitted_genesis_ids.add(gid)
-
-    for gid in _declared_source_genesis_ids(record):
-        if gid in authorized_genesis_ids or gid in omitted_genesis_ids:
-            continue
-        if hasattr(store, "forgotten") and store.forgotten(gid):
-            raise PermissionError("Conditioning source was forgotten")
-        summary = store.get_auditum(gid) if hasattr(store, "get_auditum") else None
-        if summary is None:
-            if is_public:
-                omitted_genesis_ids.add(gid)
-            else:
-                authorized_genesis_ids.add(gid)
-            continue
-        if summary.get("pruning") != "intact":
-            raise PermissionError("Incomplete conditioning source policy history")
-        if _archive_has_restricted_governance(store, gid):
-            raise PermissionError("Conditioning source carries restricted governance")
-
-        linked_ids: set[str] = set()
-        if isinstance(summary.get("akousma_id"), str) and summary["akousma_id"]:
-            linked_ids.add(summary["akousma_id"])
-        for lid in summary.get("logical_ids") or []:
-            if isinstance(lid, str) and lid.startswith("urn:sfl:akousma:"):
-                linked_ids.add(lid.removeprefix("urn:sfl:akousma:"))
-
-        if linked_ids:
-            all_granted = True
-            for lid in sorted(linked_ids):
-                if hasattr(store, "forgotten") and store.forgotten(lid):
-                    raise PermissionError("Conditioning source was forgotten")
-                linked = store.get(lid)
-                if linked is None:
-                    if is_public:
-                        all_granted = False
-                    continue
-                admitted_record(store, linked)
-                linked_effective = store.effective_record(lid)
-                check_retained_policy(linked_effective)
-                _check_derivative(store, linked, linked_effective)
-                linked_consent = (linked_effective.get("provenance") or {}).get("consent_status")
-                if is_public and linked_consent not in _EXPORTABLE_CONSENT:
-                    all_granted = False
-            if all_granted:
-                authorized_genesis_ids.add(gid)
-            else:
-                omitted_genesis_ids.add(gid)
-        else:
-            if (
-                is_public
-                and summary.get("projection") == "full"
-                and int(summary.get("disclosures_count") or 0) > 0
-            ):
-                omitted_genesis_ids.add(gid)
-            else:
-                authorized_genesis_ids.add(gid)
-
-    return (
-        granted_parent_ids,
-        omitted_parent_ids,
-        sorted(authorized_genesis_ids),
-        omitted_genesis_ids,
-    )
-
-
 def _contains_forbidden(
     text: str,
     *,
@@ -911,6 +785,475 @@ def _contains_forbidden(
     return False
 
 
+def _is_safe_public_text(
+    value: Any,
+    *,
+    canonical_prompt: str | None = None,
+    omitted_ids: set[str] | None = None,
+    max_length: int = 8192,
+) -> bool:
+    from auditum.manifest import unsafe_text
+
+    if not isinstance(value, str) or not value.strip() or len(value) > max_length:
+        return False
+    if unsafe_text(value) or _CREDENTIAL_RE.search(value):
+        return False
+    if _contains_forbidden(
+        value,
+        canonical_prompt=canonical_prompt,
+        omitted_ids=omitted_ids or set(),
+    ):
+        return False
+    return True
+
+
+def _is_safe_public_key(
+    key: Any,
+    *,
+    canonical_prompt: str | None = None,
+    omitted_ids: set[str] | None = None,
+) -> bool:
+    if not isinstance(key, str) or not key.strip() or len(key) > 256:
+        return False
+    low = key.casefold()
+    if any(marker in low for marker in _SENSITIVE_PARAM_MARKERS):
+        return False
+    return _is_safe_public_text(
+        key,
+        canonical_prompt=canonical_prompt,
+        omitted_ids=omitted_ids,
+        max_length=256,
+    )
+
+
+def _safe_scalar_param(
+    key: str,
+    value: Any,
+    *,
+    canonical_prompt: str | None = None,
+    omitted_ids: set[str] | None = None,
+) -> bool:
+    if not _is_safe_public_key(
+        key, canonical_prompt=canonical_prompt, omitted_ids=omitted_ids
+    ):
+        return False
+    if isinstance(value, bool):
+        return True
+    if isinstance(value, (int, float)):
+        return math.isfinite(value)
+    if isinstance(value, str):
+        return _is_safe_public_text(
+            value,
+            canonical_prompt=canonical_prompt,
+            omitted_ids=omitted_ids,
+            max_length=256,
+        )
+    return False
+
+
+def _safe_derivation_parameters(
+    record: dict[str, Any],
+    *,
+    canonical_prompt: str | None = None,
+    omitted_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {}
+    extensions = record.get("extensions") if isinstance(record.get("extensions"), dict) else {}
+    germ_lineage = (
+        extensions.get("germ.lineage") if isinstance(extensions.get("germ.lineage"), dict) else {}
+    )
+    lineage = record.get("lineage") if isinstance(record.get("lineage"), dict) else {}
+    for key in ("model", "provider", "seed", "generation_index", "germinator_mode", "has_latents"):
+        val = germ_lineage.get(key)
+        if val is not None and _safe_scalar_param(
+            key, val, canonical_prompt=canonical_prompt, omitted_ids=omitted_ids
+        ):
+            params[key] = val
+    if "model" not in params and _safe_scalar_param(
+        "model",
+        lineage.get("model"),
+        canonical_prompt=canonical_prompt,
+        omitted_ids=omitted_ids,
+    ):
+        params["model"] = lineage["model"]
+    for block in (germ_lineage.get("operation_params"), lineage.get("params")):
+        if not isinstance(block, dict):
+            continue
+        for key, val in sorted(block.items()):
+            if key not in params and _safe_scalar_param(
+                key, val, canonical_prompt=canonical_prompt, omitted_ids=omitted_ids
+            ):
+                params[key] = val
+    return params
+
+
+def _inspect_indexed_archive(store, genesis_id: str) -> tuple[dict[str, Any], dict[str, dict[str, Any]]] | None:
+    import auditum
+
+    if not hasattr(store, "read_auditum_bytes"):
+        return None
+    raw = store.read_auditum_bytes(genesis_id)
+    if raw is None:
+        return None
+    try:
+        manifest, layers, _ = _prompt_snapshot(raw, verify_signatures=False)
+    except (auditum.AuditumError, ValueError, KeyError, TypeError):
+        return None
+    return manifest, layers
+
+
+def _layers_have_restricted_governance(layers: dict[str, dict[str, Any]]) -> bool:
+    for layer in layers.values():
+        if layer.get("kind") == "governance" and (
+            layer.get("subtype") == "policy_ref"
+            and (layer.get("rules_applied") or layer.get("withheld"))
+            or layer.get("subtype") == "refusal"
+            and layer.get("absence_kind") != "unavailable"
+        ):
+            return True
+    return False
+
+
+def _collect_archive_linked_akousma_ids(
+    store,
+    genesis_id: str,
+    summary: dict[str, Any] | None,
+    manifest: dict[str, Any] | None,
+    layers: dict[str, dict[str, Any]] | None,
+) -> set[str]:
+    from akousma.auditum_bridge import AUDITUM_AKOUSMA_PROFILE_ID
+
+    linked: set[str] = set()
+    if isinstance(summary, dict):
+        if isinstance(summary.get("akousma_id"), str) and summary["akousma_id"]:
+            linked.add(summary["akousma_id"])
+        for lid in summary.get("logical_ids") or []:
+            if isinstance(lid, str) and lid.startswith("urn:sfl:akousma:"):
+                linked.add(lid.removeprefix("urn:sfl:akousma:"))
+    if isinstance(manifest, dict):
+        for lid in manifest.get("logical_ids") or []:
+            if isinstance(lid, str) and lid.startswith("urn:sfl:akousma:"):
+                linked.add(lid.removeprefix("urn:sfl:akousma:"))
+    if isinstance(layers, dict):
+        for layer in layers.values():
+            ext = (layer.get("ext") or {}).get(AUDITUM_AKOUSMA_PROFILE_ID)
+            if not isinstance(ext, dict):
+                continue
+            for key in ("akousma_id", "target_akousma_id"):
+                val = ext.get(key)
+                if isinstance(val, str) and val:
+                    linked.add(val)
+    conn = getattr(store, "conn", None)
+    if conn is not None:
+        try:
+            for (aid,) in conn.execute(
+                "SELECT akousma_id FROM auditum_identities WHERE genesis_id=?",
+                (genesis_id,),
+            ).fetchall():
+                if isinstance(aid, str) and aid:
+                    linked.add(aid)
+            row = conn.execute(
+                "SELECT akousma_id, logical_ids_json FROM auditum_records WHERE genesis_id=?",
+                (genesis_id,),
+            ).fetchone()
+            if row is not None:
+                if isinstance(row[0], str) and row[0]:
+                    linked.add(row[0])
+                if isinstance(row[1], str) and row[1]:
+                    import json
+
+                    for lid in json.loads(row[1]):
+                        if isinstance(lid, str) and lid.startswith("urn:sfl:akousma:"):
+                            linked.add(lid.removeprefix("urn:sfl:akousma:"))
+        except Exception:
+            pass
+    return linked
+
+
+def _linked_archives_for_akousma(store, akousma_id: str) -> set[str]:
+    gids: set[str] = set()
+    if hasattr(store, "list_auditums"):
+        for item in store.list_auditums(akousma_id=akousma_id):
+            gid = _valid_genesis_ref(item.get("genesis_id"))
+            if gid:
+                gids.add(gid)
+    conn = getattr(store, "conn", None)
+    if conn is not None:
+        try:
+            rows = conn.execute(
+                """SELECT genesis_id FROM auditum_records
+                   WHERE akousma_id=?
+                      OR EXISTS (SELECT 1 FROM json_each(logical_ids_json) WHERE value=?)
+                      OR genesis_id IN (SELECT genesis_id FROM auditum_identities WHERE akousma_id=?)""",
+                (akousma_id, f"urn:sfl:akousma:{akousma_id}", akousma_id),
+            ).fetchall()
+            for (gid,) in rows:
+                ref = _valid_genesis_ref(gid)
+                if ref:
+                    gids.add(ref)
+        except Exception:
+            pass
+    return gids
+
+
+def _authorize_candidate_genesis_id(
+    store,
+    gid: str,
+    *,
+    is_public: bool,
+) -> str:
+    """Unified fail-closed authorization for one candidate source_genesis_id.
+
+    Returns ``"authorized"`` or ``"omit"``; raises ``PermissionError`` or
+    ``HTTPException(423)`` when the archive or ANY linked identity is forgotten,
+    incognito, restricted, covenant-blocked, pruned, or missing derivative grants.
+    """
+    from akousma.auditum_bridge import AUDITUM_AKOUSMA_PROFILE_ID
+    from akousma.retained_policy import blocks_untyped_prose, retained_covenant
+    from fastapi import HTTPException
+    from server.memory_policy import admitted_record, check_retained_policy, private_observation
+
+    if hasattr(store, "forgotten") and store.forgotten(gid):
+        raise PermissionError("Conditioning source was forgotten")
+
+    summary = store.get_auditum(gid) if hasattr(store, "get_auditum") else None
+    if summary is None:
+        # Check whether this genesis_id existed in the index but was hidden because a linked
+        # identity was forgotten.
+        hidden_links = _collect_archive_linked_akousma_ids(store, gid, None, None, None)
+        if hidden_links and hasattr(store, "forgotten"):
+            if any(store.forgotten(lid) for lid in hidden_links):
+                raise PermissionError("Conditioning source was forgotten")
+        return "omit" if is_public else "authorized"
+
+    if summary.get("pruning") != "intact":
+        raise PermissionError("Incomplete conditioning source policy history")
+
+    manifest: dict[str, Any] | None = None
+    layers: dict[str, dict[str, Any]] | None = None
+    if hasattr(store, "read_auditum_bytes"):
+        inspected = _inspect_indexed_archive(store, gid)
+        if inspected is None:
+            raise PermissionError("Conditioning source archive could not be verified")
+        manifest, layers = inspected
+        if _layers_have_restricted_governance(layers):
+            raise PermissionError("Conditioning source carries restricted governance")
+        for layer in layers.values():
+            if private_observation(layer):
+                raise HTTPException(423, "Conditioning source contains private observation")
+            ext = (layer.get("ext") or {}).get(AUDITUM_AKOUSMA_PROFILE_ID)
+            if isinstance(ext, dict):
+                cov = retained_covenant(ext)
+                if (
+                    private_observation(ext)
+                    or blocks_untyped_prose(cov)
+                    or any(cov.get(k) for k in ("withheld", "rules_applied", "commitments"))
+                ):
+                    raise HTTPException(423, "Conditioning source is restricted or private")
+
+    linked_ids = _collect_archive_linked_akousma_ids(store, gid, summary, manifest, layers)
+    if linked_ids:
+        all_publicly_granted = True
+        for lid in sorted(linked_ids):
+            if hasattr(store, "forgotten") and store.forgotten(lid):
+                raise PermissionError("Conditioning source was forgotten")
+            linked = store.get(lid)
+            if linked is None:
+                if is_public:
+                    all_publicly_granted = False
+                continue
+            admitted_record(store, linked)
+            linked_effective = store.effective_record(lid)
+            check_retained_policy(linked_effective)
+            _check_derivative(store, linked, linked_effective)
+            linked_consent = (linked_effective.get("provenance") or {}).get("consent_status")
+            if is_public and linked_consent not in _EXPORTABLE_CONSENT:
+                all_publicly_granted = False
+        return "authorized" if all_publicly_granted else "omit"
+
+    if (
+        is_public
+        and summary.get("projection") == "full"
+        and int(summary.get("disclosures_count") or 0) > 0
+    ):
+        return "omit"
+    return "authorized"
+
+
+def _resolve_export_conditioning_sources(
+    store,
+    record: dict[str, Any],
+    *,
+    target_projection: str,
+) -> tuple[set[str], set[str], list[str], set[str]]:
+    from server.memory_policy import admitted_record, check_retained_policy
+
+    is_public = target_projection != "full"
+    granted_parent_ids: set[str] = set()
+    omitted_parent_ids: set[str] = set()
+    candidate_genesis_ids: set[str] = set()
+
+    parent_ids = list((record.get("lineage") or {}).get("parent_akousma_ids") or [])
+    for parent_id in parent_ids:
+        parent = store.get(parent_id)
+        if parent is None:
+            raise PermissionError("Missing source authorization")
+        admitted_record(store, parent)
+        parent_effective = store.effective_record(parent_id)
+        check_retained_policy(parent_effective)
+        _check_derivative(store, parent, parent_effective)
+
+        parent_consent = (parent_effective.get("provenance") or {}).get("consent_status")
+        if (not is_public) or (parent_consent in _EXPORTABLE_CONSENT):
+            granted_parent_ids.add(parent_id)
+        else:
+            omitted_parent_ids.add(parent_id)
+
+        candidate_genesis_ids.update(_linked_archives_for_akousma(store, parent_id))
+
+    candidate_genesis_ids.update(_declared_source_genesis_ids(record))
+
+    authorized_genesis_ids: set[str] = set()
+    omitted_genesis_ids: set[str] = set()
+    for gid in sorted(candidate_genesis_ids):
+        verdict = _authorize_candidate_genesis_id(store, gid, is_public=is_public)
+        if verdict == "authorized":
+            authorized_genesis_ids.add(gid)
+        else:
+            omitted_genesis_ids.add(gid)
+
+    return (
+        granted_parent_ids,
+        omitted_parent_ids,
+        sorted(authorized_genesis_ids),
+        omitted_genesis_ids,
+    )
+
+
+def _relation_target_authorized_for_public(store, rel: dict[str, Any]) -> bool:
+    from fastapi import HTTPException
+    from server.memory_policy import admitted_record, check_retained_policy
+
+    if not isinstance(rel, dict):
+        return False
+    target_id = rel.get("target_akousma_id")
+    target_gid = rel.get("target_genesis_id")
+    if target_id is None and target_gid is None:
+        return False
+
+    if target_id is not None:
+        if not isinstance(target_id, str) or not target_id.strip():
+            return False
+        if hasattr(store, "forgotten") and store.forgotten(target_id):
+            return False
+        target_rec = store.get(target_id)
+        if target_rec is None or target_rec.get("record_kind") == "representation_record":
+            return False
+        try:
+            admitted_record(store, target_rec)
+            target_eff = store.effective_record(target_id)
+            check_retained_policy(target_eff)
+            _check_derivative(store, target_rec, target_eff)
+        except (HTTPException, PermissionError, ValueError, KeyError):
+            return False
+        if (target_eff.get("provenance") or {}).get("consent_status") not in _EXPORTABLE_CONSENT:
+            return False
+
+    if target_gid is not None:
+        valid_gid = _valid_genesis_ref(target_gid)
+        if not valid_gid:
+            return False
+        try:
+            verdict = _authorize_candidate_genesis_id(store, valid_gid, is_public=True)
+        except (HTTPException, PermissionError, ValueError, KeyError):
+            return False
+        if verdict != "authorized":
+            return False
+
+    return True
+
+
+def _collect_ungranted_relation_targets(
+    store,
+    record: dict[str, Any],
+    overlays: list[dict[str, Any]],
+) -> set[str]:
+    ungranted: set[str] = set()
+
+    def _inspect_rel(rel: Any) -> None:
+        if not isinstance(rel, dict):
+            return
+        if not _relation_target_authorized_for_public(store, rel):
+            tid = rel.get("target_akousma_id")
+            if isinstance(tid, str) and tid.strip():
+                ungranted.add(tid.strip())
+            tgid = rel.get("target_genesis_id")
+            if isinstance(tgid, str) and tgid.strip():
+                ungranted.add(tgid.strip())
+                if tgid.startswith("sha256:"):
+                    ungranted.add(tgid.removeprefix("sha256:"))
+
+    for rel in (record.get("lineage") or {}).get("relations") or []:
+        _inspect_rel(rel)
+    for ov in overlays:
+        if not isinstance(ov, dict):
+            continue
+        payload = ov.get("payload") if isinstance(ov.get("payload"), dict) else {}
+        if ov.get("kind") == "relation":
+            if isinstance(payload.get("relations"), list):
+                for rel in payload["relations"]:
+                    _inspect_rel(rel)
+            elif isinstance(payload.get("relation"), dict):
+                _inspect_rel(payload["relation"])
+            elif "type" in payload:
+                _inspect_rel(payload)
+        curation = payload.get("akousmata_curation")
+        if isinstance(curation, dict) and isinstance(curation.get("relation_remove"), dict):
+            _inspect_rel(curation["relation_remove"])
+    return ungranted
+
+
+def _sanitize_public_relation(
+    store,
+    rel: dict[str, Any],
+    *,
+    canonical_prompt: str | None,
+    omitted_ids: set[str],
+) -> dict[str, Any] | None:
+    if not _relation_target_authorized_for_public(store, rel):
+        return None
+    rel_type = rel.get("type")
+    if not _is_safe_public_text(
+        rel_type, canonical_prompt=canonical_prompt, omitted_ids=omitted_ids, max_length=128
+    ):
+        return None
+    clean: dict[str, Any] = {"type": rel_type}
+    if isinstance(rel.get("target_akousma_id"), str):
+        clean["target_akousma_id"] = rel["target_akousma_id"]
+    if isinstance(rel.get("target_genesis_id"), str):
+        clean["target_genesis_id"] = rel["target_genesis_id"]
+    t_lid = _valid_genesis_ref(rel.get("target_layer_id"))
+    if t_lid and not _contains_forbidden(
+        t_lid, canonical_prompt=canonical_prompt, omitted_ids=omitted_ids
+    ):
+        clean["target_layer_id"] = t_lid
+    for rng_key in ("source_time_range_ms", "target_time_range_ms"):
+        rng = rel.get(rng_key)
+        if (
+            isinstance(rng, list)
+            and len(rng) == 2
+            and all(type(x) in (int, float) and math.isfinite(x) and x >= 0 for x in rng)
+            and float(rng[0]) <= float(rng[1])
+        ):
+            clean[rng_key] = [float(rng[0]), float(rng[1])]
+    note = rel.get("note")
+    if _is_safe_public_text(
+        note, canonical_prompt=canonical_prompt, omitted_ids=omitted_ids, max_length=2048
+    ):
+        clean["note"] = note
+    return clean
+
+
 def _scrub_public_value(
     value: Any,
     *,
@@ -919,12 +1262,16 @@ def _scrub_public_value(
 ) -> Any:
     if isinstance(value, str):
         return (
-            None
-            if _contains_forbidden(
+            value
+            if _is_safe_public_text(
                 value, canonical_prompt=canonical_prompt, omitted_ids=omitted_ids
             )
-            else value
+            else None
         )
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value if math.isfinite(value) else None
     if isinstance(value, list):
         out = []
         for item in value:
@@ -937,8 +1284,9 @@ def _scrub_public_value(
     if isinstance(value, dict):
         out_dict: dict[str, Any] = {}
         for key, item in value.items():
-            low = str(key).casefold()
-            if any(marker in low for marker in ("prompt", "private", "secret", "transcript")):
+            if not _is_safe_public_key(
+                key, canonical_prompt=canonical_prompt, omitted_ids=omitted_ids
+            ):
                 continue
             cleaned = _scrub_public_value(
                 item, canonical_prompt=canonical_prompt, omitted_ids=omitted_ids
@@ -946,10 +1294,64 @@ def _scrub_public_value(
             if cleaned is not None:
                 out_dict[key] = cleaned
         return out_dict
-    return value
+    return None
+
+
+def _sanitize_public_germ_lineage(
+    germ_lineage: dict[str, Any],
+    *,
+    canonical_prompt: str | None,
+    omitted_ids: set[str],
+) -> tuple[dict[str, Any], bool]:
+    clean: dict[str, Any] = {}
+    redacted_any = False
+    for key, val in germ_lineage.items():
+        if key in _PUBLIC_GERM_LINEAGE_STR_KEYS:
+            if _is_safe_public_text(
+                val, canonical_prompt=canonical_prompt, omitted_ids=omitted_ids, max_length=256
+            ):
+                clean[key] = val
+            else:
+                redacted_any = True
+        elif key in _PUBLIC_GERM_LINEAGE_INT_KEYS:
+            if type(val) is int and (key != "generation_index" or val >= 0):
+                clean[key] = val
+            else:
+                redacted_any = True
+        elif key in _PUBLIC_GERM_LINEAGE_BOOL_KEYS:
+            if type(val) is bool:
+                clean[key] = val
+            else:
+                redacted_any = True
+        elif key == "organism_parents" and isinstance(val, list):
+            kept_parents = [
+                p
+                for p in val
+                if _is_safe_public_text(
+                    p, canonical_prompt=canonical_prompt, omitted_ids=omitted_ids, max_length=256
+                )
+            ]
+            if len(kept_parents) != len(val):
+                redacted_any = True
+            clean["organism_parents"] = kept_parents
+        elif key == "operation_params" and isinstance(val, dict):
+            safe_op: dict[str, Any] = {}
+            for pk, pv in sorted(val.items()):
+                if _safe_scalar_param(
+                    pk, pv, canonical_prompt=canonical_prompt, omitted_ids=omitted_ids
+                ):
+                    safe_op[pk] = pv
+                else:
+                    redacted_any = True
+            if safe_op:
+                clean["operation_params"] = safe_op
+        else:
+            redacted_any = True
+    return clean, redacted_any
 
 
 def _redact_record_for_public_export(
+    store,
     record: dict[str, Any],
     *,
     canonical_prompt: str | None,
@@ -957,12 +1359,13 @@ def _redact_record_for_public_export(
     omitted_parent_ids: set[str],
     authorized_genesis_ids: list[str],
     omitted_genesis_ids: set[str],
-) -> tuple[dict[str, Any], bool, bool]:
+    omitted_relation_tokens: set[str],
+) -> tuple[dict[str, Any], bool, bool, set[str]]:
     redacted = deepcopy(record)
     prompt_redacted = False
-    sources_redacted = bool(omitted_parent_ids or omitted_genesis_ids)
+    sources_redacted = bool(omitted_parent_ids or omitted_genesis_ids or omitted_relation_tokens)
 
-    omitted_tokens: set[str] = set(omitted_parent_ids)
+    omitted_tokens: set[str] = set(omitted_parent_ids) | set(omitted_relation_tokens)
     for gid in omitted_genesis_ids:
         omitted_tokens.add(gid)
         omitted_tokens.add(gid.removeprefix("sha256:"))
@@ -972,11 +1375,32 @@ def _redact_record_for_public_export(
     germ_lineage = (
         extensions.get("germ.lineage") if isinstance(extensions.get("germ.lineage"), dict) else {}
     )
-    operation = str(
+    raw_operation = str(
         lineage.get("operation") or germ_lineage.get("operation") or "generate"
     ).strip() or "generate"
-    safe_summary = f"germ {operation} ({record['akousma_id']})"
+    safe_operation = (
+        raw_operation
+        if _is_safe_public_text(
+            raw_operation,
+            canonical_prompt=canonical_prompt,
+            omitted_ids=omitted_tokens,
+            max_length=256,
+        )
+        else "generate"
+    )
+    safe_summary = f"germ {safe_operation} ({record['akousma_id']})"
 
+    if "operation" in lineage and lineage["operation"] != safe_operation:
+        lineage["operation"] = safe_operation
+        prompt_redacted = True
+    if "model" in lineage and not _is_safe_public_text(
+        lineage["model"],
+        canonical_prompt=canonical_prompt,
+        omitted_ids=omitted_tokens,
+        max_length=256,
+    ):
+        lineage.pop("model", None)
+        prompt_redacted = True
     if "prompt" in lineage:
         lineage.pop("prompt", None)
         prompt_redacted = True
@@ -988,19 +1412,16 @@ def _redact_record_for_public_export(
     if isinstance(lineage.get("relations"), list):
         kept_rels = []
         for rel in lineage["relations"]:
-            if not isinstance(rel, dict):
-                continue
-            target_id = rel.get("target_akousma_id")
-            target_gid = rel.get("target_genesis_id")
-            if target_id in omitted_parent_ids or target_gid in omitted_genesis_ids:
+            clean_rel = _sanitize_public_relation(
+                store,
+                rel,
+                canonical_prompt=canonical_prompt,
+                omitted_ids=omitted_tokens,
+            )
+            if clean_rel is None:
                 sources_redacted = True
-                continue
-            note = rel.get("note")
-            if isinstance(note, str) and _contains_forbidden(
-                note, canonical_prompt=canonical_prompt, omitted_ids=omitted_tokens
-            ):
-                rel = {k: v for k, v in rel.items() if k != "note"}
-            kept_rels.append(rel)
+            else:
+                kept_rels.append(clean_rel)
         if kept_rels:
             lineage["relations"] = kept_rels
         else:
@@ -1008,28 +1429,47 @@ def _redact_record_for_public_export(
     if isinstance(lineage.get("params"), dict):
         safe_params = {
             k: v
-            for k, v in lineage["params"].items()
-            if _safe_scalar_param(k, v)
-            and not (
-                isinstance(v, str)
-                and _contains_forbidden(
-                    v, canonical_prompt=canonical_prompt, omitted_ids=omitted_tokens
-                )
+            for k, v in sorted(lineage["params"].items())
+            if _safe_scalar_param(
+                k, v, canonical_prompt=canonical_prompt, omitted_ids=omitted_tokens
             )
         }
+        if len(safe_params) != len(lineage["params"]):
+            prompt_redacted = True
         if safe_params:
             lineage["params"] = safe_params
         else:
             lineage.pop("params", None)
+
+    provenance = redacted.get("provenance")
+    if isinstance(provenance, dict):
+        for pkey in list(provenance):
+            if pkey in _PUBLIC_PROVENANCE_CANONICAL_KEYS:
+                continue
+            pval = provenance[pkey]
+            if not _is_safe_public_key(
+                pkey, canonical_prompt=canonical_prompt, omitted_ids=omitted_tokens
+            ):
+                provenance.pop(pkey, None)
+                prompt_redacted = True
+                continue
+            cleaned_pv = _scrub_public_value(
+                pval, canonical_prompt=canonical_prompt, omitted_ids=omitted_tokens
+            )
+            if cleaned_pv is None:
+                provenance.pop(pkey, None)
+                prompt_redacted = True
+            else:
+                provenance[pkey] = cleaned_pv
 
     for text_field in ("summary", "subject"):
         val = redacted.get(text_field)
         if not isinstance(val, str):
             continue
         auto_prefix = (
-            f"germ {operation}: {canonical_prompt.strip()}"[:200] if canonical_prompt else None
+            f"germ {raw_operation}: {canonical_prompt.strip()}"[:200] if canonical_prompt else None
         )
-        if (auto_prefix and val == auto_prefix) or _contains_forbidden(
+        if (auto_prefix and val == auto_prefix) or not _is_safe_public_text(
             val, canonical_prompt=canonical_prompt, omitted_ids=omitted_tokens
         ):
             redacted[text_field] = safe_summary
@@ -1040,24 +1480,22 @@ def _redact_record_for_public_export(
     if isinstance(listening, dict):
         new_listening: dict[str, Any] = {}
         for ns, entry in listening.items():
+            if not _is_safe_public_key(
+                ns, canonical_prompt=canonical_prompt, omitted_ids=omitted_tokens
+            ) and ns != "germ.prompt-source":
+                continue
             if ns == "germ.prompt-source" and isinstance(entry, dict):
                 raw_payload = _entry_payload(entry)
                 safe_source: dict[str, Any] = {}
                 if isinstance(raw_payload, dict) and isinstance(raw_payload.get("source"), dict):
-                    from auditum.manifest import unsafe_text
-
                     src = raw_payload["source"]
                     for key in ("kind", "originating_app"):
                         val = src.get(key)
-                        if (
-                            isinstance(val, str)
-                            and val
-                            and not unsafe_text(val)
-                            and not _contains_forbidden(
-                                val,
-                                canonical_prompt=canonical_prompt,
-                                omitted_ids=omitted_tokens,
-                            )
+                        if _is_safe_public_text(
+                            val,
+                            canonical_prompt=canonical_prompt,
+                            omitted_ids=omitted_tokens,
+                            max_length=256,
                         ):
                             safe_source[key] = val
                     if src.get("akousma_id") in granted_parent_ids:
@@ -1104,25 +1542,25 @@ def _redact_record_for_public_export(
             else:
                 extensions.pop("germ.conditioning", None)
         if isinstance(extensions.get("germ.lineage"), dict):
-            op_params = extensions["germ.lineage"].get("operation_params")
-            if isinstance(op_params, dict):
-                safe_op = {
-                    k: v
-                    for k, v in op_params.items()
-                    if _safe_scalar_param(k, v)
-                    and not (
-                        isinstance(v, str)
-                        and _contains_forbidden(
-                            v, canonical_prompt=canonical_prompt, omitted_ids=omitted_tokens
-                        )
-                    )
-                }
-                if safe_op:
-                    extensions["germ.lineage"]["operation_params"] = safe_op
-                else:
-                    extensions["germ.lineage"].pop("operation_params", None)
+            safe_gl, gl_redacted = _sanitize_public_germ_lineage(
+                extensions["germ.lineage"],
+                canonical_prompt=canonical_prompt,
+                omitted_ids=omitted_tokens,
+            )
+            if gl_redacted:
+                prompt_redacted = True
+            if safe_gl:
+                extensions["germ.lineage"] = safe_gl
+            else:
+                extensions.pop("germ.lineage", None)
         for key in list(extensions):
             if key in {"germ.conditioning", "germ.lineage"}:
+                continue
+            if not _is_safe_public_key(
+                key, canonical_prompt=canonical_prompt, omitted_ids=omitted_tokens
+            ):
+                extensions.pop(key, None)
+                prompt_redacted = True
                 continue
             cleaned = _scrub_public_value(
                 extensions[key], canonical_prompt=canonical_prompt, omitted_ids=omitted_tokens
@@ -1136,9 +1574,8 @@ def _redact_record_for_public_export(
         redacted["tags"] = [
             tag
             for tag in redacted["tags"]
-            if isinstance(tag, str)
-            and not _contains_forbidden(
-                tag, canonical_prompt=canonical_prompt, omitted_ids=omitted_tokens
+            if _is_safe_public_text(
+                tag, canonical_prompt=canonical_prompt, omitted_ids=omitted_tokens, max_length=256
             )
         ]
     if isinstance(redacted.get("annotations"), dict):
@@ -1149,7 +1586,254 @@ def _redact_record_for_public_export(
         )
         redacted["annotations"] = cleaned_ann if isinstance(cleaned_ann, dict) else {}
 
-    return redacted, prompt_redacted, sources_redacted
+    if "session_id" in redacted and not _is_safe_public_text(
+        redacted["session_id"],
+        canonical_prompt=canonical_prompt,
+        omitted_ids=omitted_tokens,
+        max_length=256,
+    ):
+        redacted.pop("session_id", None)
+        prompt_redacted = True
+
+    audio = redacted.get("audio")
+    if isinstance(audio, dict):
+        if "provenance_id" in audio and not _is_safe_public_text(
+            audio["provenance_id"],
+            canonical_prompt=canonical_prompt,
+            omitted_ids=omitted_tokens,
+            max_length=256,
+        ):
+            audio.pop("provenance_id", None)
+            prompt_redacted = True
+        if "asset_id" in audio and not _is_safe_public_text(
+            audio["asset_id"],
+            canonical_prompt=canonical_prompt,
+            omitted_ids=omitted_tokens,
+            max_length=256,
+        ):
+            audio["asset_id"] = record["akousma_id"]
+            prompt_redacted = True
+
+    for extra_key in list(redacted):
+        if extra_key in _KNOWN_AKOUSMA_TOP_KEYS:
+            continue
+        if not _is_safe_public_key(
+            extra_key, canonical_prompt=canonical_prompt, omitted_ids=omitted_tokens
+        ):
+            redacted.pop(extra_key, None)
+            prompt_redacted = True
+            continue
+        cleaned_extra = _scrub_public_value(
+            redacted[extra_key], canonical_prompt=canonical_prompt, omitted_ids=omitted_tokens
+        )
+        if cleaned_extra is None:
+            redacted.pop(extra_key, None)
+            prompt_redacted = True
+        else:
+            redacted[extra_key] = cleaned_extra
+
+    return redacted, prompt_redacted, sources_redacted, omitted_tokens
+
+
+def _project_overlays_for_public_export(
+    store,
+    overlays: list[dict[str, Any]],
+    *,
+    export_record: dict[str, Any],
+    canonical_prompt: str | None,
+    omitted_ids: set[str],
+) -> tuple[list[dict[str, Any]], bool]:
+    """Project overlays onto the redacted base record without leaking sensitive content."""
+    import auditum
+    from akousma import OVERLAY_CONTRACT, _topo_sort_overlays
+    from akousma.auditum_bridge import canonical_legacy_sha256
+    from server.memory_policy import private_observation
+
+    if not overlays:
+        return [], False
+
+    target_sha = canonical_legacy_sha256(export_record)
+    akousma_id = export_record["akousma_id"]
+    projected: list[dict[str, Any]] = []
+    id_map: dict[str, str] = {}
+    overlays_redacted = False
+
+    for ov in _topo_sort_overlays(list(overlays)):
+        orig_id = str(ov["overlay_id"])
+        kind = str(ov["kind"])
+        raw_payload = ov.get("payload") if isinstance(ov.get("payload"), dict) else {}
+        is_private_ov = private_observation(ov) or private_observation(raw_payload)
+
+        proj_kind = kind
+        safe_payload: dict[str, Any] = {}
+        ov_redacted = is_private_ov
+
+        if not is_private_ov:
+            if kind == "summary_rename":
+                if "summary" in raw_payload:
+                    if _is_safe_public_text(
+                        raw_payload["summary"],
+                        canonical_prompt=canonical_prompt,
+                        omitted_ids=omitted_ids,
+                        max_length=512,
+                    ):
+                        safe_payload["summary"] = raw_payload["summary"]
+                    else:
+                        ov_redacted = True
+                if isinstance(raw_payload.get("tags"), list):
+                    safe_tags = [
+                        t
+                        for t in raw_payload["tags"]
+                        if _is_safe_public_text(
+                            t,
+                            canonical_prompt=canonical_prompt,
+                            omitted_ids=omitted_ids,
+                            max_length=256,
+                        )
+                    ]
+                    if len(safe_tags) != len(raw_payload["tags"]):
+                        ov_redacted = True
+                    if safe_tags:
+                        safe_payload["tags"] = safe_tags
+                if set(raw_payload) - {"summary", "tags"}:
+                    ov_redacted = True
+                if not safe_payload:
+                    proj_kind = "annotation"
+            elif kind == "annotation":
+                if isinstance(raw_payload.get("tags"), list):
+                    safe_tags = [
+                        t
+                        for t in raw_payload["tags"]
+                        if _is_safe_public_text(
+                            t,
+                            canonical_prompt=canonical_prompt,
+                            omitted_ids=omitted_ids,
+                            max_length=256,
+                        )
+                    ]
+                    if len(safe_tags) != len(raw_payload["tags"]):
+                        ov_redacted = True
+                    if safe_tags:
+                        safe_payload["tags"] = safe_tags
+                curation = raw_payload.get("akousmata_curation")
+                if isinstance(curation, dict):
+                    safe_cur: dict[str, Any] = {}
+                    if "summary_set" in curation:
+                        if _is_safe_public_text(
+                            curation["summary_set"],
+                            canonical_prompt=canonical_prompt,
+                            omitted_ids=omitted_ids,
+                            max_length=512,
+                        ):
+                            safe_cur["summary_set"] = curation["summary_set"]
+                        else:
+                            ov_redacted = True
+                    if "summary_cleared" in curation and type(curation["summary_cleared"]) is bool:
+                        safe_cur["summary_cleared"] = curation["summary_cleared"]
+                    if isinstance(curation.get("tags_set"), list):
+                        safe_tags = [
+                            t
+                            for t in curation["tags_set"]
+                            if _is_safe_public_text(
+                                t,
+                                canonical_prompt=canonical_prompt,
+                                omitted_ids=omitted_ids,
+                                max_length=256,
+                            )
+                        ]
+                        if len(safe_tags) != len(curation["tags_set"]):
+                            ov_redacted = True
+                        safe_cur["tags_set"] = safe_tags
+                    if set(curation) - {"summary_set", "summary_cleared", "tags_set"}:
+                        ov_redacted = True
+                    if safe_cur:
+                        safe_payload["akousmata_curation"] = safe_cur
+                if set(raw_payload) - {"tags", "akousmata_curation"}:
+                    ov_redacted = True
+            elif kind == "relation":
+                raw_rels = (
+                    raw_payload["relations"]
+                    if isinstance(raw_payload.get("relations"), list)
+                    else (
+                        [raw_payload["relation"]]
+                        if isinstance(raw_payload.get("relation"), dict)
+                        else ([raw_payload] if "type" in raw_payload else [])
+                    )
+                )
+                safe_rels = []
+                for rel in raw_rels:
+                    clean_rel = _sanitize_public_relation(
+                        store,
+                        rel,
+                        canonical_prompt=canonical_prompt,
+                        omitted_ids=omitted_ids,
+                    )
+                    if clean_rel is None:
+                        ov_redacted = True
+                    else:
+                        safe_rels.append(clean_rel)
+                if safe_rels:
+                    safe_payload = {"relations": safe_rels}
+                else:
+                    proj_kind = "annotation"
+                    ov_redacted = True
+            else:
+                proj_kind = "annotation"
+                ov_redacted = True
+
+        raw_actor = ov.get("actor")
+        safe_actor = (
+            raw_actor
+            if (
+                not is_private_ov
+                and _is_safe_public_text(
+                    raw_actor,
+                    canonical_prompt=canonical_prompt,
+                    omitted_ids=omitted_ids,
+                    max_length=256,
+                )
+            )
+            else "local-curator"
+        )
+        if safe_actor != raw_actor:
+            ov_redacted = True
+
+        raw_reason = ov.get("reason")
+        safe_reason = None
+        if isinstance(raw_reason, str) and raw_reason.strip():
+            if not ov_redacted and _is_safe_public_text(
+                raw_reason,
+                canonical_prompt=canonical_prompt,
+                omitted_ids=omitted_ids,
+                max_length=2048,
+            ):
+                safe_reason = raw_reason
+            else:
+                ov_redacted = True
+
+        if ov_redacted:
+            overlays_redacted = True
+
+        parent_ov_ids = [
+            id_map[pid] for pid in (ov.get("parent_overlay_ids") or []) if pid in id_map
+        ]
+        body: dict[str, Any] = {
+            "contract": str(ov.get("contract") or OVERLAY_CONTRACT),
+            "target_akousma_id": akousma_id,
+            "target_record_sha256": target_sha,
+            "parent_overlay_ids": parent_ov_ids,
+            "kind": proj_kind,
+            "created_at": str(ov["created_at"]),
+            "actor": safe_actor,
+            "payload": safe_payload,
+        }
+        if safe_reason is not None:
+            body["reason"] = safe_reason
+        proj_id = auditum.sha256_jcs(body)
+        id_map[orig_id] = proj_id
+        projected.append({"overlay_id": proj_id, **body})
+
+    return projected, overlays_redacted
 
 
 def _append_germ_derivation_layer(
@@ -1158,10 +1842,11 @@ def _append_germ_derivation_layer(
     *,
     prompt_sha256: str | None,
     authorized_genesis_ids: list[str],
+    canonical_prompt: str | None = None,
+    omitted_ids: set[str] | None = None,
     derivation_disclosures: list[dict[str, Any]] | None = None,
 ) -> tuple[str, dict[str, Any], str]:
     import auditum
-    from auditum.manifest import unsafe_text
     from server.identity import __version__
 
     container = auditum.load_container(work_dir)
@@ -1193,20 +1878,53 @@ def _append_germ_derivation_layer(
         if isinstance((record.get("extensions") or {}).get("germ.lineage"), dict)
         else {}
     )
-    operation = str(
+    raw_operation = str(
         lineage.get("operation") or germ_lineage.get("operation") or "generate"
     ).strip()[:256] or "generate"
+    operation = (
+        raw_operation
+        if _is_safe_public_text(
+            raw_operation,
+            canonical_prompt=canonical_prompt,
+            omitted_ids=omitted_ids,
+            max_length=256,
+        )
+        else "generate"
+    )
 
-    model_name = str(lineage.get("model") or germ_lineage.get("model") or "").strip()
-    provider_name = str(germ_lineage.get("provider") or provenance.get("provider") or "").strip()
+    raw_model = str(lineage.get("model") or germ_lineage.get("model") or "").strip()
+    raw_provider = str(germ_lineage.get("provider") or provenance.get("provider") or "").strip()
+    model_name = (
+        raw_model
+        if _is_safe_public_text(
+            raw_model,
+            canonical_prompt=canonical_prompt,
+            omitted_ids=omitted_ids,
+            max_length=256,
+        )
+        else ""
+    )
+    provider_name = (
+        raw_provider
+        if _is_safe_public_text(
+            raw_provider,
+            canonical_prompt=canonical_prompt,
+            omitted_ids=omitted_ids,
+            max_length=256,
+        )
+        else ""
+    )
     actor_id = model_name or provider_name or "germ"
-    if unsafe_text(actor_id):
-        actor_id = "germ"
     actor: dict[str, Any] = {"type": "model", "id": actor_id[:512]}
     if provider_name and model_name:
         label = f"{provider_name} · {model_name}"
-        if not unsafe_text(label):
-            actor["label"] = label[:256]
+        if _is_safe_public_text(
+            label,
+            canonical_prompt=canonical_prompt,
+            omitted_ids=omitted_ids,
+            max_length=256,
+        ):
+            actor["label"] = label
 
     derivation_layer: dict[str, Any] = {
         "kind": "derivation",
@@ -1223,7 +1941,9 @@ def _append_germ_derivation_layer(
     ]
     if "m0" in media_ids:
         derivation_layer["output_media_refs"] = ["m0"]
-    params = _safe_derivation_parameters(record)
+    params = _safe_derivation_parameters(
+        record, canonical_prompt=canonical_prompt, omitted_ids=omitted_ids
+    )
     if params:
         derivation_layer["parameters"] = params
     if authorized_genesis_ids:
@@ -1334,6 +2054,7 @@ def export_generation_auditum(
                     record,
                     prompt_sha256=prompt_sha256,
                     authorized_genesis_ids=authorized_genesis_ids,
+                    canonical_prompt=canonical_prompt,
                 )
                 final_dir = work_dir
             else:
@@ -1341,20 +2062,32 @@ def export_generation_auditum(
                     targets = {ov["target_record_sha256"] for ov in overlays}
                     history = store.overlay_target_history(record, targets)
                     store.overlay_target_bindings(record, overlays, history)
-                export_record, prompt_redacted, sources_redacted = (
+                omitted_relation_tokens = _collect_ungranted_relation_targets(
+                    store, record, overlays
+                )
+                export_record, prompt_redacted, sources_redacted, omitted_tokens = (
                     _redact_record_for_public_export(
+                        store,
                         record,
                         canonical_prompt=canonical_prompt,
                         granted_parent_ids=granted_parent_ids,
                         omitted_parent_ids=omitted_parent_ids,
                         authorized_genesis_ids=authorized_genesis_ids,
                         omitted_genesis_ids=omitted_genesis_ids,
+                        omitted_relation_tokens=omitted_relation_tokens,
                     )
+                )
+                projected_overlays, overlays_redacted = _project_overlays_for_public_export(
+                    store,
+                    overlays,
+                    export_record=export_record,
+                    canonical_prompt=canonical_prompt,
+                    omitted_ids=omitted_tokens,
                 )
                 akousma_to_auditum(
                     export_record,
                     store=None,
-                    overlays=overlays,
+                    overlays=projected_overlays,
                     output_path=work_dir,
                     include_audio=False,
                     target_projection="full",
@@ -1394,7 +2127,9 @@ def export_generation_auditum(
                             "created_at": created_at,
                             "payload": {
                                 "redacted_source_count": len(
-                                    omitted_parent_ids | omitted_genesis_ids
+                                    omitted_parent_ids
+                                    | omitted_genesis_ids
+                                    | omitted_relation_tokens
                                 )
                             },
                             "redaction_hint": {
@@ -1404,11 +2139,28 @@ def export_generation_auditum(
                             },
                         }
                     )
+                if overlays_redacted:
+                    derivation_disclosures.append(
+                        {
+                            "schema": "auditum.disclosure/1",
+                            "audience": "owner_local",
+                            "category": "private_note",
+                            "created_at": created_at,
+                            "payload": {"redacted_overlay_count": len(overlays)},
+                            "redaction_hint": {
+                                "absence_kind": "refused",
+                                "subject": "derivation.redacted_overlays",
+                                "attributed_to": gov_authority,
+                            },
+                        }
+                    )
                 _append_germ_derivation_layer(
                     work_dir,
                     export_record,
                     prompt_sha256=prompt_sha256,
                     authorized_genesis_ids=authorized_genesis_ids,
+                    canonical_prompt=canonical_prompt,
+                    omitted_ids=omitted_tokens,
                     derivation_disclosures=derivation_disclosures,
                 )
                 context = {
