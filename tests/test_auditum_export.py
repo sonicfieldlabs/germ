@@ -1451,3 +1451,605 @@ def test_derive_prompt_contract_from_auditum_skips_all_non_known_value_statuses(
     for skipped in ("SKIP-WITHHELD", "SKIP-UNKNOWN", "SKIP-UNAVAILABLE", "SKIP-NOT-APPLICABLE"):
         assert skipped not in contract["prompt"]
         assert skipped not in str(contract["evidence"])
+
+
+@pytest.mark.parametrize("projection", ["redacted", "absent"])
+def test_private_scoped_overlays_omitted_from_public_projections_and_import(
+    isolated_store, tmp_path, projection
+):
+    wav = _wav_bytes()
+    child_wav = tmp_path / f"priv_ov_{projection}.wav"
+    child_wav.write_bytes(wav)
+    child = record_generation(
+        audio_path=child_wav,
+        prompt="base generation prompt",
+        model="stable-audio-3",
+        operation="generate",
+        retain_audio=False,
+        store=isolated_store,
+    )
+    child["provenance"]["consent_status"] = "owned"
+    isolated_store.put(child)
+    cid = child["akousma_id"]
+
+    ov_public = isolated_store.append_overlay(
+        cid,
+        kind="summary_rename",
+        payload={"summary": "public stone courtyard"},
+        actor="curator",
+    )
+    ov_vis_priv = isolated_store.append_overlay(
+        cid,
+        kind="summary_rename",
+        parent_overlay_ids=[ov_public["overlay_id"]],
+        payload={"summary": "PRIVATE-VISIBILITY-SENTINEL", "visibility": "private"},
+        actor="curator",
+    )
+    ov_aud_local = isolated_store.append_overlay(
+        cid,
+        kind="summary_rename",
+        parent_overlay_ids=[ov_vis_priv["overlay_id"]],
+        payload={"summary": "OWNER-LOCAL-AUDIENCE-SENTINEL", "audience": "owner_local"},
+        actor="curator",
+    )
+    ov_bool_priv = isolated_store.append_overlay(
+        cid,
+        kind="summary_rename",
+        parent_overlay_ids=[ov_aud_local["overlay_id"]],
+        payload={
+            "summary": "BOOL-PRIVATE-SENTINEL",
+            "data": {"private": True, "scope": "restricted"},
+        },
+        actor="curator",
+    )
+    isolated_store.append_overlay(
+        cid,
+        kind="annotation",
+        parent_overlay_ids=[ov_bool_priv["overlay_id"]],
+        payload={"akousmata_curation": {"tags_set": ["courtyard"]}},
+        actor="curator",
+    )
+
+    out_path = tmp_path / f"priv_ov_{projection}.auditum"
+    export_generation_auditum(
+        cid,
+        output_path=out_path,
+        include_audio=False,
+        target_projection=projection,
+        owner_authorized=True,
+        store=isolated_store,
+    )
+    report = auditum.verify(out_path, verify_signatures=False)
+    assert report.ok, f"auditum.verify failed: {report}"
+
+    sentinels = (
+        b"PRIVATE-VISIBILITY-SENTINEL",
+        b"OWNER-LOCAL-AUDIENCE-SENTINEL",
+        b"BOOL-PRIVATE-SENTINEL",
+        ov_vis_priv["overlay_id"].encode("utf-8"),
+        ov_aud_local["overlay_id"].encode("utf-8"),
+        ov_bool_priv["overlay_id"].encode("utf-8"),
+    )
+    _assert_no_sentinels_in_archive(out_path, tmp_path, sentinels, f"priv_ov_{projection}")
+
+    # Only the 2 non-private overlays produce annotation layers
+    _, layers = _extract_bundle_layers(out_path)
+    ann_layers = [layer for layer in layers.values() if layer.get("kind") == "annotation"]
+    assert len(ann_layers) == 2
+
+    imported = derive_prompt_contract_from_auditum(out_path)
+    assert "public stone courtyard" in imported["prompt"]
+    for leaked in (
+        "PRIVATE-VISIBILITY-SENTINEL",
+        "OWNER-LOCAL-AUDIENCE-SENTINEL",
+        "BOOL-PRIVATE-SENTINEL",
+    ):
+        assert leaked not in imported["prompt"]
+        assert leaked not in str(imported)
+
+
+def test_ledger_query_failure_fails_closed_and_rejected_linked_id_scrubbed(
+    isolated_store, tmp_path, monkeypatch
+):
+    wav = _wav_bytes()
+    uri = isolated_store.put_audio(wav, ext="wav")
+    owned = akousma.new_akousma(
+        audio={"asset_id": "cap_ledger_owned", "uri": uri, "duration_seconds": 0.05},
+        originating_app="oida",
+        summary="owned parent",
+    )
+    owned["provenance"]["consent_status"] = "owned"
+    isolated_store.put(owned)
+
+    ungranted = akousma.new_akousma(
+        audio={"asset_id": "cap_ledger_ungranted", "uri": uri, "duration_seconds": 0.05},
+        originating_app="oida",
+        summary="ungranted co-linked peer",
+    )
+    isolated_store.put(ungranted)
+
+    colink_dir = tmp_path / "colink_scrub.auditum.d"
+    _, _, colink_gid = auditum.init_bundle(
+        colink_dir,
+        subject="Shared encounter for linked scrubbing",
+        media_absence={"absence_kind": "not_retained", "attributed_to": "policy"},
+        logical_ids=[
+            f"urn:sfl:akousma:{owned['akousma_id']}",
+            f"urn:sfl:akousma:{ungranted['akousma_id']}",
+        ],
+        profiles=[],
+        projection="absent",
+        created_at="2026-12-27T08:00:00Z",
+    )
+    colink_archive = tmp_path / "colink_scrub.auditum"
+    auditum.pack(colink_dir, colink_archive)
+    isolated_store.put_auditum(colink_archive)
+
+    child_wav = tmp_path / "ledger_child.wav"
+    child_wav.write_bytes(wav)
+    child = record_generation(
+        audio_path=child_wav,
+        prompt="quiet mist",
+        model="stable-audio-3",
+        operation="generate",
+        parent_akousma_ids=[owned["akousma_id"]],
+        summary=f"note mentioning {ungranted['akousma_id']} and urn:sfl:akousma:{ungranted['akousma_id']}",
+        params={"steps": 8, "peer_ref": ungranted["akousma_id"]},
+        store=isolated_store,
+    )
+    child["provenance"]["consent_status"] = "owned"
+    isolated_store.put(child)
+    cid = child["akousma_id"]
+
+    # 1. Public export scrubs BOTH the excluded archive's genesis_id AND its ungranted linked akousma_id
+    for proj in ("redacted", "absent"):
+        out_path = tmp_path / f"linked_scrub_{proj}.auditum"
+        export_generation_auditum(
+            cid,
+            output_path=out_path,
+            include_audio=False,
+            target_projection=proj,
+            owner_authorized=True,
+            store=isolated_store,
+        )
+        assert auditum.verify(out_path, verify_signatures=False).ok
+        _assert_no_sentinels_in_archive(
+            out_path,
+            tmp_path,
+            (
+                colink_gid.encode("utf-8"),
+                colink_gid.removeprefix("sha256:").encode("utf-8"),
+                ungranted["akousma_id"].encode("utf-8"),
+            ),
+            f"linked_scrub_{proj}",
+        )
+
+    # 2. Denied / failing SQLite identity-ledger read MUST fail closed (never fail open to authorized)
+    import sqlite3
+
+    real_conn = isolated_store.conn
+
+    class _DeniedIdentityLedgerConn:
+        def execute(self, sql, *args, **kwargs):
+            if "auditum_identities" in sql:
+                raise sqlite3.OperationalError("identity ledger read denied")
+            return real_conn.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(real_conn, name)
+
+    monkeypatch.setattr(isolated_store, "conn", _DeniedIdentityLedgerConn())
+    for proj in ("full", "redacted", "absent"):
+        with pytest.raises(PermissionError, match="ledger unavailable"):
+            export_generation_auditum(
+                cid,
+                target_projection=proj,
+                owner_authorized=True,
+                store=isolated_store,
+            )
+
+
+@pytest.mark.parametrize("projection", ["redacted", "absent"])
+def test_public_export_scrubs_listening_contract_capture_non_dict_lineage_and_refuses_dirty_covenant(
+    isolated_store, tmp_path, projection
+):
+    wav = _wav_bytes()
+    secret_prompt = "CONTRACT-CAPTURE-SENTINEL-888"
+    child_wav = tmp_path / f"cc_{projection}.wav"
+    child_wav.write_bytes(wav)
+    child = akousma.new_akousma(
+        audio={
+            "asset_id": child_wav.stem,
+            "type": "generation",
+            "uri": child_wav.resolve().as_uri(),
+            "content_hash": "sha256:" + hashlib.sha256(wav).hexdigest(),
+        },
+        originating_app="germ",
+        source_type="generated",
+        origin="generated",
+        operation="generate",
+        prompt=secret_prompt,
+        model="stable-audio-3",
+        summary=f"germ generate: {secret_prompt}",
+        capture={
+            "direction": "past",
+            "window_seconds": 5,
+            "device": f"mic-{secret_prompt}",
+            "apparatus": {"model": f"app-{secret_prompt}"},
+        },
+        listening={
+            "germ.prompt-source": {
+                "contract": f"germ/{secret_prompt}",
+                "created_at": "2026-12-27T09:00:00Z",
+                "summary": "Prompt and provenance context used to cultivate this sound.",
+                "payload": {"summary": "Prompt and provenance context used to cultivate this sound."},
+            },
+            "akouo.describe": {
+                "contract": f"akouo/{secret_prompt}",
+                "created_at": "2026-12-27T09:00:00Z",
+                "payload": {"summary": "safe resonant shimmer"},
+            },
+        },
+        extensions={
+            "germ.lineage": f"non-dict-{secret_prompt}",
+        },
+    )
+    child["provenance"]["consent_status"] = "owned"
+    isolated_store.put(child)
+    cid = child["akousma_id"]
+
+    out_path = tmp_path / f"cc_{projection}.auditum"
+    export_generation_auditum(
+        cid,
+        output_path=out_path,
+        include_audio=False,
+        target_projection=projection,
+        owner_authorized=True,
+        store=isolated_store,
+    )
+    assert auditum.verify(out_path, verify_signatures=False).ok
+    _assert_no_sentinels_in_archive(
+        out_path, tmp_path, (secret_prompt.encode("utf-8"),), f"cc_{projection}"
+    )
+
+    # Mandatory covenant ID echoing prompt prose must fail closed on public export
+    cov_child = akousma.new_akousma(
+        audio={
+            "asset_id": f"{child_wav.stem}_cov",
+            "type": "generation",
+            "uri": child_wav.resolve().as_uri(),
+            "content_hash": "sha256:" + hashlib.sha256(wav).hexdigest(),
+        },
+        originating_app="germ",
+        source_type="generated",
+        origin="generated",
+        operation="generate",
+        prompt=secret_prompt,
+        model="stable-audio-3",
+        covenant=akousma.covenant(f"cov-{secret_prompt}"),
+    )
+    cov_child["provenance"]["consent_status"] = "owned"
+    isolated_store.put(cov_child)
+
+    with pytest.raises(PermissionError, match="Governance attribution"):
+        export_generation_auditum(
+            cov_child["akousma_id"],
+            include_audio=False,
+            target_projection=projection,
+            owner_authorized=True,
+            store=isolated_store,
+        )
+
+
+@pytest.mark.parametrize("projection", ["redacted", "absent"])
+def test_public_export_verifies_relation_target_layer_id_and_scrubs_event_ids(
+    isolated_store, tmp_path, projection
+):
+    wav = _wav_bytes()
+    uri = isolated_store.put_audio(wav, ext="wav")
+
+    granted = akousma.new_akousma(
+        audio={"asset_id": "cap_rel_layer_granted", "uri": uri, "duration_seconds": 0.05},
+        originating_app="oida",
+        summary="granted target",
+    )
+    granted["provenance"]["consent_status"] = "owned"
+    isolated_store.put(granted)
+    granted_raw = isolated_store.export_record_as_auditum(
+        granted["akousma_id"], include_audio=False, local_only=True
+    )
+    granted_sum = isolated_store.put_auditum(granted_raw)
+    granted_gid = granted_sum["genesis_id"]
+
+    # Forgotten encounter whose genesis_id is smuggled as target_layer_id
+    forgotten_archive, forgotten_gid = _make_external_tier0_archive(tmp_path, "forgotten_rel_layer")
+    isolated_store.put_auditum(forgotten_archive)
+    isolated_store.forget_auditum(forgotten_gid, actor="owner", reason="withdrawn")
+
+    ungranted = akousma.new_akousma(
+        audio={"asset_id": "cap_rel_event_ungranted", "uri": uri, "duration_seconds": 0.05},
+        originating_app="oida",
+        summary="ungranted target",
+    )
+    isolated_store.put(ungranted)
+
+    child_wav = tmp_path / f"rel_lid_{projection}.wav"
+    child_wav.write_bytes(wav)
+    child = akousma.new_akousma(
+        audio={
+            "asset_id": child_wav.stem,
+            "type": "generation",
+            "uri": child_wav.resolve().as_uri(),
+            "content_hash": "sha256:" + hashlib.sha256(wav).hexdigest(),
+        },
+        originating_app="germ",
+        source_type="generated",
+        origin="generated",
+        operation="generate",
+        prompt="relation target layer test",
+        model="stable-audio-3",
+        relations=[
+            {
+                "type": "variant_of",
+                "target_akousma_id": ungranted["akousma_id"],
+            },
+        ],
+    )
+    child["lineage"]["event_ids"] = [
+        "evt_safe_01",
+        f"evt_{ungranted['akousma_id']}",
+        f"evt_{forgotten_gid}",
+    ]
+    child["provenance"]["consent_status"] = "owned"
+    isolated_store.put(child)
+    cid = child["akousma_id"]
+
+    # Append a relation overlay carrying both a forgotten target_layer_id and a verified target_layer_id
+    isolated_store.append_overlay(
+        cid,
+        kind="relation",
+        payload={
+            "relations": [
+                {
+                    "type": "series_with",
+                    "target_akousma_id": granted["akousma_id"],
+                    "target_layer_id": forgotten_gid,
+                },
+                {
+                    "type": "variant_of",
+                    "target_akousma_id": granted["akousma_id"],
+                    "target_layer_id": granted_gid,
+                },
+                {
+                    "type": "variant_of",
+                    "target_akousma_id": ungranted["akousma_id"],
+                },
+            ]
+        },
+        actor="curator",
+    )
+
+    out_path = tmp_path / f"rel_lid_{projection}.auditum"
+    export_generation_auditum(
+        cid,
+        output_path=out_path,
+        include_audio=False,
+        target_projection=projection,
+        owner_authorized=True,
+        store=isolated_store,
+    )
+    assert auditum.verify(out_path, verify_signatures=False).ok
+    manifest, layers = _extract_bundle_layers(out_path)
+    profile_lineage = layers[manifest["genesis_id"]]["ext"]["org.sonicfieldlabs.akousma/1"][
+        "lineage"
+    ]
+    assert "relations" not in profile_lineage
+    assert profile_lineage["event_ids"] == ["evt_safe_01"]
+
+    rel_ann = [
+        layer
+        for layer in layers.values()
+        if layer.get("kind") == "annotation" and layer.get("annotation_type") == "relation"
+    ]
+    assert len(rel_ann) == 1
+    emitted_rels = rel_ann[0]["relations"]
+    assert len(emitted_rels) == 2
+    assert "target_layer_id" not in emitted_rels[0]
+    assert emitted_rels[1]["target_layer_id"] == granted_gid
+
+    sentinels = (
+        forgotten_gid.encode("utf-8"),
+        forgotten_gid.removeprefix("sha256:").encode("utf-8"),
+        ungranted["akousma_id"].encode("utf-8"),
+    )
+    _assert_no_sentinels_in_archive(out_path, tmp_path, sentinels, f"rel_lid_{projection}")
+
+
+def test_public_export_preserves_curator_summary_rename_curation_distinct_ids_and_binds_disclosure(
+    isolated_store, tmp_path
+):
+    wav = _wav_bytes()
+    uri = isolated_store.put_audio(wav, ext="wav")
+    granted_rel = akousma.new_akousma(
+        audio={"asset_id": "cap_cur_granted", "uri": uri, "duration_seconds": 0.05},
+        originating_app="oida",
+        summary="granted peer",
+    )
+    granted_rel["provenance"]["consent_status"] = "owned"
+    isolated_store.put(granted_rel)
+
+    child_wav = tmp_path / "cur_child.wav"
+    child_wav.write_bytes(wav)
+    child = record_generation(
+        audio_path=child_wav,
+        prompt="CURATOR-SECRET-PROMPT-555",
+        model="stable-audio-3",
+        operation="generate",
+        tags=["initial"],
+        relations=[{"type": "series_with", "target_akousma_id": granted_rel["akousma_id"]}],
+        retain_audio=False,
+        store=isolated_store,
+    )
+    child["provenance"]["consent_status"] = "owned"
+    isolated_store.put(child)
+    cid = child["akousma_id"]
+
+    # 1. Akousmata curator summary_rename clearing summary, replacing tags, and removing authorized relation
+    ov_cur = isolated_store.append_overlay(
+        cid,
+        kind="summary_rename",
+        payload={
+            "akousmata_curation": {
+                "summary_cleared": True,
+                "tags_set": ["curated-wind"],
+                "relation_remove": {
+                    "type": "series_with",
+                    "target_akousma_id": granted_rel["akousma_id"],
+                },
+                "edited_at": "2026-12-27T10:00:00Z",
+            }
+        },
+        actor="akousmata:curation",
+        created_at="2026-12-27T10:00:00Z",
+    )
+    # 2. Two distinct concurrent sibling overlays at the exact same parent + timestamp that
+    #    both redact to empty payload
+    ov_sib1 = isolated_store.append_overlay(
+        cid,
+        kind="annotation",
+        parent_overlay_ids=[ov_cur["overlay_id"]],
+        payload={"location_set": {"lat": 6.2, "lon": -75.5, "label": "SIB-GPS-1"}},
+        actor="curator",
+        created_at="2026-12-27T10:01:00Z",
+    )
+    ov_sib2 = isolated_store.append_overlay(
+        cid,
+        kind="annotation",
+        parent_overlay_ids=[ov_cur["overlay_id"]],
+        payload={"location_set": {"lat": 6.3, "lon": -75.6, "label": "SIB-GPS-2"}},
+        actor="curator",
+        created_at="2026-12-27T10:01:00Z",
+    )
+    assert ov_sib1["overlay_id"] != ov_sib2["overlay_id"]
+
+    out_path = tmp_path / "cur_redacted.auditum"
+    export_generation_auditum(
+        cid,
+        output_path=out_path,
+        include_audio=False,
+        target_projection="redacted",
+        owner_authorized=True,
+        store=isolated_store,
+    )
+    report = auditum.verify(out_path, verify_signatures=False)
+    assert report.ok, f"auditum.verify failed: {report}"
+
+    manifest, layers = _extract_bundle_layers(out_path)
+    ann_layers = [layer for layer in layers.values() if layer.get("kind") == "annotation"]
+    # All 3 overlays survive with 3 DISTINCT projected overlay IDs (siblings never collide!)
+    assert len(ann_layers) == 3
+    proj_ids = [
+        layer["ext"]["org.sonicfieldlabs.akousma/1"]["overlay_id"] for layer in ann_layers
+    ]
+    assert len(set(proj_ids)) == 3
+
+    # Curator operations on summary_rename survive cleanly when folded!
+    folded = auditum_to_akousma(out_path, verify_signatures=False, apply_overlays=True)
+    assert "summary" not in folded
+    assert folded["tags"] == ["curated-wind"]
+    assert not folded["lineage"].get("relations")
+
+    # Prompt import honors summary_cleared + tags_set ("curated-wind") without leaking prompt
+    imported = derive_prompt_contract_from_auditum(out_path)
+    assert imported["prompt"] == "curated-wind"
+    assert "CURATOR-SECRET-PROMPT-555" not in str(imported)
+
+    # Verify the stripped owner_local disclosure cryptographically commits to the exact
+    # original overlay IDs and digests (while original IDs never leak into public bytes!)
+    cur_proj_id = [
+        layer["ext"]["org.sonicfieldlabs.akousma/1"]["overlay_id"]
+        for layer in ann_layers
+        if layer["ext"]["org.sonicfieldlabs.akousma/1"]["overlay_kind"] == "summary_rename"
+    ][0]
+    sib_by_proj = {
+        layer["ext"]["org.sonicfieldlabs.akousma/1"]["overlay_id"]: layer[
+            "ext"
+        ]["org.sonicfieldlabs.akousma/1"]
+        for layer in ann_layers
+        if layer["ext"]["org.sonicfieldlabs.akousma/1"]["payload"] == {}
+    }
+    assert len(sib_by_proj) == 2
+    genesis_ts = layers[manifest["genesis_id"]]["created_at"]
+    deriv = [layer for layer in layers.values() if layer.get("kind") == "derivation"][0]
+    receipt = [
+        layer
+        for layer in layers.values()
+        if layer.get("kind") == "governance" and layer.get("subtype") == "projection_receipt"
+    ][0]
+
+    target_sha = layers[manifest["genesis_id"]]["ext"]["org.sonicfieldlabs.akousma/1"][
+        "legacy_source_sha256"
+    ]
+    ordered_sibs = sorted(
+        (ov_sib1, ov_sib2),
+        key=lambda o: (o["created_at"], o["overlay_id"]),
+    )
+    expected_refs = []
+    for orig in ordered_sibs:
+        body = {
+            "contract": orig["contract"],
+            "target_akousma_id": cid,
+            "target_record_sha256": target_sha,
+            "parent_overlay_ids": [cur_proj_id],
+            "kind": "annotation",
+            "created_at": orig["created_at"],
+            "actor": orig["actor"],
+            "payload": {},
+        }
+        salt = hashlib.sha256(
+            f"germ-public-overlay-v1:{orig['overlay_id']}".encode("utf-8")
+        ).hexdigest()
+        expected_pid = auditum.sha256_jcs(
+            {"projected_overlay": body, "source_overlay_digest": salt}
+        )
+        assert expected_pid in sib_by_proj
+        expected_refs.append(
+            {
+                "original_overlay_id": orig["overlay_id"],
+                "original_overlay_sha256": auditum.sha256_jcs_hex(orig),
+                "projected_overlay_id": expected_pid,
+                "status": "projected_redacted",
+            }
+        )
+    expected_disc = {
+        "schema": "auditum.disclosure/1",
+        "audience": "owner_local",
+        "category": "private_note",
+        "created_at": genesis_ts,
+        "payload": {
+            "redacted_overlay_count": 2,
+            "redacted_overlays": expected_refs,
+        },
+        "redaction_hint": {
+            "absence_kind": "refused",
+            "subject": "derivation.redacted_overlays",
+            "attributed_to": "germ",
+        },
+    }
+    expected_disc_id = auditum.sha256_jcs(expected_disc)
+    assert expected_disc_id in deriv["disclosures"]
+    assert expected_disc_id in receipt["stripped_disclosure_ids"]
+
+    _assert_no_sentinels_in_archive(
+        out_path,
+        tmp_path,
+        (
+            b"CURATOR-SECRET-PROMPT-555",
+            b"SIB-GPS-1",
+            b"SIB-GPS-2",
+            ov_cur["overlay_id"].encode("utf-8"),
+            ov_sib1["overlay_id"].encode("utf-8"),
+            ov_sib2["overlay_id"].encode("utf-8"),
+        ),
+        "cur_redacted",
+    )
