@@ -38,11 +38,12 @@ def test_runtime_entrypoints_share_the_canonical_germ_port() -> None:
 
 def test_akousma_dependency_matches_the_current_earworm_store_contract() -> None:
     project = _read("pyproject.toml")
-    assert '"auditum>=0.2.0"' in project
-    assert 'path = "vendor/auditum-0.2.0-py3-none-any.whl"' in project
-    assert '"akousma>=0.12.0"' in project
+    assert '"auditum>=0.3.0"' in project
+    assert 'path = "vendor/auditum-0.3.0-py3-none-any.whl"' in project
+    assert '"akousma>=0.13.0"' in project
     # Current policy APIs, overlays, Auditum bridge, and object safety must survive an isolated wheel install.
-    assert 'path = "vendor/akousma-0.12.0-py3-none-any.whl"' in project
+    assert 'path = "vendor/akousma-0.13.0-py3-none-any.whl"' in project
+    assert 'path = "vendor/akousmata-0.12.0-py3-none-any.whl"' in project
     assert '"akouo-contract>=0.13.2"' in project
     assert 'path = "vendor/akouo_contract-0.13.2-py3-none-any.whl"' in project
     import auditum

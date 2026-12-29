@@ -6,6 +6,7 @@ import { signalFresh, currentMicro, microTargets, microControls, displayMicroSta
 import { createEffect, strongestAttack } from "./effects.js?v=20261212-g6";
 import { bufferPlayer, compileRoutes, nextFrame, voiceRegistry } from "./realtime.js?v=20261212-g6";
 import { workspaceFetch, workspaceOwner } from "./workspace_client.js";
+import { exportAkousmaAuditum, initAuditumTransfer } from "./auditum_transfer.js?v=20261229-d3";
 import { audioStore, sessionWriter, sessionKey, validGraph, serializedAsset } from "./session_state.js";
 import { escapeHtml, iconSvg } from "./ui_utils.js";
 import { boundedMediaRecorder, openRecorder } from "./capture.js?v=20261212-g6";
@@ -10809,6 +10810,7 @@ function canvasNodeMarkup(node) {
         </div>
         <div class="wave-corner-group wave-corner-tr">
           <button class="wave-zone" type="button" data-action="canvas-open-source-info" data-node-id="${escapeHtml(node.id)}" title="Info" aria-label="Info" data-help="Metadata and lineage"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 8h.01"/></svg></button>
+          <button class="wave-zone" type="button" data-action="canvas-export-auditum" data-node-id="${escapeHtml(node.id)}" title="Export .auditum" aria-label="Export .auditum" data-help="Export retained Akousma as .auditum"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M12 12v6"/><path d="m9 15 3 3 3-3"/></svg></button>
           <button class="wave-zone" type="button" data-action="canvas-download-node" data-node-id="${escapeHtml(node.id)}" title="Download" aria-label="Download" data-help="Download"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></button>
           <button class="wave-zone" type="button" data-action="canvas-delete-node" data-node-id="${escapeHtml(node.id)}" title="Delete" aria-label="Delete" data-help="Delete"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="M6 6l12 12"/></svg></button>
         </div>
@@ -13059,6 +13061,7 @@ async function openSoundInfoModal(nodeId) {
     </div>
     <div class="sound-info-actions">
       <button type="button" data-action="canvas-info-lineage" data-node-id="${escapeHtml(node.id)}">${iconSvg("lineage")}<span>Lineage</span></button>
+      <button type="button" data-action="canvas-export-auditum" data-node-id="${escapeHtml(node.id)}">${iconSvg("download")}<span>Export .auditum</span></button>
       <button type="button" data-action="canvas-info-edit-metadata" data-node-id="${escapeHtml(node.id)}"><span>Edit Metadata</span></button>
       <button type="button" data-action="canvas-info-copy-path" data-node-id="${escapeHtml(node.id)}"><span>Copy Path</span></button>
     </div>
@@ -18906,6 +18909,10 @@ document.addEventListener("click", async (event) => {
           closeCanvasSourceMenu({ keepPosition: true });
           $("canvasImageInput")?.click();
         }
+        if (source === "auditum") {
+          closeCanvasSourceMenu({ keepPosition: true });
+          $("canvasAuditumInput")?.click();
+        }
         if (source === "fx") {
           closeCanvasSourceMenu();
           canvasCreateFxNode(button.dataset.fx || "gain", { x: point.x, y: point.y });
@@ -19382,6 +19389,21 @@ document.addEventListener("click", async (event) => {
         selectedCanvasNodeId = button.dataset.nodeId;
         renderCanvas();
         await runCanvasOperation("mutate");
+      }
+      if (action === "canvas-export-auditum") {
+        const node = canvasNodes.find(n => n.id === button.dataset.nodeId);
+        const asset = node ? canvasAssetById(node.assetId) : null;
+        if (asset?.metadataPath && (!asset.metadata || !Object.keys(asset.metadata).length)) {
+          asset.metadata = await loadMetadata(asset.metadataPath).catch(() => asset.metadata || {});
+        }
+        const meta = asset?.metadata || {};
+        const akousmaId = meta.akousma_id || meta.akousmata?.akousma_id || meta.source?.akousma_id || "";
+        await exportAkousmaAuditum(akousmaId, {
+          baseUrl,
+          projection: "redacted",
+          includeAudio: false,
+          onStatus: (title, state, detail) => setState(title, state, detail),
+        });
       }
       if (action === "canvas-download-node") {
         const node = canvasNodes.find(n => n.id === button.dataset.nodeId);
@@ -19888,6 +19910,62 @@ bindModuleHelp("tab-controllers", "controlHint", "Hover a Controllers action for
 bindModuleHelp("tab-micro", "microHint", "Add modules that treat sound as grains, cells, tissue, and control matter.");
 bindModuleHelp("tab-thermostat", "thermostatHint", "Hover an action for details.");
 bindModuleHelp("tab-diagnostics", "statusHint", "Hover an action for details.");
+initAuditumTransfer({
+  baseUrl,
+  board: $("canvasBoard"),
+  dropOverlay: $("auditumDropOverlay"),
+  fileInput: $("canvasAuditumInput"),
+  loadButton: $("canvasLoadAuditumBtn"),
+  modal: $("auditumInspectorModal"),
+  modalBody: $("auditumInspectorBody"),
+  openModal: openCanvasModal,
+  closeModal: closeCanvasModal,
+  onApplyPrompt: (handoff) => {
+    activeAkousmaPromptHandoff = handoff;
+    const promptText = String(handoff.prompt || "");
+    const negative = typeof handoff.negative_prompt === "string" ? handoff.negative_prompt : "";
+    if ($("prompt")) $("prompt").value = promptText;
+    if ($("negativePrompt")) $("negativePrompt").value = negative;
+    const point = canvasBoardDefaultPoint();
+    const node = canvasCreatePromptNode({
+      text: promptText,
+      negative,
+      x: point.x,
+      y: point.y,
+      handoff,
+    });
+    const srcLabel = handoff.source?.collection_id
+      ? `Collection · ${handoff.source.collection_id}`
+      : `Auditum · ${String(handoff.source?.genesis_id || handoff.source?.auditum_genesis_id || "record").slice(0, 17)}`;
+    node.label = srcLabel;
+    canvasSaveState();
+    renderCanvas();
+    setState("Auditum Prompt Ready", "ok", `${srcLabel} · untrusted observation`);
+  },
+  onImportedAudio: async (data) => {
+    await refreshLibrary(false).catch(() => {});
+    const audioFiles = data?.import_result?.audio_files || [];
+    const metadataFiles = data?.import_result?.metadata_files || [];
+    if (audioFiles.length) {
+      const point = canvasBoardDefaultPoint();
+      const label = data?.genesis_id
+        ? `Auditum · ${String(data.genesis_id).slice(0, 17)}`
+        : "Auditum import";
+      canvasAddAudioReference(
+        {
+          audioPath: audioFiles[0],
+          metadataPath: metadataFiles[0] || "",
+          origin: "auditum",
+          label,
+        },
+        point,
+      );
+      canvasSaveState();
+      renderCanvas();
+    }
+  },
+  onStatus: (title, state, detail) => setState(title, state, detail),
+});
 if ($("canvasUploadInput")) $("canvasUploadInput").addEventListener("change", async (event) => {
   const position = canvasPendingSourcePosition ? { ...canvasPendingSourcePosition } : null;
   try {

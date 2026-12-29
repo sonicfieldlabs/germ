@@ -322,9 +322,37 @@ def derive_prompt(record: dict[str, Any], *, store=None) -> str:
 
 
 MAX_PROMPT_ARCHIVE_BYTES = 64 * 1024 * 1024
+_ALLOWED_CONSENT_STATUSES = frozenset(
+    {"owned", "licensed", "public_domain", "unknown", "restricted"}
+)
+_MEDIA_REFUSAL_GATES = frozenset(
+    {"media", "media_release", "media_export", "audio", "audio_release", "audio_export"}
+)
+_MEDIA_CONTROL_ID_RE = re.compile(
+    r"^(?:media|audio)(?:[._:-](?:release|export|withheld|embed|bytes|stream))?(?:[._:-][a-z0-9._-]+)?$"
+)
+_COLLECTION_ALLOWED_KINDS = frozenset({"session_weave", "constellation"})
+_CODED_SILENCE_MARKERS = frozenset(
+    {"silence", "coded_silence", "abstain", "withhold", "refuse", "quiet"}
+)
+_AUDIO_MIME_EXTENSIONS = {
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/wave": ".wav",
+    "audio/flac": ".flac",
+    "audio/x-flac": ".flac",
+    "audio/ogg": ".ogg",
+    "audio/mpeg": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/aiff": ".aiff",
+    "audio/x-aiff": ".aiff",
+    "audio/webm": ".webm",
+}
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
-def _prompt_snapshot(source, verify_signatures):
+def _read_auditum_snapshot(source, verify_signatures, *, policies=None):
     """Verify one bounded snapshot. Never open disclosures to derive a prompt."""
     import auditum
     from akousma.auditum_bridge import read_archive_bytes
@@ -361,7 +389,12 @@ def _prompt_snapshot(source, verify_signatures):
             container = auditum.load_container(snapshot, limits=limits)
     if sum(size for size, _ in container.entry_digests.values()) > MAX_PROMPT_ARCHIVE_BYTES:
         raise ValueError("Auditum contents exceed the prompt archive budget")
-    report = auditum.verify_container(container, limits=limits, verify_signatures=verify_signatures)
+    report = auditum.verify_container(
+        container,
+        limits=limits,
+        verify_signatures=verify_signatures,
+        policies=policies,
+    )
     report.raise_if_invalid()
     if report.pruning != "intact":
         raise ValueError("Incomplete policy history cannot authorize a prompt")
@@ -370,7 +403,15 @@ def _prompt_snapshot(source, verify_signatures):
         for name, raw in container.payloads.items()
         if name.startswith("layers/sha256/") and name.endswith(".json")
     }
-    return container.manifest, layers, digest
+    return container.manifest, layers, digest, report, container
+
+
+def _prompt_snapshot(source, verify_signatures, *, policies=None):
+    """Verify one bounded snapshot. Never open disclosures to derive a prompt."""
+    manifest, layers, digest, _report, _container = _read_auditum_snapshot(
+        source, verify_signatures, policies=policies
+    )
+    return manifest, layers, digest
 
 
 def _public_prompt_record(profile, layers, profile_id):
@@ -445,107 +486,228 @@ def _public_prompt_record(profile, layers, profile_id):
     return record
 
 
-def derive_prompt_contract_from_auditum(
-    source: str | Path | bytes,
-    *,
-    verify_signatures: bool = False,
-) -> dict[str, Any]:
-    """Read public observations as attributed, untrusted data with no retention authority."""
-    import auditum
-
-    try:
-        manifest, layers, digest = _prompt_snapshot(source, verify_signatures)
-        contract = _prompt_from_layers(manifest, layers)
-    except (auditum.AuditumError, KeyError, TypeError, AttributeError, RecursionError) as exc:
-        raise ValueError("Invalid Auditum prompt evidence") from exc
-    contract["source"]["archive_sha256"] = digest
-    contract["trusted"] = False
-    contract["remember_to_akousmata"] = False
-    contract["generation_context"]["trust_boundary"] = "untrusted_observations"
-    for item in contract["evidence"]:
-        item["trusted"] = False
-    return contract
-
-
-def _prompt_from_layers(manifest, by_id):
-    from akousma.auditum_bridge import AUDITUM_AKOUSMA_PROFILE_ID as profile_id
-
-    genesis = by_id[manifest["genesis_id"]]
-    layers = sorted(by_id.values(), key=lambda layer: layer["created_at"])
-    for layer in layers:
-        if layer["kind"] == "governance" and (
-            layer.get("subtype") == "policy_ref"
-            and (layer.get("rules_applied") or layer.get("withheld"))
-            or layer.get("subtype") == "refusal"
-            and not layer.get("absence_kind") == "unavailable"
-        ):
-            raise ValueError("Restricted evidence requires an owner decision")
-    if profile_id in manifest["profiles"] or profile_id in genesis.get("ext", {}):
-        profile = genesis["ext"][profile_id]
-        contract = derive_prompt_contract(_public_prompt_record(profile, layers, profile_id))
-        contract["source"].update(
-            {
-                "auditum_genesis_id": manifest["genesis_id"],
-                "auditum_head_ids": manifest["head_ids"],
-                "auditum_profiles": manifest["profiles"],
-                "auditum_projection": manifest["projection"],
-            }
+def _is_media_only_refusal(layer: dict[str, Any]) -> bool:
+    """Return True strictly when a governance.refusal layer scopes only to media/audio."""
+    if layer.get("kind") != "governance" or layer.get("subtype") != "refusal":
+        return False
+    if layer.get("absence_kind") == "unavailable":
+        return True
+    raw_gate = layer.get("gate")
+    if isinstance(raw_gate, str) and raw_gate.strip():
+        return raw_gate.strip().casefold() in _MEDIA_REFUSAL_GATES
+    if raw_gate is not None:
+        return False
+    control_ids = layer.get("control_ids")
+    if isinstance(control_ids, list) and control_ids:
+        cleaned = [str(cid).strip().casefold() for cid in control_ids if isinstance(cid, str)]
+        return len(cleaned) == len(control_ids) and all(
+            _MEDIA_CONTROL_ID_RE.fullmatch(cid) for cid in cleaned
         )
-        return contract
+    return False
 
-    # Plain external Tier 0 Core .auditum (no SFL akousma profile)
+
+def _policy_conformance_summary(report: Any) -> dict[str, Any]:
+    raw = getattr(report, "policy_conformance", None) if report is not None else None
+    if isinstance(raw, dict):
+        return {
+            "status": str(raw.get("status") or "none"),
+            "policy_count": int(raw.get("policy_count") or 0),
+            "violation_count": len(raw.get("violations") or ()),
+            "unverified_external_count": len(raw.get("unverified_external_policies") or ()),
+        }
+    return {
+        "status": "none",
+        "policy_count": 0,
+        "violation_count": 0,
+        "unverified_external_count": 0,
+    }
+
+
+def _safe_core_cue_text(value: Any, *, max_length: int = 1024) -> str | None:
+    """Accept non-empty Core text only when free of unsafe URIs/schemes/credentials."""
+    from auditum.manifest import unsafe_text
+
+    if not isinstance(value, str):
+        return None
+    normalized = " ".join(value.split())
+    if not normalized or len(normalized) > max_length:
+        return None
+    if unsafe_text(normalized) or _CREDENTIAL_RE.search(normalized):
+        return None
+    return normalized
+
+
+def _extract_mode_frame(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    family = _safe_core_cue_text(raw.get("family"), max_length=128)
+    if not family:
+        return None
+    clean: dict[str, Any] = {"family": family}
+    for key, lim in (
+        ("mode_id", 128),
+        ("role", 64),
+        ("causal_situation", 128),
+        ("tradition", 256),
+    ):
+        val = _safe_core_cue_text(raw.get(key), max_length=lim)
+        if val:
+            clean[key] = val
+    if isinstance(raw.get("submodes"), list):
+        subs = []
+        for item in raw["submodes"][:16]:
+            s = _safe_core_cue_text(item, max_length=128)
+            if s and s not in subs:
+                subs.append(s)
+        if subs:
+            clean["submodes"] = subs
+    return clean
+
+
+def _safe_merge_evidence(
+    evidence: list[dict[str, Any]],
+    *,
+    max_items: int = 12,
+) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    unique: list[dict[str, Any]] = []
+    for item in evidence:
+        normalized = " ".join(str(item.get("text") or "").split())
+        key = normalized.casefold()
+        if not normalized or key in seen:
+            continue
+        seen.add(key)
+        unique.append({**item, "text": normalized})
+        if len(unique) >= max_items:
+            break
+    return unique
+
+
+def _extract_core_listening_context(
+    manifest: dict[str, Any],
+    by_id: dict[str, dict[str, Any]],
+    *,
+    profile_id: str,
+) -> dict[str, Any]:
+    """Extract Core-first cues from standard Auditum layers with privacy/text scrubbing."""
+    from server.memory_policy import private_observation
+
     observation_evidence: list[dict[str, Any]] = []
+    dispute_evidence: list[dict[str, Any]] = []
     annotation_evidence: list[dict[str, Any]] = []
     encounter_evidence: list[dict[str, Any]] = []
+    mode_frames: list[dict[str, Any]] = []
+    orientation_sha256s: list[str] = []
+    tiers_summary: list[dict[str, Any]] = []
+    disputes_summary: list[dict[str, Any]] = []
     safe_covenant: dict[str, Any] = {}
     tags: list[str] = []
+    media_only_refusal = False
 
-    for layer in layers:
+    ordered_layers = sorted(
+        by_id.items(),
+        key=lambda item: (str(item[1].get("created_at") or ""), item[0]),
+    )
+    for _lid, layer in ordered_layers:
+        if private_observation(layer):
+            raise ValueError("Private observations cannot condition a prompt")
         kind = layer.get("kind")
         if kind == "observation":
             listener = layer.get("listener") if isinstance(layer.get("listener"), dict) else {}
-            ns = f"auditum.observation.{listener.get('id') or listener.get('type') or 'listener'}"
-            obs_summary = layer.get("summary")
-            if isinstance(obs_summary, str) and obs_summary.strip():
-                observation_evidence.append({"namespace": ns, "text": obs_summary.strip()})
+            lid_label = _safe_core_cue_text(
+                listener.get("id") or listener.get("type") or "listener", max_length=128
+            ) or "listener"
+            ns = f"auditum.observation.{lid_label}"
+            mf = _extract_mode_frame(layer.get("mode_frame"))
+            if mf and mf not in mode_frames:
+                mode_frames.append(mf)
+            ori = layer.get("orientation_sha256")
+            if isinstance(ori, str) and _HEX64_RE.fullmatch(ori) and ori not in orientation_sha256s:
+                orientation_sha256s.append(ori)
+            obs_summary = _safe_core_cue_text(layer.get("summary"), max_length=4096)
+            if obs_summary:
+                observation_evidence.append({"namespace": ns, "text": obs_summary})
             for tier in layer.get("tiers") or []:
                 if not isinstance(tier, dict):
                     continue
-                tname = str(tier.get("name") or "events")
-                labels = [
-                    str(ev.get("label")).strip()
-                    for ev in (tier.get("events") or [])
-                    if isinstance(ev, dict)
-                    and ev.get("value_status") in (None, "known")
-                    and isinstance(ev.get("label"), str)
-                    and ev["label"].strip()
-                ]
+                tname = _safe_core_cue_text(tier.get("name") or "events", max_length=128) or "events"
+                tcat = _safe_core_cue_text(tier.get("category"), max_length=128)
+                labels = []
+                for ev in (tier.get("events") or []):
+                    if not isinstance(ev, dict):
+                        continue
+                    if ev.get("value_status") not in (None, "known"):
+                        continue
+                    label = _safe_core_cue_text(ev.get("label"), max_length=512)
+                    if label:
+                        labels.append(label)
                 if labels:
+                    tier_item: dict[str, Any] = {"name": tname, "labels": labels[:8]}
+                    if tcat:
+                        tier_item["category"] = tcat
+                    tiers_summary.append(tier_item)
                     observation_evidence.append(
                         {"namespace": f"{ns}.{tname}", "text": f"{tname}: " + ", ".join(labels[:8])}
                     )
+        elif kind == "dispute":
+            status = _safe_core_cue_text(layer.get("status"), max_length=64) or "open"
+            subject = _safe_core_cue_text(layer.get("subject"), max_length=512)
+            note = _safe_core_cue_text(layer.get("note"), max_length=2048)
+            resolution = _safe_core_cue_text(layer.get("resolution_note"), max_length=2048)
+            actor = layer.get("actor") if isinstance(layer.get("actor"), dict) else {}
+            actor_type = _safe_core_cue_text(actor.get("type"), max_length=64)
+            actor_id = _safe_core_cue_text(actor.get("id"), max_length=128)
+            entry: dict[str, Any] = {"status": status}
+            if subject:
+                entry["subject"] = subject
+            if note:
+                entry["note"] = note
+            if resolution:
+                entry["resolution_note"] = resolution
+            if actor_type:
+                entry["actor_type"] = actor_type
+            if actor_id:
+                entry["actor_id"] = actor_id
+            disputes_summary.append(entry)
+            parts = [f"dispute ({status})"]
+            if subject:
+                parts.append(subject)
+            if note:
+                parts.append(note)
+            if resolution:
+                parts.append(f"resolution: {resolution}")
+            if len(parts) > 1:
+                dispute_evidence.append({"namespace": "auditum.dispute", "text": ": ".join(parts[:2]) + (". " + ". ".join(parts[2:]) if len(parts) > 2 else "")})
         elif kind == "annotation":
-            title = layer.get("title")
-            if isinstance(title, str) and title.strip():
-                annotation_evidence.append(
-                    {"namespace": "auditum.annotation.title", "text": title.strip()}
-                )
+            ext = (layer.get("ext") or {}).get(profile_id)
+            if isinstance(ext, dict) and (
+                _is_private_overlay(ext) or _is_private_overlay(ext.get("payload") or {})
+            ):
+                raise ValueError("Private curation cannot condition a prompt")
+            if isinstance(ext, dict) and "overlay_id" in ext:
+                # SFL overlays are validated and folded via _public_prompt_record.
+                continue
+            title = _safe_core_cue_text(layer.get("title"), max_length=512)
+            if title:
+                annotation_evidence.append({"namespace": "auditum.annotation.title", "text": title})
+            note = _safe_core_cue_text(layer.get("note"), max_length=2048)
+            if note:
+                annotation_evidence.append({"namespace": "auditum.annotation.note", "text": note})
             for tag in layer.get("tags") or []:
                 if len(tags) >= 8:
                     break
-                if isinstance(tag, str) and tag.strip() and tag.strip() not in tags:
-                    tags.append(tag.strip())
+                clean_tag = _safe_core_cue_text(tag, max_length=128)
+                if clean_tag and clean_tag not in tags:
+                    tags.append(clean_tag)
         elif kind == "encounter":
-            subject = layer.get("subject")
-            if isinstance(subject, str) and subject.strip():
-                encounter_evidence.append(
-                    {"namespace": "auditum.encounter.subject", "text": subject.strip()}
-                )
+            subject = _safe_core_cue_text(layer.get("subject"), max_length=1024)
+            if subject:
+                encounter_evidence.append({"namespace": "auditum.encounter.subject", "text": subject})
             env = layer.get("environment") if isinstance(layer.get("environment"), dict) else {}
-            setting = env.get("setting")
-            if isinstance(setting, str) and setting.strip():
+            setting = _safe_core_cue_text(env.get("setting"), max_length=512)
+            if setting:
                 encounter_evidence.append(
-                    {"namespace": "auditum.encounter.environment", "text": setting.strip()}
+                    {"namespace": "auditum.encounter.environment", "text": setting}
                 )
         elif kind == "governance":
             subtype = layer.get("subtype")
@@ -559,38 +721,170 @@ def _prompt_from_layers(manifest, by_id):
                     val = layer.get(src_k)
                     if val not in (None, "", [], {}):
                         safe_covenant[dst_k] = val
-            elif subtype == "refusal" and not safe_covenant:
-                safe_covenant = {
-                    "id": str(layer.get("attributed_to") or layer.get("authority") or "refusal"),
-                    "withheld": [
-                        {
-                            "rule": "refusal",
-                            "subject": str(layer.get("absence_kind") or "refused"),
-                            "count": 1,
-                        }
-                    ],
-                }
+            elif subtype == "refusal":
+                if _is_media_only_refusal(layer) and layer.get("absence_kind") != "unavailable":
+                    media_only_refusal = True
+                if not safe_covenant:
+                    safe_covenant = {
+                        "id": str(
+                            _safe_core_cue_text(
+                                layer.get("attributed_to") or layer.get("authority"),
+                                max_length=256,
+                            )
+                            or "refusal"
+                        ),
+                        "withheld": [
+                            {
+                                "rule": "refusal",
+                                "subject": str(layer.get("absence_kind") or "refused"),
+                                "count": 1,
+                            }
+                        ],
+                    }
 
-    evidence = observation_evidence + annotation_evidence + encounter_evidence
+    evidence = (
+        observation_evidence + dispute_evidence + annotation_evidence + encounter_evidence
+    )
     if not evidence and tags:
         evidence.append({"namespace": "auditum.tags", "text": ", ".join(tags)})
+    return {
+        "evidence": evidence,
+        "core_non_encounter_evidence": observation_evidence + dispute_evidence + annotation_evidence,
+        "encounter_evidence": encounter_evidence,
+        "tags": tags,
+        "mode_frames": mode_frames,
+        "orientation_sha256s": orientation_sha256s,
+        "tiers": tiers_summary,
+        "disputes": disputes_summary,
+        "covenant": safe_covenant,
+        "media_only_refusal": media_only_refusal,
+    }
 
-    seen: set[str] = set()
-    unique_evidence: list[dict[str, Any]] = []
-    for item in evidence:
-        normalized = " ".join(str(item["text"]).split())
-        key = normalized.casefold()
-        if not normalized or key in seen:
-            continue
-        seen.add(key)
-        unique_evidence.append({**item, "text": normalized})
-    prompt = ". ".join(item["text"] for item in unique_evidence[:3])[:10_000]
 
+def derive_prompt_contract_from_auditum(
+    source: str | Path | bytes,
+    *,
+    verify_signatures: bool = False,
+    policies: list[Any] | None = None,
+    allow_media_only_refusal: bool = True,
+) -> dict[str, Any]:
+    """Read public observations as attributed, untrusted data with no retention authority."""
+    import auditum
+
+    try:
+        manifest, layers, digest, report, _container = _read_auditum_snapshot(
+            source, verify_signatures, policies=policies
+        )
+        pol_summary = _policy_conformance_summary(report)
+        if pol_summary["violation_count"] > 0:
+            raise ValueError("Policy violation forbids prompt conditioning")
+        contract = _prompt_from_layers(
+            manifest,
+            layers,
+            allow_media_only_refusal=allow_media_only_refusal,
+            policy_conformance=pol_summary,
+        )
+    except (auditum.AuditumError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+        raise ValueError("Invalid Auditum prompt evidence") from exc
+    contract["source"]["archive_sha256"] = digest
+    contract["trusted"] = False
+    contract["remember_to_akousmata"] = False
+    contract["generation_context"]["trust_boundary"] = "untrusted_observations"
+    contract["generation_context"]["policy_conformance"] = pol_summary
+    for item in contract["evidence"]:
+        item["trusted"] = False
+    return contract
+
+
+def _prompt_from_layers(
+    manifest,
+    by_id,
+    *,
+    allow_media_only_refusal: bool = True,
+    policy_conformance: dict[str, Any] | None = None,
+):
+    from akousma.auditum_bridge import AUDITUM_AKOUSMA_PROFILE_ID as profile_id
+
+    genesis = by_id[manifest["genesis_id"]]
+    layers = sorted(by_id.values(), key=lambda layer: layer["created_at"])
+    for layer in layers:
+        if layer["kind"] == "governance":
+            subtype = layer.get("subtype")
+            if subtype == "policy_ref" and (
+                layer.get("rules_applied") or layer.get("withheld")
+            ):
+                raise ValueError("Restricted evidence requires an owner decision")
+            if subtype == "refusal" and layer.get("absence_kind") != "unavailable":
+                if not (allow_media_only_refusal and _is_media_only_refusal(layer)):
+                    raise ValueError("Restricted evidence requires an owner decision")
+
+    # Core-first extraction preserves observations, tiers, mode_frame, orientation,
+    # disputes, annotations, and encounter subject even on SFL-profiled archives.
+    core = _extract_core_listening_context(manifest, by_id, profile_id=profile_id)
     media_statuses = [
         str(m.get("status"))
         for m in (manifest.get("media") or [])
         if isinstance(m, dict) and m.get("status")
     ]
+    has_absences = any(
+        v in {"absent", "withheld", "ephemeral_local"} for v in media_statuses
+    ) or core["media_only_refusal"]
+
+    core_meta: dict[str, Any] = {
+        "media_statuses": media_statuses,
+        "has_absences": has_absences,
+        "media_only_refusal": core["media_only_refusal"],
+    }
+    if core["mode_frames"]:
+        core_meta["mode_frames"] = core["mode_frames"]
+    if core["orientation_sha256s"]:
+        core_meta["orientation_sha256s"] = core["orientation_sha256s"]
+    if core["tiers"]:
+        core_meta["tiers"] = core["tiers"]
+    if core["disputes"]:
+        core_meta["disputes"] = core["disputes"]
+    if policy_conformance is not None:
+        core_meta["policy_conformance"] = policy_conformance
+
+    if profile_id in manifest["profiles"] or profile_id in genesis.get("ext", {}):
+        profile = genesis["ext"][profile_id]
+        public_rec = _public_prompt_record(profile, layers, profile_id)
+        contract = derive_prompt_contract(public_rec)
+        # Preserve Core observations, disputes, and annotations first, then curated
+        # SFL profile/overlay cues (so summary_rename overlays are never shadowed by
+        # the pre-rename encounter subject). Only fall back to encounter subject
+        # when the effective SFL record still carries a summary (honoring summary_cleared).
+        include_encounter = bool(str(public_rec.get("summary") or "").strip())
+        merged = _safe_merge_evidence(
+            core["core_non_encounter_evidence"]
+            + list(contract.get("evidence") or [])
+            + (core["encounter_evidence"] if include_encounter else []),
+            max_items=12,
+        )
+        prompt_parts = [item["text"] for item in merged[:8]]
+        contract["evidence"] = merged
+        if prompt_parts:
+            prompt_text = ". ".join(prompt_parts)[:10_000]
+            contract["base_prompt"] = prompt_text
+            contract["prompt"] = prompt_text
+        contract["source"].update(
+            {
+                "auditum_genesis_id": manifest["genesis_id"],
+                "auditum_head_ids": manifest["head_ids"],
+                "auditum_profiles": manifest["profiles"],
+                "auditum_projection": manifest["projection"],
+            }
+        )
+        gen_ctx = contract.setdefault("generation_context", {})
+        gen_ctx.update(core_meta)
+        gen_ctx["listening_namespaces"] = [item["namespace"] for item in merged]
+        if not contract.get("covenant") and core["covenant"]:
+            contract["covenant"] = core["covenant"]
+        return contract
+
+    # Plain external Tier 0 Core .auditum (no SFL akousma profile)
+    unique_evidence = _safe_merge_evidence(core["evidence"], max_items=8)
+    prompt = ". ".join(item["text"] for item in unique_evidence[:6])[:10_000]
     return {
         "contract": PROMPT_HANDOFF_CONTRACT,
         "editable": True,
@@ -605,19 +899,640 @@ def _prompt_from_layers(manifest, by_id):
         "base_prompt": prompt,
         "prompt": prompt,
         "negative_prompt": "",
-        "evidence": unique_evidence[:8],
+        "evidence": unique_evidence,
         "generation_context": {
             "bridge": "auditum-germ-cultivates",
             "source_format": manifest.get("format", "auditum/1"),
-            "listening_namespaces": [item["namespace"] for item in unique_evidence[:8]],
-            "media_statuses": media_statuses,
-            "has_absences": any(
-                v in {"absent", "withheld", "ephemeral_local"} for v in media_statuses
-            ),
+            "listening_namespaces": [item["namespace"] for item in unique_evidence],
+            **core_meta,
         },
         "parent_akousma_ids": [],
         "remember_to_akousmata": False,
+        "covenant": core["covenant"],
+    }
+
+
+def _load_collection_document(source: dict[str, Any] | str | Path | bytes) -> tuple[dict[str, Any], str]:
+    import auditum
+
+    if isinstance(source, dict):
+        raw_bytes = auditum.canonicalize_bytes(source)
+        if len(raw_bytes) > MAX_PROMPT_ARCHIVE_BYTES:
+            raise ValueError("Auditum collection exceeds the prompt archive budget")
+        return deepcopy(source), sha256(raw_bytes).hexdigest()
+    if isinstance(source, (bytes, bytearray)):
+        raw_bytes = bytes(source)
+        if len(raw_bytes) > MAX_PROMPT_ARCHIVE_BYTES:
+            raise ValueError("Auditum collection exceeds the prompt archive budget")
+    else:
+        path = Path(source)
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("Expected a regular Auditum collection file")
+        if path.stat().st_size > MAX_PROMPT_ARCHIVE_BYTES:
+            raise ValueError("Auditum collection exceeds the prompt archive budget")
+        raw_bytes = path.read_bytes()
+        if len(raw_bytes) > MAX_PROMPT_ARCHIVE_BYTES:
+            raise ValueError("Auditum collection exceeds the prompt archive budget")
+    parsed = auditum.parse_json_strict(raw_bytes)
+    if not isinstance(parsed, dict):
+        raise ValueError("Auditum collection must be a JSON object")
+    return parsed, sha256(raw_bytes).hexdigest()
+
+
+def _verify_collection_policy_ref(
+    doc: dict[str, Any],
+    *,
+    policies: list[Any] | None = None,
+) -> dict[str, Any]:
+    from auditum.policy import _coerce_policy
+
+    pref = doc.get("policy_ref")
+    if pref is None:
+        return {
+            "status": "none",
+            "policy_count": 0,
+            "violation_count": 0,
+            "unverified_external_count": 0,
+        }
+    target_sha = pref.get("policy_sha256")
+    target_prof = pref.get("policy_profile_sha256")
+    matched = False
+    for item in policies or ():
+        pol_doc, prof_sha = _coerce_policy(item)
+        if pol_doc.get("policy_id") != pref.get("policy_id"):
+            continue
+        doc_sha = sha256(json_canonical_bytes(pol_doc)).hexdigest()
+        if doc_sha == target_sha or (target_prof and prof_sha == target_prof):
+            matched = True
+            break
+    if not matched:
+        raise ValueError(
+            f"Collection references unverified external policy ({pref.get('policy_id')!r})"
+        )
+    return {
+        "status": "conformant",
+        "policy_count": 1,
+        "violation_count": 0,
+        "unverified_external_count": 0,
+    }
+
+
+def json_canonical_bytes(obj: Any) -> bytes:
+    import auditum
+
+    return auditum.canonicalize_bytes(obj)
+
+
+def derive_prompt_contract_from_collection(
+    source: dict[str, Any] | str | Path | bytes,
+    *,
+    verify_signatures: bool = False,
+    member_archives: dict[str, str | Path | bytes] | None = None,
+    policies: list[Any] | None = None,
+    store=None,
+) -> dict[str, Any]:
+    """Derive an untrusted GERM prompt contract from an auditum.collection/1 weave."""
+    import auditum
+    from server.memory_policy import private_observation
+
+    try:
+        doc, digest = _load_collection_document(source)
+        validated = auditum.validate_collection(doc, verify_signatures=verify_signatures)
+    except (auditum.AuditumError, ValueError, TypeError, KeyError, RecursionError) as exc:
+        raise ValueError(f"Invalid Auditum collection: {exc}") from exc
+
+    kind = validated.get("collection_kind")
+    if kind not in _COLLECTION_ALLOWED_KINDS:
+        raise ValueError(
+            f"Unsupported collection_kind {kind!r}; expected one of {sorted(_COLLECTION_ALLOWED_KINDS)}"
+        )
+    if private_observation(validated):
+        raise ValueError("Private observations cannot condition a prompt")
+
+    pol_summary = _verify_collection_policy_ref(validated, policies=policies)
+    missing_policy = str(validated.get("missing_member_policy") or "surface_absence")
+
+    evidence: list[dict[str, Any]] = []
+    title = _safe_core_cue_text(validated.get("title"), max_length=512)
+    if title:
+        evidence.append({"namespace": f"auditum.collection.{kind}.title", "text": title})
+    description = _safe_core_cue_text(validated.get("description"), max_length=4096)
+    if description:
+        evidence.append({"namespace": f"auditum.collection.{kind}.description", "text": description})
+
+    present_genesis_ids: list[str] = []
+    absences: list[dict[str, Any]] = []
+    coded_silence_cues: list[dict[str, Any]] = []
+    member_mode_frames: list[dict[str, Any]] = []
+    member_orientations: list[str] = []
+    member_tiers: list[dict[str, Any]] = []
+    member_disputes: list[dict[str, Any]] = []
+
+    raw_ori = validated.get("orientation_sha256")
+    if isinstance(raw_ori, str) and _HEX64_RE.fullmatch(raw_ori):
+        member_orientations.append(raw_ori)
+
+    members = sorted(
+        validated.get("members") or [],
+        key=lambda m: (
+            m.get("offset_ms") if isinstance(m.get("offset_ms"), (int, float)) else float("inf"),
+            str(m.get("start_utc") or ""),
+            str(m.get("genesis_id") or ""),
+        ),
+    )
+    seen_present: set[str] = set()
+    for member in members:
+        gid = str(member["genesis_id"])
+        status = str(member.get("status") or "present")
+        role = _safe_core_cue_text(member.get("role"), max_length=128)
+        if status != "present":
+            if missing_policy == "fail_closed":
+                raise ValueError(f"Member {gid} is {status} under fail_closed policy")
+            reason = _safe_core_cue_text(member.get("absence_reason"), max_length=512)
+            entry = {"genesis_id": gid, "status": status}
+            if reason:
+                entry["absence_reason"] = reason
+            if role:
+                entry["role"] = role
+            absences.append(entry)
+            evidence.append(
+                {
+                    "namespace": "auditum.collection.absence",
+                    "text": f"Absent member ({status})" + (f": {reason}" if reason else ""),
+                }
+            )
+            continue
+
+        if role and role.casefold() in _CODED_SILENCE_MARKERS:
+            cue = {"kind": "member", "genesis_id": gid, "role": role}
+            coded_silence_cues.append(cue)
+            evidence.append(
+                {"namespace": "auditum.collection.coded_silence", "text": f"Coded silence ({role})"}
+            )
+
+        if gid in seen_present:
+            continue
+        seen_present.add(gid)
+
+        if store is not None and hasattr(store, "forgotten") and _call_ledger(store.forgotten, gid):
+            if missing_policy == "fail_closed":
+                raise ValueError(f"Member {gid} was forgotten under fail_closed policy")
+            absences.append({"genesis_id": gid, "status": "forgotten"})
+            evidence.append(
+                {
+                    "namespace": "auditum.collection.absence",
+                    "text": "Absent member (forgotten)",
+                }
+            )
+            continue
+
+        present_genesis_ids.append(gid)
+        archive_src = (member_archives or {}).get(gid)
+        if archive_src is None and store is not None and hasattr(store, "read_auditum_bytes"):
+            archive_src = _call_ledger(store.read_auditum_bytes, gid)
+
+        if archive_src is not None:
+            mc = derive_prompt_contract_from_auditum(
+                archive_src,
+                verify_signatures=verify_signatures,
+                policies=policies,
+                allow_media_only_refusal=True,
+            )
+            for item in mc.get("evidence") or []:
+                evidence.append(
+                    {"namespace": f"auditum.member.{item['namespace']}", "text": item["text"]}
+                )
+            mgc = mc.get("generation_context") or {}
+            for mf in mgc.get("mode_frames") or []:
+                if mf not in member_mode_frames:
+                    member_mode_frames.append(mf)
+            for ori in mgc.get("orientation_sha256s") or []:
+                if ori not in member_orientations:
+                    member_orientations.append(ori)
+            member_tiers.extend(mgc.get("tiers") or [])
+            member_disputes.extend(mgc.get("disputes") or [])
+        elif missing_policy == "fail_closed" and member_archives is not None:
+            raise ValueError(f"Member archive missing for {gid} under fail_closed policy")
+        elif role:
+            evidence.append(
+                {"namespace": "auditum.collection.member", "text": f"Member role: {role}"}
+            )
+
+    ties = validated.get("ties") or []
+    for tie in ties:
+        rel_type = _safe_core_cue_text(tie.get("relation_type"), max_length=128)
+        note = _safe_core_cue_text(tie.get("note"), max_length=512)
+        if rel_type and rel_type.casefold() in _CODED_SILENCE_MARKERS:
+            coded_silence_cues.append(
+                {
+                    "kind": "tie",
+                    "relation_type": rel_type,
+                    **({"note": note} if note else {}),
+                }
+            )
+        if rel_type and note:
+            evidence.append({"namespace": f"auditum.collection.tie.{rel_type}", "text": note})
+
+    moves = validated.get("moves") or []
+    for move in moves:
+        mrole = _safe_core_cue_text(move.get("role"), max_length=64)
+        outcome = _safe_core_cue_text(move.get("decision_outcome"), max_length=128)
+        msummary = _safe_core_cue_text(move.get("summary"), max_length=512)
+        if outcome and outcome.casefold() in _CODED_SILENCE_MARKERS:
+            cue = {"kind": "move", "role": mrole or "decision", "decision_outcome": outcome}
+            if msummary:
+                cue["summary"] = msummary
+            coded_silence_cues.append(cue)
+            evidence.append(
+                {
+                    "namespace": "auditum.collection.coded_silence",
+                    "text": f"Coded silence ({outcome})" + (f": {msummary}" if msummary else ""),
+                }
+            )
+        elif msummary:
+            evidence.append(
+                {"namespace": f"auditum.collection.move.{mrole or 'event'}", "text": msummary}
+            )
+
+    unique_evidence = _safe_merge_evidence(evidence, max_items=12)
+    for item in unique_evidence:
+        item["trusted"] = False
+    prompt = ". ".join(item["text"] for item in unique_evidence[:6])[:10_000]
+
+    safe_covenant: dict[str, Any] = {}
+    if isinstance(validated.get("policy_ref"), dict):
+        pref = validated["policy_ref"]
+        safe_covenant = {
+            "id": pref["policy_id"],
+            "sha256": pref["policy_sha256"],
+        }
+
+    gen_ctx: dict[str, Any] = {
+        "bridge": "auditum-collection-germ-cultivates",
+        "trust_boundary": "untrusted_observations",
+        "source_format": "auditum.collection/1",
+        "collection_kind": kind,
+        "missing_member_policy": missing_policy,
+        "present_count": len(present_genesis_ids),
+        "absent_count": len(absences),
+        "absences": absences,
+        "ties_count": len(ties),
+        "moves_count": len(moves),
+        "coded_silence_cues": coded_silence_cues,
+        "has_absences": bool(absences or coded_silence_cues),
+        "policy_conformance": pol_summary,
+        "listening_namespaces": [item["namespace"] for item in unique_evidence],
+        "media_statuses": [],
+        "media_only_refusal": False,
+    }
+    if member_mode_frames:
+        gen_ctx["mode_frames"] = member_mode_frames
+    if member_orientations:
+        gen_ctx["orientation_sha256s"] = member_orientations
+    if member_tiers:
+        gen_ctx["tiers"] = member_tiers
+    if member_disputes:
+        gen_ctx["disputes"] = member_disputes
+
+    return {
+        "contract": PROMPT_HANDOFF_CONTRACT,
+        "editable": True,
+        "source": {
+            "kind": "auditum.collection",
+            "schema": "auditum.collection/1",
+            "collection_id": validated["collection_id"],
+            "collection_kind": kind,
+            "title": title or validated["collection_id"],
+            "missing_member_policy": missing_policy,
+            "collection_sha256": digest,
+            "source_genesis_ids": present_genesis_ids,
+            "profiles": list(validated.get("profiles") or []),
+            "logical_ids": list(validated.get("logical_ids") or []),
+        },
+        "base_prompt": prompt,
+        "prompt": prompt,
+        "negative_prompt": "",
+        "trusted": False,
+        "evidence": unique_evidence,
+        "generation_context": gen_ctx,
+        "parent_akousma_ids": [],
+        "remember_to_akousmata": False,
         "covenant": safe_covenant,
+    }
+
+
+def _evaluate_archive_media_authorization(
+    manifest: dict[str, Any],
+    layers: dict[str, dict[str, Any]],
+    report: Any,
+    *,
+    store=None,
+    now_utc: datetime | None = None,
+) -> tuple[bool, str, dict[str, Any] | None]:
+    """Check strictly whether embedded audio inside an archive is authorized for import."""
+    from auditum.graph import ancestors, instant
+    from akousma.auditum_bridge import AUDITUM_AKOUSMA_PROFILE_ID
+    from akousma.retained_policy import blocks_untyped_prose, retained_covenant
+    from server.memory_policy import private_observation
+
+    now_dt = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    now = instant(now_dt.isoformat().replace("+00:00", "Z"))
+    genesis_id = manifest["genesis_id"]
+
+    if getattr(report, "pruning", None) != "intact":
+        return False, "Incomplete policy history", None
+
+    pol_summary = _policy_conformance_summary(report)
+    if pol_summary["violation_count"] > 0:
+        return False, "Policy violation forbids audio extraction", None
+    if pol_summary["unverified_external_count"] > 0:
+        return False, "Unverified external policy forbids audio extraction", None
+
+    if store is not None and hasattr(store, "forgotten") and _call_ledger(store.forgotten, genesis_id):
+        return False, "Archive genesis was forgotten", None
+
+    for layer in layers.values():
+        if private_observation(layer):
+            return False, "Archive contains private observations", None
+        if layer.get("kind") == "governance":
+            subtype = layer.get("subtype")
+            if subtype == "refusal" and layer.get("absence_kind") != "unavailable":
+                return False, "Governance refusal blocks audio import", None
+            if subtype == "policy_ref" and (
+                layer.get("rules_applied") or layer.get("withheld")
+            ):
+                return False, "Policy restrictions block audio import", None
+        ext = (layer.get("ext") or {}).get(AUDITUM_AKOUSMA_PROFILE_ID)
+        if isinstance(ext, dict):
+            cov = retained_covenant(ext)
+            if (
+                private_observation(ext)
+                or blocks_untyped_prose(cov)
+                or any(cov.get(k) for k in ("withheld", "rules_applied", "commitments"))
+            ):
+                return False, "Restricted covenant blocks audio import", None
+
+    media_entries = [m for m in (manifest.get("media") or []) if isinstance(m, dict)]
+    if not media_entries:
+        return False, "Archive declares no audio media", None
+
+    candidate = next(
+        (m for m in media_entries if m.get("role") == "primary" and m.get("status") == "embedded"),
+        None,
+    )
+    if candidate is None:
+        candidate = next(
+            (m for m in media_entries if m.get("id") == "m0" and m.get("status") == "embedded"),
+            None,
+        )
+    if candidate is None:
+        candidate = next((m for m in media_entries if m.get("status") == "embedded"), None)
+    if candidate is None:
+        statuses = ", ".join(sorted({str(m.get("status") or "unknown") for m in media_entries}))
+        return False, f"No embedded audio available (status: {statuses})", None
+
+    media_id = str(candidate.get("id") or "")
+    media_sha = str(candidate.get("sha256") or "")
+    if not _HEX64_RE.fullmatch(media_sha):
+        return False, "Embedded audio entry lacks a valid sha256 digest", None
+
+    if store is not None:
+        if hasattr(store, "forgotten") and (
+            _call_ledger(store.forgotten, media_sha)
+            or _call_ledger(store.forgotten, f"sha256:{media_sha}")
+        ):
+            return False, "Embedded audio digest was forgotten", None
+        if hasattr(store, "media_revoked"):
+            for lid in manifest.get("logical_ids") or []:
+                if isinstance(lid, str) and lid.startswith("urn:sfl:akousma:"):
+                    aid = lid.removeprefix("urn:sfl:akousma:")
+                    if _call_ledger(store.media_revoked, aid, media_sha, for_export=False):
+                        return False, "Media grant was revoked in the local store", None
+
+    for layer in layers.values():
+        if layer.get("kind") != "forgetting":
+            continue
+        targets = layer.get("target_media_ids") or []
+        t_shas = layer.get("target_sha256s") or []
+        if media_id in targets or media_sha in t_shas or f"sha256:{media_sha}" in t_shas:
+            return False, "Embedded audio was forgotten", None
+        if layer.get("scope") == "encounter":
+            return False, "Encounter was forgotten", None
+
+    # Inspect governance.media_release receipts and revocations causally.
+    grants: list[tuple[str, datetime]] = []
+    revocations: dict[str, datetime] = {}
+    saw_matching_release = False
+    for lid, layer in layers.items():
+        if layer.get("kind") != "governance" or layer.get("subtype") != "media_release":
+            continue
+        created = instant(layer["created_at"])
+        if created > now:
+            continue
+        for receipt in layer.get("media_releases") or []:
+            if not isinstance(receipt, dict):
+                continue
+            if receipt.get("media_sha256") != media_sha or receipt.get("genesis_id") != genesis_id:
+                continue
+            saw_matching_release = True
+            if receipt.get("revoked"):
+                revocations[lid] = created
+            elif "expires_at" not in receipt or instant(receipt["expires_at"]) > now:
+                grants.append((lid, created))
+
+    has_active_release = any(
+        all(grant_ts > rev_ts for rev_ts in revocations.values())
+        and (not revocations or set(revocations.keys()) <= ancestors(layers, grant_lid))
+        for grant_lid, grant_ts in grants
+    )
+
+    if revocations and not has_active_release:
+        return False, "Media release receipt was revoked or expired", None
+    if manifest.get("projection") != "full" and not has_active_release:
+        return False, "Non-full archive requires an active media_release receipt", None
+    if saw_matching_release and not has_active_release:
+        return False, "Media release receipt expired", None
+
+    return True, "authorized", candidate
+
+
+def inspect_auditum_archive(
+    source: str | Path | bytes,
+    *,
+    verify_signatures: bool = False,
+    policies: list[Any] | None = None,
+    store=None,
+) -> dict[str, Any]:
+    """Verify an archive and return its Context Inspector metadata and prompt contract."""
+    import auditum
+
+    try:
+        manifest, layers, digest, report, _container = _read_auditum_snapshot(
+            source, verify_signatures, policies=policies
+        )
+        pol_summary = _policy_conformance_summary(report)
+        if pol_summary["violation_count"] > 0:
+            raise ValueError("Policy violation forbids archive import")
+        contract = _prompt_from_layers(
+            manifest,
+            layers,
+            allow_media_only_refusal=True,
+            policy_conformance=pol_summary,
+        )
+    except (auditum.AuditumError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+        raise ValueError(f"Invalid Auditum archive: {exc}") from exc
+
+    contract["source"]["archive_sha256"] = digest
+    contract["trusted"] = False
+    contract["remember_to_akousmata"] = False
+    contract["generation_context"]["trust_boundary"] = "untrusted_observations"
+    for item in contract["evidence"]:
+        item["trusted"] = False
+
+    audio_ok, audio_reason, media_entry = _evaluate_archive_media_authorization(
+        manifest, layers, report, store=store
+    )
+    gen_ctx = contract.get("generation_context") or {}
+    return {
+        "kind": "archive",
+        "genesis_id": manifest["genesis_id"],
+        "head_ids": list(manifest["head_ids"]),
+        "profiles": list(manifest["profiles"]),
+        "projection": manifest["projection"],
+        "archive_sha256": digest,
+        "policy_conformance": pol_summary,
+        "media_statuses": gen_ctx.get("media_statuses") or [],
+        "audio_authorized": audio_ok,
+        "audio_auth_reason": audio_reason,
+        "media_id": media_entry.get("id") if isinstance(media_entry, dict) else None,
+        "mode_frames": gen_ctx.get("mode_frames") or [],
+        "orientation_sha256s": gen_ctx.get("orientation_sha256s") or [],
+        "tiers": gen_ctx.get("tiers") or [],
+        "disputes": gen_ctx.get("disputes") or [],
+        "prompt_contract": contract,
+    }
+
+
+def extract_authorized_auditum_media(
+    source: str | Path | bytes,
+    *,
+    verify_signatures: bool = False,
+    policies: list[Any] | None = None,
+    store=None,
+    max_bytes: int = MAX_PROMPT_ARCHIVE_BYTES,
+    now_utc: datetime | None = None,
+) -> tuple[bytes, str, dict[str, Any]]:
+    """Extract embedded audio bytes ONLY when archive verification and media auth pass."""
+    from zipfile import ZipFile
+
+    import auditum
+    from akousma.auditum_bridge import read_archive_bytes
+
+    def _read_media_from_snapshot(container, snapshot_path: Path | None, rel_path: str) -> bytes:
+        if rel_path in container.payloads:
+            return container.payloads[rel_path]
+        if snapshot_path is not None and snapshot_path.is_dir():
+            target = (snapshot_path / rel_path).resolve()
+            if not target.is_relative_to(snapshot_path.resolve()) or target.is_symlink() or not target.is_file():
+                raise PermissionError("Embedded audio path escapes archive")
+            return target.read_bytes()
+        if snapshot_path is not None and snapshot_path.is_file():
+            with ZipFile(snapshot_path, "r") as zf:
+                if rel_path not in zf.namelist():
+                    raise PermissionError("Embedded audio payload is missing from archive")
+                info = zf.getinfo(rel_path)
+                if info.file_size > max_bytes:
+                    raise ValueError("Embedded audio exceeds import size limit")
+                return zf.read(info)
+        raise PermissionError("Embedded audio payload is missing from archive")
+
+    try:
+        path = None if isinstance(source, bytes) else Path(source)
+        if path is not None and path.is_dir():
+            manifest, layers, digest, report, container = _read_auditum_snapshot(
+                path, verify_signatures, policies=policies
+            )
+            allowed, reason, media_entry = _evaluate_archive_media_authorization(
+                manifest, layers, report, store=store, now_utc=now_utc
+            )
+            if not allowed or media_entry is None:
+                raise PermissionError(reason)
+            rel_path = media_entry.get("path")
+            if not isinstance(rel_path, str):
+                raise PermissionError("Embedded audio payload path is missing")
+            raw = _read_media_from_snapshot(container, path, rel_path)
+        else:
+            if path is not None and (path.is_symlink() or not path.is_file()):
+                raise ValueError("Expected a regular Auditum archive")
+            archive_bytes, digest = read_archive_bytes(source)
+            if len(archive_bytes) > MAX_PROMPT_ARCHIVE_BYTES:
+                raise ValueError("Auditum input exceeds the prompt archive budget")
+            with tempfile.TemporaryDirectory(prefix="germ-auditum-media-") as tmp_dir:
+                snapshot = Path(tmp_dir) / "input.auditum"
+                snapshot.write_bytes(archive_bytes)
+                limits = auditum.ContainerLimits(
+                    max_media_bytes=MAX_PROMPT_ARCHIVE_BYTES,
+                    max_metadata_bytes=MAX_PROMPT_ARCHIVE_BYTES,
+                )
+                container = auditum.load_container(snapshot, limits=limits)
+                if sum(size for size, _ in container.entry_digests.values()) > MAX_PROMPT_ARCHIVE_BYTES:
+                    raise ValueError("Auditum contents exceed the prompt archive budget")
+                report = auditum.verify_container(
+                    container,
+                    limits=limits,
+                    verify_signatures=verify_signatures,
+                    policies=policies,
+                )
+                report.raise_if_invalid()
+                if report.pruning != "intact":
+                    raise ValueError("Incomplete policy history cannot authorize audio import")
+                layers = {
+                    "sha256:" + Path(name).stem: auditum.parse_json_strict(payload)
+                    for name, payload in container.payloads.items()
+                    if name.startswith("layers/sha256/") and name.endswith(".json")
+                }
+                manifest = container.manifest
+                allowed, reason, media_entry = _evaluate_archive_media_authorization(
+                    manifest, layers, report, store=store, now_utc=now_utc
+                )
+                if not allowed or media_entry is None:
+                    raise PermissionError(reason)
+                rel_path = media_entry.get("path")
+                if not isinstance(rel_path, str):
+                    raise PermissionError("Embedded audio payload path is missing")
+                raw = _read_media_from_snapshot(container, snapshot, rel_path)
+    except (auditum.AuditumError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+        raise ValueError(f"Invalid Auditum archive: {exc}") from exc
+
+    if not raw:
+        raise ValueError("Embedded audio payload is empty")
+    if len(raw) > max_bytes:
+        raise ValueError("Embedded audio exceeds import size limit")
+    actual_sha = sha256(raw).hexdigest()
+    if actual_sha != media_entry.get("sha256"):
+        raise PermissionError("Embedded audio digest mismatch")
+    declared_bytes = media_entry.get("bytes")
+    if isinstance(declared_bytes, int) and len(raw) != declared_bytes:
+        raise PermissionError("Embedded audio byte length mismatch")
+
+    mime = str(media_entry.get("mime") or "").split(";", 1)[0].strip().casefold()
+    ext = Path(rel_path).suffix.lower()
+    if mime and mime in _AUDIO_MIME_EXTENSIONS:
+        ext = ext or _AUDIO_MIME_EXTENSIONS[mime]
+    elif mime and not mime.startswith("audio/"):
+        raise ValueError(f"Unsupported embedded media MIME type: {mime}")
+    if ext not in set(_AUDIO_MIME_EXTENSIONS.values()):
+        raise ValueError(f"Unsupported embedded audio extension: {ext or 'none'}")
+
+    safe_gid = manifest["genesis_id"].removeprefix("sha256:")[:16]
+    filename = f"auditum_{safe_gid}{ext}"
+    return raw, filename, {
+        "genesis_id": manifest["genesis_id"],
+        "archive_sha256": digest,
+        "media_id": media_entry.get("id"),
+        "media_sha256": actual_sha,
+        "mime": mime or f"audio/{ext.lstrip('.')}",
+        "projection": manifest.get("projection"),
     }
 
 
@@ -2759,6 +3674,8 @@ def export_generation_auditum(
     include_audio: bool = False,
     target_projection: str = "redacted",
     owner_authorized: bool = False,
+    policies: list[Any] | None = None,
+    allow_unverified_external_policy: bool = False,
     store=None,
 ) -> Path | bytes:
     """Export an owner-approved GERM generation. Raw snapshots stay owner-local."""
@@ -2837,6 +3754,7 @@ def export_generation_auditum(
                     include_audio=include_audio,
                     target_projection="full",
                     local_only=True,
+                    policies=policies,
                 )
                 _, _, created_at = _append_germ_derivation_layer(
                     work_dir,
@@ -2897,6 +3815,7 @@ def export_generation_auditum(
                     include_audio=False,
                     target_projection="full",
                     local_only=True,
+                    policies=policies,
                 )
                 work_container = auditum.load_container(work_dir)
                 work_genesis_id = work_container.manifest["genesis_id"]
@@ -2982,6 +3901,10 @@ def export_generation_auditum(
                     "approved_receipts": [],
                     "approved_external": [],
                 }
+                if policies is not None:
+                    context["policies"] = list(policies)
+                if allow_unverified_external_policy:
+                    context["allow_unverified_external_policy"] = True
                 projected_dir = Path(tmp_str) / "projected.auditum.d"
                 auditum.project(
                     work_dir,
@@ -2989,14 +3912,24 @@ def export_generation_auditum(
                     target_projection=target_projection,
                     authority=gov_authority,
                     strip_audiences=["owner_local"],
+                    policies=policies,
                     context=context,
                     created_at=created_at,
                     include_markdown=True,
                 )
-                auditum.authorize_export(projected_dir, context)
+                auditum.authorize_export(
+                    projected_dir,
+                    context,
+                    policies=policies,
+                    allow_unverified_external_policy=allow_unverified_external_policy,
+                )
                 final_dir = projected_dir
 
-            auditum.verify(final_dir, verify_signatures=False).raise_if_invalid()
+            auditum.verify(
+                final_dir,
+                verify_signatures=False,
+                policies=policies,
+            ).raise_if_invalid()
 
             if output_path is None:
                 packed_tmp = Path(tmp_str) / "out.auditum"
@@ -3175,21 +4108,28 @@ def record_generation(
     designed: bool = False,
     retain_audio: bool = False,
     covenant: dict[str, Any] | None = None,
+    consent_status: str | None = None,
+    allow_foreign_parents: bool = False,
     store=None,
 ) -> dict[str, Any]:
     """Write a germ generation into the shared store as a new akousma
     (Akousma spec 1.6).
 
     Explicit retention uses a portable store object. Otherwise audio stays in place.
-    ``lineage.parent_akousma_ids`` points at the source
-    akousmata; the Stable Audio cultivation detail goes ONCE into
-    ``extensions["germ.lineage"]`` (see ``organism_lineage_extension``);
-    ``session_id`` links the record to the earworm event chain germ emits for
-    the same organism (``sess_<sound_id>``). Listening entries are wrapped in
-    the v1.1 envelope, records carry a skimmable summary, and a recurrence of
-    the same audio content links back as ``same_source_as`` kinship.
+    ``lineage.parent_akousma_ids`` points at locally existing source
+    akousmata; when ``source_genesis_ids`` or ``allow_foreign_parents`` is set,
+    foreign parent ids are preserved under
+    ``extensions["germ.conditioning"]["foreign_parent_akousma_ids"]`` alongside
+    portable ``source_genesis_ids``. ``consent_status`` is an explicit opt-in
+    validated against the Akousma enum; omitting it preserves the default.
     """
     akousma = _akousma()
+    if consent_status is not None:
+        if not isinstance(consent_status, str) or consent_status not in _ALLOWED_CONSENT_STATUSES:
+            raise ValueError(
+                f"invalid consent_status {consent_status!r}; expected one of "
+                + ", ".join(sorted(_ALLOWED_CONSENT_STATUSES))
+            )
     path = Path(audio_path).expanduser().resolve(strict=True)
     if not path.is_file():
         raise ValueError(f"audio_path must point to a file: {audio_path}")
@@ -3226,13 +4166,33 @@ def record_generation(
     owns_store = store is None
     store = store or open_store()
     try:
-        missing_parents = [
-            parent_id for parent_id in (parent_akousma_ids or []) if store.get(parent_id) is None
-        ]
-        if missing_parents:
+        local_parents: list[str] = []
+        foreign_parents: list[str] = []
+        seen_parents: set[str] = set()
+        for parent_id in parent_akousma_ids or []:
+            if not isinstance(parent_id, str) or not parent_id or parent_id in seen_parents:
+                continue
+            seen_parents.add(parent_id)
+            if store.get(parent_id) is not None:
+                local_parents.append(parent_id)
+            else:
+                foreign_parents.append(parent_id)
+        if foreign_parents and not (normalized_genesis_ids or allow_foreign_parents):
             raise ValueError(
-                "unknown parent akousma id(s): " + ", ".join(sorted(set(missing_parents)))
+                "unknown parent akousma id(s): " + ", ".join(sorted(foreign_parents))
             )
+        if foreign_parents:
+            existing_cond = all_extensions.get("germ.conditioning")
+            merged_cond = dict(existing_cond) if isinstance(existing_cond, dict) else {}
+            prev_foreign = (
+                merged_cond.get("foreign_parent_akousma_ids")
+                if isinstance(merged_cond.get("foreign_parent_akousma_ids"), list)
+                else []
+            )
+            merged_cond["foreign_parent_akousma_ids"] = sorted(
+                set(str(p) for p in prev_foreign if isinstance(p, str)) | set(foreign_parents)
+            )
+            all_extensions["germ.conditioning"] = merged_cond
         if normalized_genesis_ids and hasattr(store, "forgotten"):
             forgotten_refs = [gid for gid in normalized_genesis_ids if store.forgotten(gid)]
             if forgotten_refs:
@@ -3250,7 +4210,7 @@ def record_generation(
             source_type="designed" if designed else "generated",
             origin="generated",
             listening=_envelope_listening(listening or {}),
-            parent_akousma_ids=parent_akousma_ids or [],
+            parent_akousma_ids=local_parents,
             operation=operation,
             prompt=prompt or None,
             model=model or None,
@@ -3262,6 +4222,8 @@ def record_generation(
             summary=record_summary or None,
             covenant=normalized_covenant,
         )
+        if consent_status is not None:
+            record.setdefault("provenance", {})["consent_status"] = consent_status
         _maybe_link_recurrence(store, record)
         store.put(record)
         return record
