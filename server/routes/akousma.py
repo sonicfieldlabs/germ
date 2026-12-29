@@ -30,6 +30,8 @@ import auditum
 from fastapi import APIRouter, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import Field
+from starlette.datastructures import UploadFile as FormUpload
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from server.akousma_store import (
     MAX_PROMPT_ARCHIVE_BYTES,
@@ -39,6 +41,7 @@ from server.akousma_store import (
     derive_prompt_contract_from_collection,
     export_generation_auditum,
     import_auditum_snapshot,
+    index_collection_member_archives,
     open_store,
     record_generation,
     resolve_audio_path,
@@ -286,55 +289,60 @@ _RAW_AUDITUM_CONTENT_TYPES = frozenset(
 )
 
 
+async def _bounded_upload(request: Request, limit: int):
+    """Count the entire request before spooling, including chunked multipart bodies."""
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(413, "Auditum upload exceeds the import size limit")
+        yield chunk
+
+
 @router.post("/akousma/auditum/import")
 async def import_auditum_archive(request: Request) -> dict[str, Any]:
     _require_owner_auth(request)
     limit = min(settings.max_upload_bytes, MAX_PROMPT_ARCHIVE_BYTES)
     content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     filename_lower = ""
+    member_files: list[bytes] = []
 
     if content_type == "multipart/form-data":
-        form = await request.form()
-        upload = form.get("file")
-        if upload is None or not hasattr(upload, "read"):
-            await form.close()
-            raise HTTPException(400, "Missing multipart file field")
-        mode = str(form.get("mode", "prompt") or "prompt").strip()
-        verify_signatures = _parse_bool_flag(
-            form.get("verify_signatures", "false"), field_name="verify_signatures"
+        # One manifest plus at most 128 exported Khipu encounters.
+        parser = MultiPartParser(
+            request.headers, _bounded_upload(request, limit), max_files=129, max_fields=2
         )
-        filename_lower = str(getattr(upload, "filename", "") or "").lower()
-        chunks: list[bytes] = []
-        total = 0
         try:
-            while True:
-                chunk = await upload.read(1024 * 1024)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > limit:
-                    raise HTTPException(413, "Auditum upload exceeds the import size limit")
-                chunks.append(chunk)
+            form = await parser.parse()
+        except MultiPartException as exc:
+            raise HTTPException(400, "Invalid Auditum multipart upload") from exc
+        try:
+            upload = form.get("file")
+            if not isinstance(upload, FormUpload) or len(form.getlist("file")) != 1:
+                raise HTTPException(400, "Expected one multipart file field")
+            if form.keys() - {"file", "member_files", "mode", "verify_signatures"}:
+                raise HTTPException(400, "Unexpected multipart field")
+            if any(len(form.getlist(key)) > 1 for key in ("mode", "verify_signatures")):
+                raise HTTPException(400, "Duplicate Auditum import option")
+            mode = str(form.get("mode", "prompt") or "prompt").strip()
+            verify_signatures = _parse_bool_flag(
+                form.get("verify_signatures", "false"), field_name="verify_signatures"
+            )
+            filename_lower = (upload.filename or "").lower()
+            raw = await upload.read()
+            for part in form.getlist("member_files"):
+                if not isinstance(part, FormUpload) or not part.size:
+                    raise HTTPException(400, "Expected a nonempty member archive")
+                member_files.append(await part.read())
         finally:
-            await upload.close()
             await form.close()
-        raw = b"".join(chunks)
     elif content_type in _RAW_AUDITUM_CONTENT_TYPES:
         mode = str(request.query_params.get("mode", "prompt") or "prompt").strip()
         verify_signatures = _parse_bool_flag(
             request.query_params.get("verify_signatures", "false"),
             field_name="verify_signatures",
         )
-        chunks = []
-        total = 0
-        async for chunk in request.stream():
-            if not chunk:
-                continue
-            total += len(chunk)
-            if total > limit:
-                raise HTTPException(413, "Auditum upload exceeds the import size limit")
-            chunks.append(chunk)
-        raw = b"".join(chunks)
+        raw = b"".join([chunk async for chunk in _bounded_upload(request, limit)])
     else:
         raise HTTPException(
             415,
@@ -351,6 +359,8 @@ async def import_auditum_archive(request: Request) -> dict[str, Any]:
         or filename_lower.endswith(".json")
         or raw.lstrip()[:1] == b"{"
     )
+    if member_files and not is_collection:
+        raise HTTPException(400, "Member archives require a collection")
 
     store = _store()
     try:
@@ -361,9 +371,13 @@ async def import_auditum_archive(request: Request) -> dict[str, Any]:
                     "auditum.collection/1 documents carry no embedded audio; use mode=prompt",
                 )
             try:
+                member_archives = index_collection_member_archives(
+                    member_files, verify_signatures=verify_signatures
+                )
                 contract = derive_prompt_contract_from_collection(
                     raw,
                     verify_signatures=verify_signatures,
+                    member_archives=member_archives,
                     store=store,
                 )
             except PermissionError as exc:

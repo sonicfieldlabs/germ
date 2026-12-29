@@ -656,6 +656,95 @@ def test_media_only_refusal_allows_prompt_but_blocks_audio(isolated_store, tmp_p
     assert resp_total.status_code == 400
 
 
+@pytest.mark.parametrize(
+    ("policy", "status", "control"),
+    [
+        ("khipu-audio-release-policy", "withheld", "media.release.withheld"),
+        ("khipu-research-sample-policy", "ephemeral_local", "media.export.ephemeral_local"),
+    ],
+)
+def test_khipu_media_refusal_with_all_scopes(isolated_store, tmp_path, policy, status, control):
+    archive, _, _ = _make_media_archive(
+        tmp_path,
+        status,
+        media_status=status,
+        refusal_layer={
+            "kind": "governance",
+            "subtype": "refusal",
+            "authority": policy,
+            "attributed_to": policy,
+            "gate": "media_release",
+            "control_ids": [control],
+            "absence_kind": "refused",
+            "reason": "Local audio policy",
+            "content_included": False,
+            "ext": {
+                "org.sonicfieldlabs.khipu/1": {
+                    "policy": policy, "media_status": status, "asset_id": "local-audio"
+                }
+            },
+        },
+    )
+    client = TestClient(app, headers=AUTH_HEADERS)
+    for mode, expected in (("prompt", 200), ("sound", 403), ("both", 403)):
+        response = client.post(
+            "/akousma/auditum/import",
+            files={"file": ("member.auditum", archive.read_bytes())},
+            data={"mode": mode},
+        )
+        assert response.status_code == expected, response.text
+        if mode == "prompt":
+            assert response.json()["prompt_contract"]["generation_context"]["media_only_refusal"]
+
+
+@pytest.mark.parametrize(
+    ("fields", "extension"),
+    [
+        ({"control_ids": ["encounter.refused"]}, {}),
+        ({"control_ids": ["media.release.withheld", "listening.denied"]}, {}),
+        ({"control_ids": ["media.listening.denied"]}, {}),
+        ({"control_ids": ["media.export.ephemeral_local"]}, {}),
+        ({"gate": "input_window"}, {}),
+        ({}, {"policy": "encounter-policy"}),
+        ({}, {"media_status": "embedded"}),
+        ({}, {"media_status": "ephemeral_local"}),
+        ({}, {"content_included": True}),
+        ({}, {"scope": "listening"}),
+        ({"ext": {"org.example.other/1": {"scope": "encounter"}}}, {}),
+    ],
+)
+def test_contradictory_refusal_blocks_every_mode(isolated_store, tmp_path, fields, extension):
+    policy = "khipu-audio-release-policy"
+    layer = {
+        "kind": "governance",
+        "subtype": "refusal",
+        "authority": policy,
+        "attributed_to": policy,
+        "gate": "media_release",
+        "control_ids": ["media.release.withheld"],
+        "absence_kind": "refused",
+        "reason": "Conflicting refusal scopes",
+        "content_included": False,
+        "ext": {
+            "org.sonicfieldlabs.khipu/1": {
+                "policy": policy,
+                "media_status": "withheld",
+                **extension,
+            }
+        },
+        **fields,
+    }
+    archive, _, _ = _make_media_archive(tmp_path, "contradiction", refusal_layer=layer)
+    client = TestClient(app, headers=AUTH_HEADERS)
+    for mode, expected in (("prompt", 400), ("sound", 403), ("both", 403)):
+        response = client.post(
+            "/akousma/auditum/import",
+            files={"file": ("member.auditum", archive.read_bytes())},
+            data={"mode": mode},
+        )
+        assert response.status_code == expected, response.text
+
+
 # ── Gap 4: foreign parent_akousma_ids + portable source_genesis_ids ──────────
 
 
@@ -912,6 +1001,60 @@ def test_derive_prompt_contract_from_collection_weave_and_constellation(isolated
             data={"mode": bad_mode},
         )
         assert r_bad.status_code == 400
+
+
+def test_multipart_weave_resolves_only_verified_present_members(isolated_store, tmp_path, monkeypatch):
+    client = TestClient(app, headers=AUTH_HEADERS)
+    members = []
+    archives = []
+    for name in ("marsh", "river"):
+        archive, gid, _ = _make_media_archive(tmp_path, name)
+        manifest, _ = _extract_layers(archive, tmp_path, name)
+        members.append({"genesis_id": gid, "head_ids": manifest["head_ids"], "status": "present"})
+        archives.append(archive.read_bytes())
+    collection = {
+        "schema": "auditum.collection/1",
+        "collection_id": "both_banks",
+        "title": "Both banks",
+        "collection_kind": "session_weave",
+        "created_at": "2026-12-28T01:05:00Z",
+        "missing_member_policy": "fail_closed",
+        "members": members,
+    }
+
+    def post(uploads, document=collection):
+        # Reverse order and identical filenames ensure matching depends only on verified IDs.
+        files = [("file", ("weave.auditum.collection.json", json.dumps(document), "application/json"))]
+        files.extend(
+            ("member_files", ("member.auditum", raw, "application/vnd.auditum+zip"))
+            for raw in reversed(uploads)
+        )
+        return client.post("/akousma/auditum/import", files=files, data={"mode": "prompt"})
+
+    result = post(archives)
+    assert result.status_code == 200, result.text
+    body = result.json()
+    assert set(body["source_genesis_ids"]) == {m["genesis_id"] for m in members}
+    assert body["missing_member_policy"] == "fail_closed"
+    assert body["prompt_contract"]["generation_context"]["present_count"] == 2
+    assert len(body["tiers"]) == 2
+    assert body["audio_authorized"] is False and body["import_result"] is None
+    for name in ("marsh", "river"):
+        assert f"Field listening {name}" in body["prompt_contract"]["prompt"]
+    assert post([]).status_code == 400
+    assert post(archives[:1]).status_code == 400
+    assert post(archives + archives[:1]).status_code == 400
+    assert post([archives[0], b"invalid"]).status_code == 400
+    assert post(archives, {**collection, "members": members[:1]}).status_code == 400
+    stale = [{**members[0], "head_ids": members[1]["head_ids"]}, members[1]]
+    assert post(archives, {**collection, "members": stale}).status_code == 400
+    assert post(archives, {**collection, "members": members + stale[:1]}).status_code == 400
+    assert client.post(
+        "/akousma/auditum/import",
+        files=[("file", ("first.auditum", archives[0])), ("member_files", ("other.auditum", archives[1]))],
+    ).status_code == 400
+    monkeypatch.setattr(settings, "max_upload_bytes", sum(map(len, archives)))
+    assert post(archives).status_code == 413
 
 
 # ── Gap 6: POST /akousma/auditum/import auth & media gates ───────────────────

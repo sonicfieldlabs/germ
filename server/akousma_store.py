@@ -329,12 +329,13 @@ _MEDIA_REFUSAL_GATES = frozenset(
     {"media", "media_release", "media_export", "audio", "audio_release", "audio_export"}
 )
 _KHIPU_PROFILE_ID = "org.sonicfieldlabs.khipu/1"
-_KHIPU_MEDIA_REFUSAL_POLICIES = frozenset(
-    {"khipu-audio-release-policy", "khipu-research-sample-policy"}
-)
-_KHIPU_MEDIA_REFUSAL_STATUSES = frozenset({"withheld", "ephemeral_local", "absent"})
+_KHIPU_MEDIA_REFUSAL_STATUSES = {
+    "khipu-audio-release-policy": "withheld",
+    "khipu-research-sample-policy": "ephemeral_local",
+}
 _MEDIA_CONTROL_ID_RE = re.compile(
-    r"^(?:media|audio)(?:[._:-](?:release|export|withheld|embed|bytes|stream))?(?:[._:-][a-z0-9._-]+)?$"
+    r"(?:media|audio)(?:[._:-](?:release|export|embed|bytes|stream))?"
+    r"(?:[._:-](?P<status>withheld|ephemeral_local|refused|denied))?"
 )
 _COLLECTION_ALLOWED_KINDS = frozenset({"session_weave", "constellation"})
 _CODED_SILENCE_MARKERS = frozenset(
@@ -492,36 +493,59 @@ def _public_prompt_record(profile, layers, profile_id):
 
 
 def _is_media_only_refusal(layer: dict[str, Any]) -> bool:
-    """Return True strictly when a governance.refusal layer scopes only to media/audio."""
+    """Require positive media scope and agreement from every supplied scope."""
     if layer.get("kind") != "governance" or layer.get("subtype") != "refusal":
         return False
-    if layer.get("absence_kind") == "unavailable":
-        return True
-    raw_gate = layer.get("gate")
-    if isinstance(raw_gate, str) and raw_gate.strip():
-        return raw_gate.strip().casefold() in _MEDIA_REFUSAL_GATES
-    if raw_gate is not None:
+    if layer.get("absence_kind", "refused") != "refused":
         return False
-    control_ids = layer.get("control_ids")
-    if isinstance(control_ids, list) and control_ids:
-        cleaned = [str(cid).strip().casefold() for cid in control_ids if isinstance(cid, str)]
-        return len(cleaned) == len(control_ids) and all(
-            _MEDIA_CONTROL_ID_RE.fullmatch(cid) for cid in cleaned
-        )
-    # Khipu audio-only refusal shape (media withheld or ephemeral_local, text authorized).
-    khipu_ext = (layer.get("ext") or {}).get(_KHIPU_PROFILE_ID)
-    if isinstance(khipu_ext, dict) and layer.get("content_included") is False:
-        media_status = str(khipu_ext.get("media_status") or "").strip().casefold()
-        policy = str(khipu_ext.get("policy") or "").strip().casefold()
-        authority = str(layer.get("authority") or "").strip().casefold()
-        attributed_to = str(layer.get("attributed_to") or "").strip().casefold()
-        return (
-            media_status in _KHIPU_MEDIA_REFUSAL_STATUSES
-            and policy in _KHIPU_MEDIA_REFUSAL_POLICIES
-            and authority == policy
-            and attributed_to == policy
-        )
-    return False
+    if layer.get("content_included", False) is not False or layer.get("rules_applied"):
+        return False
+    if layer.keys() - {
+        "schema", "kind", "parent_ids", "created_at", "disclosures", "legacy_digests",
+        "subtype", "authority", "policy_sha256", "policy_layer_id", "absence_kind",
+        "attributed_to", "reason", "content_included", "gate", "control_ids",
+        "rules_applied", "ext",
+    }:
+        return False
+    if "gate" in layer:
+        gate = layer["gate"]
+        if not isinstance(gate, str) or gate.strip().casefold() not in _MEDIA_REFUSAL_GATES:
+            return False
+    statuses = set()
+    if "control_ids" in layer:
+        controls = layer["control_ids"]
+        if not isinstance(controls, list) or not controls:
+            return False
+        for cid in controls:
+            if not isinstance(cid, str):
+                return False
+            match = _MEDIA_CONTROL_ID_RE.fullmatch(cid.strip().casefold())
+            if not match:
+                return False
+            if match["status"] in {"withheld", "ephemeral_local"}:
+                statuses.add(match["status"])
+    ext = layer.get("ext", {})
+    if not isinstance(ext, dict) or ext.keys() - {_KHIPU_PROFILE_ID}:
+        return False
+    if _KHIPU_PROFILE_ID in ext:
+        khipu = ext[_KHIPU_PROFILE_ID]
+        if not isinstance(khipu, dict) or khipu.keys() - {
+            "policy", "media_status", "asset_id", "content_included"
+        }:
+            return False
+        policy = khipu.get("policy")
+        if (
+            not isinstance(policy, str)
+            or policy not in _KHIPU_MEDIA_REFUSAL_STATUSES
+            or khipu.get("media_status") != _KHIPU_MEDIA_REFUSAL_STATUSES[policy]
+            or layer.get("authority") != policy
+            or layer.get("attributed_to") != policy
+            or layer.get("content_included") is not False
+            or khipu.get("content_included", False) is not False
+        ):
+            return False
+        statuses.add(khipu["media_status"])
+    return len(statuses) <= 1 and ("gate" in layer or "control_ids" in layer or bool(ext))
 
 
 def _policy_conformance_summary(report: Any) -> dict[str, Any]:
@@ -740,7 +764,7 @@ def _extract_core_listening_context(
                     if val not in (None, "", [], {}):
                         safe_covenant[dst_k] = val
             elif subtype == "refusal":
-                if _is_media_only_refusal(layer) and layer.get("absence_kind") != "unavailable":
+                if _is_media_only_refusal(layer):
                     media_only_refusal = True
                 if not safe_covenant:
                     safe_covenant = {
@@ -832,7 +856,7 @@ def _prompt_from_layers(
                 layer.get("rules_applied") or layer.get("withheld")
             ):
                 raise ValueError("Restricted evidence requires an owner decision")
-            if subtype == "refusal" and layer.get("absence_kind") != "unavailable":
+            if subtype == "refusal":
                 if not (allow_media_only_refusal and _is_media_only_refusal(layer)):
                     raise ValueError("Restricted evidence requires an owner decision")
 
@@ -1032,6 +1056,25 @@ def json_canonical_bytes(obj: Any) -> bytes:
     return auditum.canonicalize_bytes(obj)
 
 
+def index_collection_member_archives(
+    uploads: list[bytes], *, verify_signatures: bool
+) -> dict[str, bytes]:
+    """Index immutable uploads by verified genesis, never by a multipart filename."""
+    import auditum
+
+    members = {}
+    for raw in uploads:
+        try:
+            manifest, *_ = _read_auditum_snapshot(raw, verify_signatures)
+            gid = manifest["genesis_id"]
+        except (auditum.AuditumError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+            raise ValueError("Invalid Auditum member archive") from exc
+        if gid in members:
+            raise ValueError("Duplicate Auditum member archive")
+        members[gid] = raw
+    return members
+
+
 def derive_prompt_contract_from_collection(
     source: dict[str, Any] | str | Path | bytes,
     *,
@@ -1089,6 +1132,19 @@ def derive_prompt_contract_from_collection(
             str(m.get("genesis_id") or ""),
         ),
     )
+    expected_heads: dict[str, set[str] | None] = {}
+    for member in members:
+        if member.get("status", "present") != "present":
+            continue
+        gid = member["genesis_id"]
+        previous = expected_heads.setdefault(gid, None)
+        if "head_ids" in member:
+            heads = set(member["head_ids"])
+            if previous is not None and previous != heads:
+                raise ValueError("Conflicting collection member snapshots")
+            expected_heads[gid] = heads
+    if member_archives and member_archives.keys() - expected_heads.keys():
+        raise ValueError("Member archive does not belong to a present collection member")
     seen_present: set[str] = set()
     for member in members:
         gid = str(member["genesis_id"])
@@ -1147,6 +1203,12 @@ def derive_prompt_contract_from_collection(
                 policies=policies,
                 allow_media_only_refusal=True,
             )
+            source_info = mc["source"]
+            actual_gid = source_info.get("auditum_genesis_id", source_info.get("genesis_id"))
+            actual_heads = source_info.get("auditum_head_ids", source_info.get("head_ids"))
+            heads = expected_heads[gid]
+            if actual_gid != gid or (heads is not None and heads != set(actual_heads)):
+                raise ValueError("Member archive does not match the collection snapshot")
             for item in mc.get("evidence") or []:
                 evidence.append(
                     {"namespace": f"auditum.member.{item['namespace']}", "text": item["text"]}
@@ -1305,7 +1367,7 @@ def _evaluate_archive_media_authorization(
             return False, "Archive contains private observations", None
         if layer.get("kind") == "governance":
             subtype = layer.get("subtype")
-            if subtype == "refusal" and layer.get("absence_kind") != "unavailable":
+            if subtype == "refusal":
                 return False, "Governance refusal blocks audio import", None
             if subtype == "policy_ref" and (
                 layer.get("rules_applied") or layer.get("withheld")

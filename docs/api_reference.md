@@ -185,14 +185,22 @@ and optional `verify_signatures`, or a raw body (`application/vnd.auditum+zip`,
 `application/zip`, `application/octet-stream`, or `application/json`) with `mode`
 and `verify_signatures` query parameters. Unsupported content types return 415.
 
+For a collection, attach each present member's `.auditum` archive as a repeated
+`member_files` part. GERM verifies the archives, matches genesis and head IDs
+against the manifest, and rejects duplicate or unrelated uploads. A member may
+also resolve from the local store. Under `fail_closed`, any absent or unresolved
+member returns HTTP 400. The entire request, including multipart framing, must
+fit within both the configured upload limit and 64 MiB or GERM returns HTTP 413.
+
 In `prompt` mode, GERM verifies the archive or collection strictly (supporting
 `session_weave` and `constellation` collections with `missing_member_policy` and
 coded silence cues), extracts Core-first listening context (`encounter`,
 `observation` tiers/events/`mode_frame`/`orientation_sha256`, `dispute`, and
 `annotation`), merges validated SFL profile cues, and returns an untrusted
 `oida-germ.prompt/v0.1` handoff plus Context Inspector metadata. Media-only
-`governance.refusal` layers allow `prompt` mode; encounter-wide refusals and
-policy-forbidden text fail closed.
+`governance.refusal` layers allow `prompt` mode only when all stated gates,
+controls and policy metadata agree on media scope. Contradictory scopes,
+encounter-wide refusals and policy-forbidden text fail closed.
 
 In `sound` and `both` modes, collections are rejected with 400 and `.auditum`
 archives must carry verified embedded audio with active authorization (no
