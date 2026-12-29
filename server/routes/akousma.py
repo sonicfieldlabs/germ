@@ -38,9 +38,9 @@ from server.akousma_store import (
     AkousmaUnavailable,
     derive_prompt,
     derive_prompt_contract,
-    derive_prompt_contract_from_collection,
+    derive_prompt_contract_from_collection_bytes,
     export_generation_auditum,
-    import_auditum_snapshot,
+    import_auditum_bytes,
     index_collection_member_archives,
     open_store,
     record_generation,
@@ -374,7 +374,7 @@ async def import_auditum_archive(request: Request) -> dict[str, Any]:
                 member_archives = index_collection_member_archives(
                     member_files, verify_signatures=verify_signatures
                 )
-                contract = derive_prompt_contract_from_collection(
+                contract = derive_prompt_contract_from_collection_bytes(
                     raw,
                     verify_signatures=verify_signatures,
                     member_archives=member_archives,
@@ -410,7 +410,7 @@ async def import_auditum_archive(request: Request) -> dict[str, Any]:
             }
 
         try:
-            info, media_bundle = import_auditum_snapshot(
+            info, media_bundle = import_auditum_bytes(
                 raw,
                 include_media=(mode != "prompt"),
                 verify_signatures=verify_signatures,

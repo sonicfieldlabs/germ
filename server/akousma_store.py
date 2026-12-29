@@ -358,19 +358,56 @@ _AUDIO_MIME_EXTENSIONS = {
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
+def _read_auditum_bytes(raw_bytes: bytes, verify_signatures, *, policies=None):
+    """Verify one bounded .auditum byte archive without accepting filesystem paths."""
+    import auditum
+
+    raw = bytes(raw_bytes)
+    if len(raw) > MAX_PROMPT_ARCHIVE_BYTES:
+        raise ValueError("Auditum input exceeds the prompt archive budget")
+    digest = sha256(raw).hexdigest()
+    limits = auditum.ContainerLimits(
+        max_media_bytes=MAX_PROMPT_ARCHIVE_BYTES, max_metadata_bytes=MAX_PROMPT_ARCHIVE_BYTES
+    )
+    with tempfile.TemporaryDirectory(prefix="germ-auditum-read-") as tmp_dir:
+        snapshot = Path(tmp_dir) / "input.auditum"
+        snapshot.write_bytes(raw)
+        container = auditum.load_container(snapshot, limits=limits)
+    if sum(size for size, _ in container.entry_digests.values()) > MAX_PROMPT_ARCHIVE_BYTES:
+        raise ValueError("Auditum contents exceed the prompt archive budget")
+    report = auditum.verify_container(
+        container,
+        limits=limits,
+        verify_signatures=verify_signatures,
+        policies=policies,
+    )
+    report.raise_if_invalid()
+    if report.pruning != "intact":
+        raise ValueError("Incomplete policy history cannot authorize a prompt")
+    layers = {
+        "sha256:" + Path(name).stem: auditum.parse_json_strict(payload)
+        for name, payload in container.payloads.items()
+        if name.startswith("layers/sha256/") and name.endswith(".json")
+    }
+    return container.manifest, layers, digest, report, container
+
+
 def _read_auditum_snapshot(source, verify_signatures, *, policies=None):
     """Verify one bounded snapshot. Never open disclosures to derive a prompt."""
     import auditum
     from akousma.auditum_bridge import read_archive_bytes
 
+    if isinstance(source, (bytes, bytearray)):
+        return _read_auditum_bytes(bytes(source), verify_signatures, policies=policies)
+
     limits = auditum.ContainerLimits(
         max_media_bytes=MAX_PROMPT_ARCHIVE_BYTES, max_metadata_bytes=MAX_PROMPT_ARCHIVE_BYTES
     )
-    path = None if isinstance(source, bytes) else Path(source)
+    path = Path(source)
     digest = None
-    if path is not None and path.is_symlink():
+    if path.is_symlink():
         raise ValueError("Auditum input must not be a symlink")
-    if path is not None and path.is_dir():
+    if path.is_dir():
         size = 0
         for index, member in enumerate(path.rglob("*")):
             if member.is_symlink() or index > limits.max_entries * 2:
@@ -381,18 +418,12 @@ def _read_auditum_snapshot(source, verify_signatures, *, policies=None):
                     raise ValueError("Auditum input exceeds the prompt archive budget")
         container = auditum.load_container(path, limits=limits)
     else:
-        if path is not None and not path.is_file():
+        if not path.is_file():
             raise ValueError("Expected a regular Auditum archive")
-        size = path.stat().st_size if path is not None else len(source)
-        if size > MAX_PROMPT_ARCHIVE_BYTES:
+        if path.stat().st_size > MAX_PROMPT_ARCHIVE_BYTES:
             raise ValueError("Auditum input exceeds the prompt archive budget")
-        raw, digest = read_archive_bytes(source)
-        if len(raw) > MAX_PROMPT_ARCHIVE_BYTES:
-            raise ValueError("Auditum input exceeds the prompt archive budget")
-        with tempfile.TemporaryDirectory(prefix="germ-auditum-read-") as tmp_dir:
-            snapshot = Path(tmp_dir) / "input.auditum"
-            snapshot.write_bytes(raw)
-            container = auditum.load_container(snapshot, limits=limits)
+        raw, _digest = read_archive_bytes(path)
+        return _read_auditum_bytes(raw, verify_signatures, policies=policies)
     if sum(size for size, _ in container.entry_digests.values()) > MAX_PROMPT_ARCHIVE_BYTES:
         raise ValueError("Auditum contents exceed the prompt archive budget")
     report = auditum.verify_container(
@@ -803,6 +834,58 @@ def _extract_core_listening_context(
     }
 
 
+def _contract_from_verified_auditum(
+    manifest,
+    layers,
+    digest,
+    report,
+    *,
+    allow_media_only_refusal: bool = True,
+) -> dict[str, Any]:
+    pol_summary = _policy_conformance_summary(report)
+    if pol_summary["violation_count"] > 0:
+        raise ValueError("Policy violation forbids prompt conditioning")
+    contract = _prompt_from_layers(
+        manifest,
+        layers,
+        allow_media_only_refusal=allow_media_only_refusal,
+        policy_conformance=pol_summary,
+    )
+    contract["source"]["archive_sha256"] = digest
+    contract["trusted"] = False
+    contract["remember_to_akousmata"] = False
+    contract["generation_context"]["trust_boundary"] = "untrusted_observations"
+    contract["generation_context"]["policy_conformance"] = pol_summary
+    for item in contract["evidence"]:
+        item["trusted"] = False
+    return contract
+
+
+def derive_prompt_contract_from_auditum_bytes(
+    raw: bytes,
+    *,
+    verify_signatures: bool = False,
+    policies: list[Any] | None = None,
+    allow_media_only_refusal: bool = True,
+) -> dict[str, Any]:
+    """Read raw .auditum bytes as attributed, untrusted data with no filesystem path input."""
+    import auditum
+
+    try:
+        manifest, layers, digest, report, _container = _read_auditum_bytes(
+            raw, verify_signatures, policies=policies
+        )
+        return _contract_from_verified_auditum(
+            manifest,
+            layers,
+            digest,
+            report,
+            allow_media_only_refusal=allow_media_only_refusal,
+        )
+    except (auditum.AuditumError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+        raise ValueError("Invalid Auditum prompt evidence") from exc
+
+
 def derive_prompt_contract_from_auditum(
     source: str | Path | bytes,
     *,
@@ -817,25 +900,15 @@ def derive_prompt_contract_from_auditum(
         manifest, layers, digest, report, _container = _read_auditum_snapshot(
             source, verify_signatures, policies=policies
         )
-        pol_summary = _policy_conformance_summary(report)
-        if pol_summary["violation_count"] > 0:
-            raise ValueError("Policy violation forbids prompt conditioning")
-        contract = _prompt_from_layers(
+        return _contract_from_verified_auditum(
             manifest,
             layers,
+            digest,
+            report,
             allow_media_only_refusal=allow_media_only_refusal,
-            policy_conformance=pol_summary,
         )
     except (auditum.AuditumError, KeyError, TypeError, AttributeError, RecursionError) as exc:
         raise ValueError("Invalid Auditum prompt evidence") from exc
-    contract["source"]["archive_sha256"] = digest
-    contract["trusted"] = False
-    contract["remember_to_akousmata"] = False
-    contract["generation_context"]["trust_boundary"] = "untrusted_observations"
-    contract["generation_context"]["policy_conformance"] = pol_summary
-    for item in contract["evidence"]:
-        item["trusted"] = False
-    return contract
 
 
 def _prompt_from_layers(
@@ -985,6 +1058,17 @@ def _prompt_from_layers(
     }
 
 
+def _load_collection_bytes(raw_bytes: bytes) -> tuple[dict[str, Any], str]:
+    import auditum
+
+    if len(raw_bytes) > MAX_PROMPT_ARCHIVE_BYTES:
+        raise ValueError("Auditum collection exceeds the prompt archive budget")
+    parsed = auditum.parse_json_strict(raw_bytes)
+    if not isinstance(parsed, dict):
+        raise ValueError("Auditum collection must be a JSON object")
+    return parsed, sha256(raw_bytes).hexdigest()
+
+
 def _load_collection_document(source: dict[str, Any] | str | Path | bytes) -> tuple[dict[str, Any], str]:
     import auditum
 
@@ -994,22 +1078,13 @@ def _load_collection_document(source: dict[str, Any] | str | Path | bytes) -> tu
             raise ValueError("Auditum collection exceeds the prompt archive budget")
         return deepcopy(source), sha256(raw_bytes).hexdigest()
     if isinstance(source, (bytes, bytearray)):
-        raw_bytes = bytes(source)
-        if len(raw_bytes) > MAX_PROMPT_ARCHIVE_BYTES:
-            raise ValueError("Auditum collection exceeds the prompt archive budget")
-    else:
-        path = Path(source)
-        if path.is_symlink() or not path.is_file():
-            raise ValueError("Expected a regular Auditum collection file")
-        if path.stat().st_size > MAX_PROMPT_ARCHIVE_BYTES:
-            raise ValueError("Auditum collection exceeds the prompt archive budget")
-        raw_bytes = path.read_bytes()
-        if len(raw_bytes) > MAX_PROMPT_ARCHIVE_BYTES:
-            raise ValueError("Auditum collection exceeds the prompt archive budget")
-    parsed = auditum.parse_json_strict(raw_bytes)
-    if not isinstance(parsed, dict):
-        raise ValueError("Auditum collection must be a JSON object")
-    return parsed, sha256(raw_bytes).hexdigest()
+        return _load_collection_bytes(bytes(source))
+    path = Path(source)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Expected a regular Auditum collection file")
+    if path.stat().st_size > MAX_PROMPT_ARCHIVE_BYTES:
+        raise ValueError("Auditum collection exceeds the prompt archive budget")
+    return _load_collection_bytes(path.read_bytes())
 
 
 def _verify_collection_policy_ref(
@@ -1065,7 +1140,7 @@ def index_collection_member_archives(
     members = {}
     for raw in uploads:
         try:
-            manifest, *_ = _read_auditum_snapshot(raw, verify_signatures)
+            manifest, *_ = _read_auditum_bytes(raw, verify_signatures)
             gid = manifest["genesis_id"]
         except (auditum.AuditumError, KeyError, TypeError, AttributeError, RecursionError) as exc:
             raise ValueError("Invalid Auditum member archive") from exc
@@ -1073,6 +1148,32 @@ def index_collection_member_archives(
             raise ValueError("Duplicate Auditum member archive")
         members[gid] = raw
     return members
+
+
+def derive_prompt_contract_from_collection_bytes(
+    raw: bytes,
+    *,
+    verify_signatures: bool = False,
+    member_archives: dict[str, bytes] | None = None,
+    policies: list[Any] | None = None,
+    store=None,
+) -> dict[str, Any]:
+    """Derive an untrusted GERM prompt contract directly from raw collection JSON bytes."""
+    import auditum
+
+    try:
+        doc, digest = _load_collection_bytes(bytes(raw))
+        validated = auditum.validate_collection(doc, verify_signatures=verify_signatures)
+    except (auditum.AuditumError, ValueError, TypeError, KeyError, RecursionError) as exc:
+        raise ValueError(f"Invalid Auditum collection: {exc}") from exc
+    return _derive_prompt_contract_from_validated_collection(
+        validated,
+        digest,
+        verify_signatures=verify_signatures,
+        member_archives=member_archives,
+        policies=policies,
+        store=store,
+    )
 
 
 def derive_prompt_contract_from_collection(
@@ -1085,13 +1186,32 @@ def derive_prompt_contract_from_collection(
 ) -> dict[str, Any]:
     """Derive an untrusted GERM prompt contract from an auditum.collection/1 weave."""
     import auditum
-    from server.memory_policy import private_observation
 
     try:
         doc, digest = _load_collection_document(source)
         validated = auditum.validate_collection(doc, verify_signatures=verify_signatures)
     except (auditum.AuditumError, ValueError, TypeError, KeyError, RecursionError) as exc:
         raise ValueError(f"Invalid Auditum collection: {exc}") from exc
+    return _derive_prompt_contract_from_validated_collection(
+        validated,
+        digest,
+        verify_signatures=verify_signatures,
+        member_archives=member_archives,
+        policies=policies,
+        store=store,
+    )
+
+
+def _derive_prompt_contract_from_validated_collection(
+    validated: dict[str, Any],
+    digest: str,
+    *,
+    verify_signatures: bool = False,
+    member_archives: dict[str, str | Path | bytes] | None = None,
+    policies: list[Any] | None = None,
+    store=None,
+) -> dict[str, Any]:
+    from server.memory_policy import private_observation
 
     kind = validated.get("collection_kind")
     if kind not in _COLLECTION_ALLOWED_KINDS:
@@ -1197,12 +1317,20 @@ def derive_prompt_contract_from_collection(
             archive_src = _call_ledger(store.read_auditum_bytes, gid)
 
         if archive_src is not None:
-            mc = derive_prompt_contract_from_auditum(
-                archive_src,
-                verify_signatures=verify_signatures,
-                policies=policies,
-                allow_media_only_refusal=True,
-            )
+            if isinstance(archive_src, (bytes, bytearray)):
+                mc = derive_prompt_contract_from_auditum_bytes(
+                    bytes(archive_src),
+                    verify_signatures=verify_signatures,
+                    policies=policies,
+                    allow_media_only_refusal=True,
+                )
+            else:
+                mc = derive_prompt_contract_from_auditum(
+                    archive_src,
+                    verify_signatures=verify_signatures,
+                    policies=policies,
+                    allow_media_only_refusal=True,
+                )
             source_info = mc["source"]
             actual_gid = source_info.get("auditum_genesis_id", source_info.get("genesis_id"))
             actual_heads = source_info.get("auditum_head_ids", source_info.get("head_ids"))
@@ -1520,8 +1648,81 @@ def _build_inspector_dict(
     }
 
 
-def import_auditum_snapshot(
-    source: str | Path | bytes,
+_MEDIA_ARCHIVE_PATH_RE = re.compile(r"^media/sha256/[0-9a-f]{64}\.[a-z0-9]{1,8}$")
+
+
+def _finalize_auditum_snapshot(
+    manifest,
+    layers,
+    digest: str,
+    report,
+    read_media_fn,
+    *,
+    include_media: bool = False,
+    store=None,
+    max_bytes: int = MAX_PROMPT_ARCHIVE_BYTES,
+    now_utc: datetime | None = None,
+) -> tuple[dict[str, Any], tuple[bytes, str, dict[str, Any]] | None]:
+    media_auth = _evaluate_archive_media_authorization(
+        manifest, layers, report, store=store, now_utc=now_utc
+    )
+    media_bundle: tuple[bytes, str, dict[str, Any]] | None = None
+    if include_media:
+        allowed, reason, media_entry = media_auth
+        if not allowed or media_entry is None:
+            raise PermissionError(reason)
+        rel_path = media_entry.get("path")
+        if not isinstance(rel_path, str) or not _MEDIA_ARCHIVE_PATH_RE.fullmatch(rel_path):
+            raise PermissionError("Embedded audio payload path is missing or invalid")
+        raw = read_media_fn(rel_path)
+        if not raw:
+            raise ValueError("Embedded audio payload is empty")
+        if len(raw) > max_bytes:
+            raise ValueError("Embedded audio exceeds import size limit")
+        actual_sha = sha256(raw).hexdigest()
+        if actual_sha != media_entry.get("sha256"):
+            raise PermissionError("Embedded audio digest mismatch")
+        declared_bytes = media_entry.get("bytes")
+        if isinstance(declared_bytes, int) and len(raw) != declared_bytes:
+            raise PermissionError("Embedded audio byte length mismatch")
+
+        mime = str(media_entry.get("mime") or "").split(";", 1)[0].strip().casefold()
+        ext = "." + rel_path.rsplit(".", 1)[1].lower()
+        if mime and mime in _AUDIO_MIME_EXTENSIONS:
+            ext = ext or _AUDIO_MIME_EXTENSIONS[mime]
+        elif mime and not mime.startswith("audio/"):
+            raise ValueError(f"Unsupported embedded media MIME type: {mime}")
+        if ext not in set(_AUDIO_MIME_EXTENSIONS.values()):
+            raise ValueError(f"Unsupported embedded audio extension: {ext or 'none'}")
+
+        safe_gid = manifest["genesis_id"].removeprefix("sha256:")[:16]
+        filename = f"auditum_{safe_gid}{ext}"
+        media_bundle = (
+            raw,
+            filename,
+            {
+                "genesis_id": manifest["genesis_id"],
+                "archive_sha256": digest,
+                "media_id": media_entry.get("id"),
+                "media_sha256": actual_sha,
+                "mime": mime or f"audio/{ext.lstrip('.')}",
+                "projection": manifest.get("projection"),
+            },
+        )
+    inspector = _build_inspector_dict(
+        manifest,
+        layers,
+        digest,
+        report,
+        store=store,
+        now_utc=now_utc,
+        media_auth=media_auth,
+    )
+    return inspector, media_bundle
+
+
+def import_auditum_bytes(
+    archive_bytes: bytes,
     *,
     include_media: bool = False,
     verify_signatures: bool = False,
@@ -1530,108 +1731,20 @@ def import_auditum_snapshot(
     max_bytes: int = MAX_PROMPT_ARCHIVE_BYTES,
     now_utc: datetime | None = None,
 ) -> tuple[dict[str, Any], tuple[bytes, str, dict[str, Any]] | None]:
-    """Verify one immutable snapshot ONCE, returning inspector metadata and optional media."""
+    """Verify one immutable .auditum upload in memory/temp ZIP without filesystem path input."""
     from zipfile import ZipFile
 
     import auditum
-    from akousma.auditum_bridge import read_archive_bytes
 
-    def _read_media_from_snapshot(container, snapshot_path: Path | None, rel_path: str) -> bytes:
-        if rel_path in container.payloads:
-            return container.payloads[rel_path]
-        if snapshot_path is not None and snapshot_path.is_dir():
-            target = (snapshot_path / rel_path).resolve()
-            if (
-                not target.is_relative_to(snapshot_path.resolve())
-                or target.is_symlink()
-                or not target.is_file()
-            ):
-                raise PermissionError("Embedded audio path escapes archive")
-            return target.read_bytes()
-        if snapshot_path is not None and snapshot_path.is_file():
-            with ZipFile(snapshot_path, "r") as zf:
-                if rel_path not in zf.namelist():
-                    raise PermissionError("Embedded audio payload is missing from archive")
-                info = zf.getinfo(rel_path)
-                if info.file_size > max_bytes:
-                    raise ValueError("Embedded audio exceeds import size limit")
-                return zf.read(info)
-        raise PermissionError("Embedded audio payload is missing from archive")
-
-    def _finalize(manifest, layers, digest, report, container, snapshot_path: Path | None):
-        media_auth = _evaluate_archive_media_authorization(
-            manifest, layers, report, store=store, now_utc=now_utc
-        )
-        media_bundle: tuple[bytes, str, dict[str, Any]] | None = None
-        if include_media:
-            allowed, reason, media_entry = media_auth
-            if not allowed or media_entry is None:
-                raise PermissionError(reason)
-            rel_path = media_entry.get("path")
-            if not isinstance(rel_path, str):
-                raise PermissionError("Embedded audio payload path is missing")
-            raw = _read_media_from_snapshot(container, snapshot_path, rel_path)
-            if not raw:
-                raise ValueError("Embedded audio payload is empty")
-            if len(raw) > max_bytes:
-                raise ValueError("Embedded audio exceeds import size limit")
-            actual_sha = sha256(raw).hexdigest()
-            if actual_sha != media_entry.get("sha256"):
-                raise PermissionError("Embedded audio digest mismatch")
-            declared_bytes = media_entry.get("bytes")
-            if isinstance(declared_bytes, int) and len(raw) != declared_bytes:
-                raise PermissionError("Embedded audio byte length mismatch")
-
-            mime = str(media_entry.get("mime") or "").split(";", 1)[0].strip().casefold()
-            ext = Path(rel_path).suffix.lower()
-            if mime and mime in _AUDIO_MIME_EXTENSIONS:
-                ext = ext or _AUDIO_MIME_EXTENSIONS[mime]
-            elif mime and not mime.startswith("audio/"):
-                raise ValueError(f"Unsupported embedded media MIME type: {mime}")
-            if ext not in set(_AUDIO_MIME_EXTENSIONS.values()):
-                raise ValueError(f"Unsupported embedded audio extension: {ext or 'none'}")
-
-            safe_gid = manifest["genesis_id"].removeprefix("sha256:")[:16]
-            filename = f"auditum_{safe_gid}{ext}"
-            media_bundle = (
-                raw,
-                filename,
-                {
-                    "genesis_id": manifest["genesis_id"],
-                    "archive_sha256": digest,
-                    "media_id": media_entry.get("id"),
-                    "media_sha256": actual_sha,
-                    "mime": mime or f"audio/{ext.lstrip('.')}",
-                    "projection": manifest.get("projection"),
-                },
-            )
-        inspector = _build_inspector_dict(
-            manifest,
-            layers,
-            digest,
-            report,
-            store=store,
-            now_utc=now_utc,
-            media_auth=media_auth,
-        )
-        return inspector, media_bundle
+    raw_bytes = bytes(archive_bytes)
+    if len(raw_bytes) > MAX_PROMPT_ARCHIVE_BYTES:
+        raise ValueError("Auditum input exceeds the prompt archive budget")
+    digest = sha256(raw_bytes).hexdigest()
 
     try:
-        path = None if isinstance(source, bytes) else Path(source)
-        if path is not None and path.is_dir():
-            manifest, layers, digest, report, container = _read_auditum_snapshot(
-                path, verify_signatures, policies=policies
-            )
-            return _finalize(manifest, layers, digest, report, container, path)
-
-        if path is not None and (path.is_symlink() or not path.is_file()):
-            raise ValueError("Expected a regular Auditum archive")
-        archive_bytes, digest = read_archive_bytes(source)
-        if len(archive_bytes) > MAX_PROMPT_ARCHIVE_BYTES:
-            raise ValueError("Auditum input exceeds the prompt archive budget")
         with tempfile.TemporaryDirectory(prefix="germ-auditum-import-") as tmp_dir:
             snapshot = Path(tmp_dir) / "input.auditum"
-            snapshot.write_bytes(archive_bytes)
+            snapshot.write_bytes(raw_bytes)
             limits = auditum.ContainerLimits(
                 max_media_bytes=MAX_PROMPT_ARCHIVE_BYTES,
                 max_metadata_bytes=MAX_PROMPT_ARCHIVE_BYTES,
@@ -1653,7 +1766,102 @@ def import_auditum_snapshot(
                 for name, payload in container.payloads.items()
                 if name.startswith("layers/sha256/") and name.endswith(".json")
             }
-            return _finalize(container.manifest, layers, digest, report, container, snapshot)
+
+            def _read_zip_media(rel_path: str) -> bytes:
+                if rel_path in container.payloads:
+                    return container.payloads[rel_path]
+                with ZipFile(snapshot, "r") as zf:
+                    if rel_path not in zf.namelist():
+                        raise PermissionError("Embedded audio payload is missing from archive")
+                    info = zf.getinfo(rel_path)
+                    if info.file_size > max_bytes:
+                        raise ValueError("Embedded audio exceeds import size limit")
+                    return zf.read(info)
+
+            return _finalize_auditum_snapshot(
+                container.manifest,
+                layers,
+                digest,
+                report,
+                _read_zip_media,
+                include_media=include_media,
+                store=store,
+                max_bytes=max_bytes,
+                now_utc=now_utc,
+            )
+    except (auditum.AuditumError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+        raise ValueError(f"Invalid Auditum archive: {exc}") from exc
+
+
+def import_auditum_snapshot(
+    source: str | Path | bytes,
+    *,
+    include_media: bool = False,
+    verify_signatures: bool = False,
+    policies: list[Any] | None = None,
+    store=None,
+    max_bytes: int = MAX_PROMPT_ARCHIVE_BYTES,
+    now_utc: datetime | None = None,
+) -> tuple[dict[str, Any], tuple[bytes, str, dict[str, Any]] | None]:
+    """Verify one immutable snapshot ONCE, returning inspector metadata and optional media."""
+    import auditum
+    from akousma.auditum_bridge import read_archive_bytes
+
+    if isinstance(source, (bytes, bytearray)):
+        return import_auditum_bytes(
+            bytes(source),
+            include_media=include_media,
+            verify_signatures=verify_signatures,
+            policies=policies,
+            store=store,
+            max_bytes=max_bytes,
+            now_utc=now_utc,
+        )
+
+    try:
+        path = Path(source)
+        if path.is_dir():
+            manifest, layers, digest, report, container = _read_auditum_snapshot(
+                path, verify_signatures, policies=policies
+            )
+            root_resolved = path.resolve()
+
+            def _read_dir_media(rel_path: str) -> bytes:
+                if rel_path in container.payloads:
+                    return container.payloads[rel_path]
+                target = (root_resolved / rel_path).resolve()
+                if (
+                    not target.is_relative_to(root_resolved)
+                    or target.is_symlink()
+                    or not target.is_file()
+                ):
+                    raise PermissionError("Embedded audio path escapes archive")
+                return target.read_bytes()
+
+            return _finalize_auditum_snapshot(
+                manifest,
+                layers,
+                digest,
+                report,
+                _read_dir_media,
+                include_media=include_media,
+                store=store,
+                max_bytes=max_bytes,
+                now_utc=now_utc,
+            )
+
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("Expected a regular Auditum archive")
+        archive_bytes, _digest = read_archive_bytes(path)
+        return import_auditum_bytes(
+            archive_bytes,
+            include_media=include_media,
+            verify_signatures=verify_signatures,
+            policies=policies,
+            store=store,
+            max_bytes=max_bytes,
+            now_utc=now_utc,
+        )
     except (auditum.AuditumError, KeyError, TypeError, AttributeError, RecursionError) as exc:
         raise ValueError(f"Invalid Auditum archive: {exc}") from exc
 
