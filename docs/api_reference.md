@@ -179,9 +179,11 @@ default permission to write back to Akousmata.
 
 Requires a bearer token matching a configured `GERM_AUTH_TOKEN` even on loopback,
 same-origin headers, and the current workspace binding in managed workspaces.
-Accepts `multipart/form-data` with `file` (a `.auditum` archive or an
+Accepts either `multipart/form-data` with `file` (a `.auditum` archive or an
 `auditum.collection/1` JSON file), `mode` (`prompt` default, `sound`, or `both`),
-and optional `verify_signatures`.
+and optional `verify_signatures`, or a raw body (`application/vnd.auditum+zip`,
+`application/zip`, `application/octet-stream`, or `application/json`) with `mode`
+and `verify_signatures` query parameters. Unsupported content types return 415.
 
 In `prompt` mode, GERM verifies the archive or collection strictly (supporting
 `session_weave` and `constellation` collections with `missing_member_policy` and

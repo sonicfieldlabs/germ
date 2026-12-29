@@ -27,7 +27,7 @@ import os
 from typing import Any, Literal
 
 import auditum
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import Field
 
@@ -38,8 +38,7 @@ from server.akousma_store import (
     derive_prompt_contract,
     derive_prompt_contract_from_collection,
     export_generation_auditum,
-    extract_authorized_auditum_media,
-    inspect_auditum_archive,
+    import_auditum_snapshot,
     open_store,
     record_generation,
     resolve_audio_path,
@@ -266,37 +265,92 @@ def get_akousma_auditum(
         store.close()
 
 
-@router.post("/akousma/auditum/import")
-async def import_auditum_archive(
-    request: Request,
-    file: UploadFile = File(...),
-    mode: str = Form("prompt"),
-    verify_signatures: bool = Form(False),
-) -> dict[str, Any]:
-    _require_owner_auth(request)
-    if mode not in ("prompt", "sound", "both"):
-        raise HTTPException(400, "mode must be one of ('prompt', 'sound', 'both')")
+def _parse_bool_flag(raw_value: Any, *, field_name: str) -> bool:
+    if isinstance(raw_value, bool):
+        return raw_value
+    text = str(raw_value or "").strip().lower()
+    if text in ("", "false", "0", "no"):
+        return False
+    if text in ("true", "1", "yes"):
+        return True
+    raise HTTPException(400, f"Invalid boolean value for {field_name}")
 
+
+_RAW_AUDITUM_CONTENT_TYPES = frozenset(
+    {
+        "application/vnd.auditum+zip",
+        "application/zip",
+        "application/octet-stream",
+        "application/json",
+    }
+)
+
+
+@router.post("/akousma/auditum/import")
+async def import_auditum_archive(request: Request) -> dict[str, Any]:
+    _require_owner_auth(request)
     limit = min(settings.max_upload_bytes, MAX_PROMPT_ARCHIVE_BYTES)
-    chunks: list[bytes] = []
-    total = 0
-    try:
-        while True:
-            chunk = await file.read(1024 * 1024)
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    filename_lower = ""
+
+    if content_type == "multipart/form-data":
+        form = await request.form()
+        upload = form.get("file")
+        if upload is None or not hasattr(upload, "read"):
+            await form.close()
+            raise HTTPException(400, "Missing multipart file field")
+        mode = str(form.get("mode", "prompt") or "prompt").strip()
+        verify_signatures = _parse_bool_flag(
+            form.get("verify_signatures", "false"), field_name="verify_signatures"
+        )
+        filename_lower = str(getattr(upload, "filename", "") or "").lower()
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            while True:
+                chunk = await upload.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    raise HTTPException(413, "Auditum upload exceeds the import size limit")
+                chunks.append(chunk)
+        finally:
+            await upload.close()
+            await form.close()
+        raw = b"".join(chunks)
+    elif content_type in _RAW_AUDITUM_CONTENT_TYPES:
+        mode = str(request.query_params.get("mode", "prompt") or "prompt").strip()
+        verify_signatures = _parse_bool_flag(
+            request.query_params.get("verify_signatures", "false"),
+            field_name="verify_signatures",
+        )
+        chunks = []
+        total = 0
+        async for chunk in request.stream():
             if not chunk:
-                break
+                continue
             total += len(chunk)
             if total > limit:
                 raise HTTPException(413, "Auditum upload exceeds the import size limit")
             chunks.append(chunk)
-    finally:
-        await file.close()
-    raw = b"".join(chunks)
+        raw = b"".join(chunks)
+    else:
+        raise HTTPException(
+            415,
+            "Expected multipart/form-data or raw .auditum / application/json body",
+        )
+
+    if mode not in ("prompt", "sound", "both"):
+        raise HTTPException(400, "mode must be one of ('prompt', 'sound', 'both')")
     if not raw:
         raise HTTPException(400, "Auditum upload is empty")
 
-    filename_lower = str(file.filename or "").lower()
-    is_collection = filename_lower.endswith(".json") or raw.lstrip()[:1] == b"{"
+    is_collection = (
+        content_type == "application/json"
+        or filename_lower.endswith(".json")
+        or raw.lstrip()[:1] == b"{"
+    )
 
     store = _store()
     try:
@@ -341,36 +395,24 @@ async def import_auditum_archive(
                 "import_result": None,
             }
 
-        if mode == "prompt":
-            try:
-                info = inspect_auditum_archive(
-                    raw,
-                    verify_signatures=verify_signatures,
-                    store=store,
-                )
-            except PermissionError as exc:
-                raise HTTPException(403, str(exc)) from exc
-            except ValueError as exc:
-                raise HTTPException(400, str(exc)) from exc
-            return {**info, "mode": "prompt", "import_result": None}
-
         try:
-            media_bytes, media_filename, media_meta = extract_authorized_auditum_media(
+            info, media_bundle = import_auditum_snapshot(
                 raw,
+                include_media=(mode != "prompt"),
                 verify_signatures=verify_signatures,
                 store=store,
                 max_bytes=limit,
-            )
-            info = inspect_auditum_archive(
-                raw,
-                verify_signatures=verify_signatures,
-                store=store,
             )
         except PermissionError as exc:
             raise HTTPException(403, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+        if mode == "prompt":
+            return {**info, "mode": "prompt", "import_result": None}
+
+        assert media_bundle is not None
+        media_bytes, media_filename, media_meta = media_bundle
         genesis_id = media_meta["genesis_id"]
         contract = info.get("prompt_contract") if isinstance(info.get("prompt_contract"), dict) else {}
         source_payload: dict[str, Any] = {

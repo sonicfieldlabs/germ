@@ -3,6 +3,7 @@ import { workspaceFetch, workspaceOwner } from "./workspace_client.js";
 let sessionBearerToken = "";
 let inspectorState = null;
 let inspectorRefs = null;
+let inspectSeq = 0;
 
 const VALID_MODES = ["prompt", "sound", "both"];
 
@@ -310,11 +311,69 @@ function renderInspector(refs) {
   body.appendChild(actions);
 }
 
+export function createAuditumInspectCoordinator(fetchFn = workspaceFetch) {
+  let seq = 0;
+  let controller = null;
+  return {
+    async run(base, form, headers, handlers = {}) {
+      if (controller) controller.abort();
+      const requestId = ++seq;
+      const ownController = new AbortController();
+      controller = ownController;
+      const isCurrent = () => requestId === seq;
+      try {
+        const response = await fetchFn(base, "/akousma/auditum/import", {
+          method: "POST",
+          headers,
+          body: form,
+          signal: ownController.signal,
+        });
+        if (!isCurrent()) return { stale: true };
+        if (response.status === 401) {
+          handlers.onAuthRequired?.();
+          return { stale: false, authRequired: true };
+        }
+        if (!response.ok) {
+          const detail = await readErrorDetail(response);
+          if (!isCurrent()) return { stale: true };
+          handlers.onError?.(detail);
+          return { stale: false, error: detail };
+        }
+        const data = await response.json();
+        if (!isCurrent()) return { stale: true };
+        await handlers.onSuccess?.(data, isCurrent);
+        if (!isCurrent()) return { stale: true };
+        return { stale: false, data };
+      } catch (err) {
+        if (!isCurrent() || err?.name === "AbortError") {
+          return { stale: true, aborted: err?.name === "AbortError" };
+        }
+        const detail = String(err?.message || err || "Upload failed");
+        handlers.onError?.(detail);
+        return { stale: false, error: detail };
+      } finally {
+        if (controller === ownController) controller = null;
+      }
+    },
+    abort() {
+      seq += 1;
+      if (controller) {
+        controller.abort();
+        controller = null;
+      }
+    },
+  };
+}
+
+const defaultInspector = createAuditumInspectCoordinator();
+
 async function uploadAuditum(file, mode, refs) {
   if (!file) return;
   const base = refs.baseUrl();
-  inspectorState = {
+  const requestId = ++inspectSeq;
+  const state = {
     file,
+    requestId,
     selectedMode: mode,
     data: inspectorState?.file === file ? inspectorState.data : null,
     editedPrompt: inspectorState?.file === file ? inspectorState.editedPrompt : undefined,
@@ -323,57 +382,51 @@ async function uploadAuditum(file, mode, refs) {
     busy: true,
     retryAction: () => uploadAuditum(file, mode, refs),
   };
+  inspectorState = state;
   refs.openModal();
   renderInspector(refs);
 
-  try {
-    const form = new FormData();
-    form.append("file", file, file.name || "record.auditum");
-    form.append("mode", mode);
-    form.append("verify_signatures", "false");
-    const headers = sessionBearerToken.trim()
-      ? { Authorization: `Bearer ${sessionBearerToken.trim()}` }
-      : {};
-    const response = await workspaceFetch(base, "/akousma/auditum/import", {
-      method: "POST",
-      headers,
-      body: form,
-    });
-    if (response.status === 401) {
-      inspectorState.authRequired = true;
-      inspectorState.error = "Owner bearer token required to import Auditum archives.";
-      inspectorState.busy = false;
+  const form = new FormData();
+  form.append("file", file, file.name || "record.auditum");
+  form.append("mode", mode);
+  form.append("verify_signatures", "false");
+  const headers = sessionBearerToken.trim()
+    ? { Authorization: `Bearer ${sessionBearerToken.trim()}` }
+    : {};
+
+  await defaultInspector.run(base, form, headers, {
+    onAuthRequired: () => {
+      if (requestId !== inspectSeq || inspectorState !== state) return;
+      state.authRequired = true;
+      state.error = "Owner bearer token required to import Auditum archives.";
+      state.busy = false;
       renderInspector(refs);
-      return;
-    }
-    if (!response.ok) {
-      const detail = await readErrorDetail(response);
-      inspectorState.error = detail;
-      inspectorState.busy = false;
+    },
+    onError: (detail) => {
+      if (requestId !== inspectSeq || inspectorState !== state) return;
+      state.error = detail;
+      state.busy = false;
       renderInspector(refs);
       refs.onStatus?.("Auditum Import", "bad", detail);
-      return;
-    }
-    const data = await response.json();
-    inspectorState.data = data;
-    inspectorState.busy = false;
-    inspectorState.error = "";
-    if (data.prompt_contract && inspectorState.editedPrompt === undefined) {
-      inspectorState.editedPrompt = String(data.prompt_contract.prompt || "");
-    }
-    if (mode !== "prompt" && data.import_result?.audio_files?.length) {
-      await refs.onImportedAudio?.(data);
-      refs.onStatus?.("Auditum Imported", "ok", `Job ${data.import_result.job_id}`);
-    } else {
-      refs.onStatus?.("Auditum Loaded", "ok", data.genesis_id || data.collection_id || "Ready");
-    }
-    renderInspector(refs);
-  } catch (err) {
-    inspectorState.busy = false;
-    inspectorState.error = String(err?.message || err || "Upload failed");
-    renderInspector(refs);
-    refs.onStatus?.("Auditum Error", "bad", inspectorState.error);
-  }
+    },
+    onSuccess: async (data, isCurrent) => {
+      if (!isCurrent() || requestId !== inspectSeq || inspectorState !== state) return;
+      state.data = data;
+      state.busy = false;
+      state.error = "";
+      if (data.prompt_contract && state.editedPrompt === undefined) {
+        state.editedPrompt = String(data.prompt_contract.prompt || "");
+      }
+      if (mode !== "prompt" && data.import_result?.audio_files?.length) {
+        await refs.onImportedAudio?.(data);
+        if (!isCurrent() || requestId !== inspectSeq || inspectorState !== state) return;
+        refs.onStatus?.("Auditum Imported", "ok", `Job ${data.import_result.job_id}`);
+      } else {
+        refs.onStatus?.("Auditum Loaded", "ok", data.genesis_id || data.collection_id || "Ready");
+      }
+      renderInspector(refs);
+    },
+  });
 }
 
 export async function exportAkousmaAuditum(

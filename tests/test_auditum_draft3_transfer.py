@@ -408,6 +408,8 @@ def test_core_first_prompt_extraction_preserves_khipu_layers_and_scrubs(
     assert "tin sheet" in contract["prompt"]
     assert "dawn rooftop study" in contract["prompt"]
     assert "renamed copper gutter resonance" in contract["prompt"]
+    assert "initial rain eaves" not in contract["prompt"]
+    assert "initial rain eaves" not in json.dumps(contract["evidence"])
     assert "NEVER-LEAK-DISCLOSURE" not in json.dumps(contract)
     assert "OMIT-REDACTED" not in json.dumps(contract)
     assert "sk-1234567890abcdef123456" not in json.dumps(contract)
@@ -490,6 +492,143 @@ def test_media_only_refusal_allows_prompt_but_blocks_audio(isolated_store, tmp_p
             data={"mode": blocked_mode},
         )
         assert resp.status_code == 403, f"expected 403 for {blocked_mode}, got {resp.status_code}"
+
+    # ── Audit finding 2: Khipu-shaped audio-only refusal interop ──────────────
+    khipu_refused, khipu_gid, _ = _make_media_archive(
+        tmp_path,
+        "khipu_audio_refused",
+        refusal_layer={
+            "kind": "governance",
+            "subtype": "refusal",
+            "authority": "khipu-audio-release-policy",
+            "absence_kind": "refused",
+            "attributed_to": "khipu-audio-release-policy",
+            "reason": "audio release denied for recipient",
+            "content_included": False,
+            "ext": {
+                "org.sonicfieldlabs.khipu/1": {
+                    "policy": "khipu-audio-release-policy",
+                    "media_status": "withheld",
+                }
+            },
+        },
+    )
+    khipu_contract = derive_prompt_contract_from_auditum(khipu_refused)
+    assert khipu_contract["generation_context"]["media_only_refusal"] is True
+    assert "low wooden creak over tidewater" in khipu_contract["prompt"]
+    khipu_prompt_resp = client.post(
+        "/akousma/auditum/import",
+        content=khipu_refused.read_bytes(),
+        headers={**AUTH_HEADERS, "Content-Type": "application/vnd.auditum+zip"},
+        params={"mode": "prompt"},
+    )
+    assert khipu_prompt_resp.status_code == 200, khipu_prompt_resp.text
+    assert khipu_prompt_resp.json()["genesis_id"] == khipu_gid
+    assert khipu_prompt_resp.json()["audio_authorized"] is False
+    for blocked_mode in ("sound", "both"):
+        k_blk = client.post(
+            "/akousma/auditum/import",
+            content=khipu_refused.read_bytes(),
+            headers={**AUTH_HEADERS, "Content-Type": "application/vnd.auditum+zip"},
+            params={"mode": blocked_mode},
+        )
+        assert k_blk.status_code == 403
+
+    # Khipu research-sample refusal (ephemeral_local) allows prompt but blocks audio.
+    khipu_research, _, _ = _make_media_archive(
+        tmp_path,
+        "khipu_research_refused",
+        refusal_layer={
+            "kind": "governance",
+            "subtype": "refusal",
+            "authority": "khipu-research-sample-policy",
+            "absence_kind": "refused",
+            "attributed_to": "khipu-research-sample-policy",
+            "reason": "research sample is local only",
+            "content_included": False,
+            "ext": {
+                "org.sonicfieldlabs.khipu/1": {
+                    "policy": "khipu-research-sample-policy",
+                    "media_status": "ephemeral_local",
+                }
+            },
+        },
+    )
+    assert derive_prompt_contract_from_auditum(khipu_research)["generation_context"]["media_only_refusal"] is True
+    assert (
+        client.post(
+            "/akousma/auditum/import",
+            content=khipu_research.read_bytes(),
+            headers={**AUTH_HEADERS, "Content-Type": "application/vnd.auditum+zip"},
+            params={"mode": "sound"},
+        ).status_code
+        == 403
+    )
+
+    # Forged / mismatched Khipu refusal shapes MUST fail closed even for prompt mode.
+    for tag, bad_layer in (
+        (
+            "bad_policy",
+            {
+                "kind": "governance",
+                "subtype": "refusal",
+                "authority": "khipu-audio-release-policy",
+                "absence_kind": "refused",
+                "attributed_to": "khipu-audio-release-policy",
+                "reason": "wrong policy",
+                "content_included": False,
+                "ext": {
+                    "org.sonicfieldlabs.khipu/1": {
+                        "policy": "other-policy",
+                        "media_status": "withheld",
+                    }
+                },
+            },
+        ),
+        (
+            "bad_status",
+            {
+                "kind": "governance",
+                "subtype": "refusal",
+                "authority": "khipu-audio-release-policy",
+                "absence_kind": "refused",
+                "attributed_to": "khipu-audio-release-policy",
+                "reason": "embedded status is not a media refusal",
+                "content_included": False,
+                "ext": {
+                    "org.sonicfieldlabs.khipu/1": {
+                        "policy": "khipu-audio-release-policy",
+                        "media_status": "embedded",
+                    }
+                },
+            },
+        ),
+    ):
+        forged, _, _ = _make_media_archive(tmp_path, f"forged_{tag}", refusal_layer=bad_layer)
+        with pytest.raises(ValueError, match="Restricted"):
+            derive_prompt_contract_from_auditum(forged)
+
+    from server.akousma_store import _is_media_only_refusal
+
+    assert (
+        _is_media_only_refusal(
+            {
+                "kind": "governance",
+                "subtype": "refusal",
+                "authority": "khipu-audio-release-policy",
+                "absence_kind": "refused",
+                "attributed_to": "khipu-audio-release-policy",
+                "content_included": True,
+                "ext": {
+                    "org.sonicfieldlabs.khipu/1": {
+                        "policy": "khipu-audio-release-policy",
+                        "media_status": "withheld",
+                    }
+                },
+            }
+        )
+        is False
+    )
 
     # Encounter-wide / input_window refusal MUST fail closed even for prompt mode.
     total_refused, _, _ = _make_media_archive(
@@ -681,6 +820,39 @@ def test_derive_prompt_contract_from_collection_weave_and_constellation(isolated
     with pytest.raises(ValueError, match="fail_closed"):
         derive_prompt_contract_from_collection(bad_constellation)
 
+    # Finding 4: fail_closed MUST reject unresolved present members consistently
+    # whether member_archives is passed (empty) or omitted (None), with or without store.
+    unresolved_fc = {
+        **weave,
+        "collection_id": "col_fc_unresolved",
+        "collection_kind": "constellation",
+        "missing_member_policy": "fail_closed",
+        "members": [
+            {
+                "genesis_id": m_gid,
+                "head_ids": list(m_manifest["head_ids"]),
+                "status": "present",
+            }
+        ],
+        "ties": [],
+        "moves": [],
+    }
+    with pytest.raises(ValueError, match="Member archive missing"):
+        derive_prompt_contract_from_collection(unresolved_fc, member_archives={})
+    with pytest.raises(ValueError, match="Member archive missing"):
+        derive_prompt_contract_from_collection(unresolved_fc)
+    with pytest.raises(ValueError, match="Member archive missing"):
+        derive_prompt_contract_from_collection(unresolved_fc, store=isolated_store)
+
+    ok_fc = derive_prompt_contract_from_collection(
+        unresolved_fc, member_archives={m_gid: member_archive}
+    )
+    assert ok_fc["generation_context"]["present_count"] == 1
+
+    isolated_store.put_auditum(member_archive)
+    ok_fc_store = derive_prompt_contract_from_collection(unresolved_fc, store=isolated_store)
+    assert ok_fc_store["generation_context"]["present_count"] == 1
+
     # Unsupported collection_kind rejected.
     with pytest.raises(ValueError, match="Unsupported collection_kind"):
         derive_prompt_contract_from_collection(
@@ -856,6 +1028,95 @@ def test_import_endpoint_enforces_auth_and_media_release_gates(isolated_store, t
         data={"mode": "sound"},
     )
     assert r_forgotten.status_code == 403
+
+
+# ── Audit finding 1 & 6: raw wire compatibility & single verification ────────
+
+
+def test_import_accepts_raw_binary_and_json_and_verifies_once(
+    isolated_store, tmp_path, monkeypatch
+):
+    archive, gid, _ = _make_media_archive(tmp_path, "raw_wire", projection="full")
+    raw_bytes = archive.read_bytes()
+    manifest, _ = _extract_layers(archive, tmp_path, "raw_wire_meta")
+
+    verify_calls = 0
+    orig_verify = auditum.verify_container
+
+    def counted_verify(*args, **kwargs):
+        nonlocal verify_calls
+        verify_calls += 1
+        return orig_verify(*args, **kwargs)
+
+    monkeypatch.setattr(auditum, "verify_container", counted_verify)
+
+    unauth = TestClient(app)
+    assert (
+        unauth.post(
+            "/akousma/auditum/import",
+            content=raw_bytes,
+            headers={"Content-Type": "application/vnd.auditum+zip"},
+            params={"mode": "prompt"},
+        ).status_code
+        == 401
+    )
+
+    client = TestClient(app, headers=AUTH_HEADERS)
+    assert (
+        client.post(
+            "/akousma/auditum/import",
+            content=b"plain text",
+            headers={"Content-Type": "text/plain"},
+        ).status_code
+        == 415
+    )
+
+    for mode, ctype in (
+        ("prompt", "application/vnd.auditum+zip"),
+        ("sound", "application/octet-stream"),
+        ("both", "application/zip"),
+    ):
+        verify_calls = 0
+        resp = client.post(
+            "/akousma/auditum/import",
+            content=raw_bytes,
+            headers={**AUTH_HEADERS, "Content-Type": ctype},
+            params={"mode": mode},
+        )
+        assert resp.status_code == 200, f"{mode}/{ctype}: {resp.text}"
+        assert verify_calls == 1, f"{mode} verified container {verify_calls} times"
+        assert resp.json()["genesis_id"] == gid
+        if mode == "prompt":
+            assert resp.json()["import_result"] is None
+        else:
+            assert resp.json()["import_result"]["status"] == "done"
+
+    col = {
+        "schema": "auditum.collection/1",
+        "collection_id": "col_raw_json",
+        "collection_kind": "session_weave",
+        "missing_member_policy": "surface_absence",
+        "title": "Raw JSON Weave",
+        "created_at": "2026-12-28T05:00:00Z",
+        "members": [{"genesis_id": gid, "head_ids": list(manifest["head_ids"]), "status": "present"}],
+    }
+    r_col = client.post(
+        "/akousma/auditum/import",
+        content=json.dumps(col).encode("utf-8"),
+        headers={**AUTH_HEADERS, "Content-Type": "application/json"},
+        params={"mode": "prompt"},
+    )
+    assert r_col.status_code == 200, r_col.text
+    assert r_col.json()["kind"] == "collection"
+    assert r_col.json()["collection_id"] == "col_raw_json"
+
+    r_col_sound = client.post(
+        "/akousma/auditum/import",
+        content=json.dumps(col).encode("utf-8"),
+        headers={**AUTH_HEADERS, "Content-Type": "application/json"},
+        params={"mode": "sound"},
+    )
+    assert r_col_sound.status_code == 400
 
 
 # ── auditum 0.3.0 policy_ref non-local export gate ───────────────────────────

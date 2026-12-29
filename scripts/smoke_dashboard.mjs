@@ -430,6 +430,37 @@ async function checkStoppedResumeDoesNotSound() {
   }
 }
 
+async function checkAuditumInspectRace() {
+  const { createAuditumInspectCoordinator } = await loadDashboardModule("auditum_transfer.js");
+  const pending = [];
+  const signals = [];
+  const coordinator = createAuditumInspectCoordinator((_base, _path, opts) => {
+    signals.push(opts.signal);
+    return new Promise((resolve) => {
+      pending.push(resolve);
+    });
+  });
+  const applied = [];
+  const firstRun = coordinator.run("http://127.0.0.1:5178", new FormData(), {}, {
+    onSuccess: (data) => applied.push(data.genesis_id),
+  });
+  const secondRun = coordinator.run("http://127.0.0.1:5178", new FormData(), {}, {
+    onSuccess: (data) => applied.push(data.genesis_id),
+  });
+  assert.equal(signals[0].aborted, true, "newer inspection must abort prior in-flight request");
+  assert.equal(signals[1].aborted, false, "latest inspection signal must stay active");
+
+  // Resolve the newer request first, then let the stale request resolve later.
+  pending[1]({ ok: true, status: 200, json: async () => ({ genesis_id: "new" }) });
+  const r2 = await secondRun;
+  pending[0]({ ok: true, status: 200, json: async () => ({ genesis_id: "old" }) });
+  const r1 = await firstRun;
+
+  assert.equal(r2.stale, false);
+  assert.equal(r1.stale, true);
+  assert.deepEqual(applied, ["new"], "stale inspection response must never overwrite newer file");
+}
+
 checkJsSyntax();
 await import("./smoke_sessions.mjs");
 await import("./smoke_media.mjs");
@@ -443,6 +474,7 @@ await checkAudioEngineContracts();
 await checkWavetableZeroGain();
 await checkStoppedResumeDoesNotSound();
 await checkCosmoauditionDataBoundary();
+await checkAuditumInspectRace();
 checkPetriActionContracts();
 checkTimelineContracts();
 checkListenerContracts();

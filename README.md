@@ -408,9 +408,9 @@ reuses the dashboard's Micro v2 kernel and emits validated processing receipts.
 GERM vendors `auditum 0.3.0`, `akousma 0.13.0`, and `akousmata 0.12.0` to support
 portable `.auditum` record transfer from Khipu and Akousmata:
 
-- **Import (`POST /akousma/auditum/import`)**: Owner-authorized multipart upload
-  accepting `.auditum` archives or `auditum.collection/1` JSON (`session_weave` and
-  `constellation`) with `mode` set to `prompt`, `sound`, or `both`. Prompt derivation
+- **Import (`POST /akousma/auditum/import`)**: Owner-authorized upload accepting
+  `multipart/form-data` or raw `.auditum` / `application/json` bodies (with `mode`
+  form field or query param set to `prompt`, `sound`, or `both`). Prompt derivation
   reads standard Core layers first (`encounter`, `observation` with `tiers`, `events`,
   `mode_frame`, and `orientation_sha256`, `dispute`, and `annotation`) before merging
   SFL profile cues while scrubbing unsafe text and keeping disclosures and private
