@@ -204,8 +204,9 @@ listening, re-listening, sonic memory, and cultivation.
 | Component | Version / contract | GERM integration |
 | --- | --- | --- |
 | [OÍDA](https://github.com/sonicfieldlabs/oida) | `oida/gateway/v0.6` | Re-listen to generated sound, derive editable prompts, and retain a listening only when requested. |
-| [Earworm](https://github.com/sonicfieldlabs/earworm) | `akousma 0.11.4` (pinned) / Akousma spec 1.6 / `earworm/auditum/v2` | Preserve accountable listener types, route decisions, honest absence, disagreement, provenance, lineage, and additive revisions without treating them as equivalent. |
-| [Akousmata](https://github.com/sonicfieldlabs/akousmata) | `akousmata 0.10.7` (pinned; optional `spectral` extra) | Import remembered sound, prompt, or lineage; write successful generations back as child akousmata and retain supplied auditum blocks. |
+| [Earworm](https://github.com/sonicfieldlabs/earworm) | `akousma 0.13.0` (pinned) / Akousma spec 1.6 / `earworm/auditum/v2` | Preserve accountable listener types, route decisions, honest absence, disagreement, provenance, lineage, and additive revisions without treating them as equivalent. |
+| [Akousmata](https://github.com/sonicfieldlabs/akousmata) | `akousmata 0.12.0` (pinned; optional `spectral` extra) | Import remembered sound, prompt, or lineage; write successful generations back as child akousmata and retain supplied auditum blocks. |
+| [Auditum](https://github.com/sonicfieldlabs/auditum-record) | `auditum 0.3.0` (pinned) / `v1.0-draft3` | Verify, inspect, import, and export portable `.auditum` records and `auditum.collection/1` weaves with Core-first cues, policy conformance checks, and media release gates. |
 | [AKOÚŌ](https://github.com/sonicfieldlabs/akouo) | `akouo-contract 0.13.2` (pinned) / `akouo/v0.9` | Keeps embodied reports distinct from machine inference while structuring evidence permissions, apparatus, temporal passes, and covenants. |
 | [Algophony](https://github.com/sonicfieldlabs/algophony) | No version pinned | Can evaluate lineage-bearing generation batches without changing GERM's generation state. |
 | [ORAM](https://github.com/sonicfieldlabs/oram) | No version pinned | Uses the local GERM-compatible generation surface for constrained sound summoning and transformation. |
@@ -401,6 +402,40 @@ MPL-2.0. See [LICENSE](LICENSE).
 
 The [MASA granulation processor](docs/processing-adapter.md)
 reuses the dashboard's Micro v2 kernel and emits validated processing receipts.
+
+### Auditum (`v1.0-draft3`) and Khipu transfer
+
+GERM vendors `auditum 0.3.0`, `akousma 0.13.0`, and `akousmata 0.12.0` to support
+portable `.auditum` record transfer from Khipu and Akousmata:
+
+- **Import (`POST /akousma/auditum/import`)**: Owner-authorized upload accepting
+  `multipart/form-data` or raw `.auditum` / `application/json` bodies (with `mode`
+  form field or query param set to `prompt`, `sound`, or `both`). Prompt derivation
+  reads standard Core layers first (`encounter`, `observation` with `tiers`, `events`,
+  `mode_frame`, and `orientation_sha256`, `dispute`, and `annotation`) before merging
+  SFL profile cues while scrubbing unsafe text and keeping disclosures and private
+  fields isolated. Media-only `governance.refusal` layers still allow `prompt` mode
+  while total or encounter-wide refusals fail closed. `sound` and `both` modes fail
+  closed unless embedded audio is verified and authorized without active refusal,
+  revocation, expiry, or unverified policy constraints.
+- **Dashboard Chamber UI**: Use **Load `.auditum`** in the Chamber transport bar or
+  source menu, or drag and drop a `.auditum` archive or collection JSON onto the board
+  to open the Context Inspector (genesis or collection id, `mode_frame`,
+  `orientation_sha256`, tiers, disputes, policy conformance, audio authorization badge,
+  editable prompt preview, and `prompt` / `sound` / `both` mode selector). Use
+  **Export `.auditum`** on sound nodes or inside Sound Metadata to download a redacted
+  archive for a retained Akousma record.
+- **Foreign parents and explicit consent**: `record_generation()` and
+  `POST /akousma/generation` accept optional `consent_status` (validated against the
+  Akousma consent enum, leaving the restrictive default unchanged when omitted). When
+  `source_genesis_ids` (or `allow_foreign_parents`) is supplied, only locally existing
+  IDs remain in `lineage.parent_akousma_ids` while foreign IDs and portable
+  `source_genesis_ids` are preserved in `extensions["germ.conditioning"]` and exported
+  `derivation` layers.
+- **Policy conformance**: Non-local export of records carrying `policy_ref` layers
+  requires matching `auditum.policy/1` documents passed via `policies` (or explicit
+  local opt-in via `allow_unverified_external_policy=True`); HTTP export stays
+  fail-closed by default.
 
 ### Derivation templates
 

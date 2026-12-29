@@ -13060,3 +13060,249 @@ body.canvas-active .tab-panel.active:not(#tab-chamber):not(#tab-onebit) {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Auditum transfer & Context Inspector */
+.auditum-drop-overlay {
+  position: fixed;
+  inset: 18px;
+  z-index: 940;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--leaf);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--panel) 84%, transparent);
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.auditum-drop-overlay[hidden] {
+  display: none;
+}
+
+.auditum-inspector-dialog {
+  width: min(640px, calc(100vw - 32px));
+  max-height: min(86vh, 760px);
+  display: flex;
+  flex-direction: column;
+}
+
+.auditum-inspector-body {
+  padding: 0 20px 20px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.auditum-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.auditum-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  border: 1px solid var(--line);
+}
+
+.auditum-badge.is-neutral {
+  background: var(--pale-blue-bg);
+  color: var(--pale-blue-text);
+}
+
+.auditum-badge.is-ok {
+  background: var(--pale-green-bg);
+  color: var(--pale-green-text);
+}
+
+.auditum-badge.is-warn {
+  background: var(--pale-amber-bg);
+  color: var(--pale-amber-text);
+}
+
+.auditum-badge.is-bad {
+  background: var(--pale-red-bg);
+  color: var(--pale-red-text);
+}
+
+.auditum-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px 14px;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+
+.auditum-fact dt {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.auditum-fact dd {
+  margin: 2px 0 0;
+  font-size: 12.5px;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.auditum-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.auditum-section-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-soft);
+}
+
+.auditum-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.auditum-list-item {
+  font-size: 12.5px;
+  color: var(--ink);
+}
+
+.auditum-muted {
+  color: var(--ink-soft);
+  font-size: 12px;
+}
+
+.auditum-empty {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.auditum-mode-row {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.auditum-mode-btn {
+  padding: 5px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line-dark);
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.auditum-mode-btn.is-active {
+  border-color: var(--leaf);
+  background: var(--leaf);
+  color: var(--panel);
+}
+
+.auditum-mode-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.auditum-prompt-preview {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--line-dark);
+  border-radius: 8px;
+  padding: 9px 10px;
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12.5px;
+  resize: vertical;
+}
+
+.auditum-auth-card {
+  border: 1px solid var(--line-dark);
+  border-radius: 10px;
+  padding: 12px;
+  background: var(--panel-2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.auditum-auth-row {
+  display: flex;
+  gap: 8px;
+}
+
+.auditum-auth-row input {
+  flex: 1;
+  padding: 6px 9px;
+  border: 1px solid var(--line-dark);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--ink);
+}
+
+.auditum-error-banner {
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: var(--pale-red-bg);
+  color: var(--pale-red-text);
+  font-size: 12.5px;
+}
+
+.auditum-ok-banner {
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: var(--pale-green-bg);
+  color: var(--pale-green-text);
+  font-size: 12.5px;
+}
+
+.auditum-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.auditum-primary-btn,
+.auditum-secondary-btn {
+  padding: 6px 13px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  cursor: pointer;
+  border: 1px solid var(--line-dark);
+}
+
+.auditum-primary-btn {
+  background: var(--leaf);
+  border-color: var(--leaf);
+  color: var(--panel);
+}
+
+.auditum-secondary-btn {
+  background: var(--panel);
+  color: var(--ink);
+}
+
+.auditum-primary-btn:disabled,
+.auditum-secondary-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}

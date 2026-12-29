@@ -20,21 +20,28 @@ from __future__ import annotations
 
 import hmac
 import html
+import io
 import re
 import json
 import os
-from typing import Any
+from typing import Any, Literal
 
 import auditum
 from fastapi import APIRouter, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import Field
+from starlette.datastructures import UploadFile as FormUpload
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from server.akousma_store import (
+    MAX_PROMPT_ARCHIVE_BYTES,
     AkousmaUnavailable,
     derive_prompt,
     derive_prompt_contract,
+    derive_prompt_contract_from_collection_bytes,
     export_generation_auditum,
+    import_auditum_bytes,
+    index_collection_member_archives,
     open_store,
     record_generation,
     resolve_audio_path,
@@ -197,13 +204,7 @@ def get_akousma_record(akousma_id: str) -> dict[str, Any]:
         store.close()
 
 
-@router.get("/akousma/auditum/{akousma_id}")
-def get_akousma_auditum(
-    request: Request,
-    akousma_id: str,
-    projection: str = "redacted",
-    include_audio: bool = False,
-) -> Response:
+def _require_owner_auth(request: Request) -> None:
     token = os.getenv("GERM_AUTH_TOKEN", "")
     if not token.strip() or not hmac.compare_digest(
         request.headers.get("authorization", "").encode(), ("Bearer " + token).encode()
@@ -215,6 +216,16 @@ def get_akousma_auditum(
         "same-origin",
     } or request.headers.get("origin") not in {None, str(request.base_url).rstrip("/")}:
         raise HTTPException(403, "Owner origin required")
+
+
+@router.get("/akousma/auditum/{akousma_id}")
+def get_akousma_auditum(
+    request: Request,
+    akousma_id: str,
+    projection: str = "redacted",
+    include_audio: bool = False,
+) -> Response:
+    _require_owner_auth(request)
     if projection == "full" and (
         not request.client or request.client.host not in {"::1", "127.0.0.1"}
     ):
@@ -253,6 +264,213 @@ def get_akousma_auditum(
                 "Cache-Control": "private, no-store",
             },
         )
+    finally:
+        store.close()
+
+
+def _parse_bool_flag(raw_value: Any, *, field_name: str) -> bool:
+    if isinstance(raw_value, bool):
+        return raw_value
+    text = str(raw_value or "").strip().lower()
+    if text in ("", "false", "0", "no"):
+        return False
+    if text in ("true", "1", "yes"):
+        return True
+    raise HTTPException(400, f"Invalid boolean value for {field_name}")
+
+
+_RAW_AUDITUM_CONTENT_TYPES = frozenset(
+    {
+        "application/vnd.auditum+zip",
+        "application/zip",
+        "application/octet-stream",
+        "application/json",
+    }
+)
+
+
+async def _bounded_upload(request: Request, limit: int):
+    """Count the entire request before spooling, including chunked multipart bodies."""
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(413, "Auditum upload exceeds the import size limit")
+        yield chunk
+
+
+@router.post("/akousma/auditum/import")
+async def import_auditum_archive(request: Request) -> dict[str, Any]:
+    _require_owner_auth(request)
+    limit = min(settings.max_upload_bytes, MAX_PROMPT_ARCHIVE_BYTES)
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    filename_lower = ""
+    member_files: list[bytes] = []
+
+    if content_type == "multipart/form-data":
+        # One manifest plus at most 128 exported Khipu encounters.
+        parser = MultiPartParser(
+            request.headers, _bounded_upload(request, limit), max_files=129, max_fields=2
+        )
+        try:
+            form = await parser.parse()
+        except MultiPartException as exc:
+            raise HTTPException(400, "Invalid Auditum multipart upload") from exc
+        try:
+            upload = form.get("file")
+            if not isinstance(upload, FormUpload) or len(form.getlist("file")) != 1:
+                raise HTTPException(400, "Expected one multipart file field")
+            if form.keys() - {"file", "member_files", "mode", "verify_signatures"}:
+                raise HTTPException(400, "Unexpected multipart field")
+            if any(len(form.getlist(key)) > 1 for key in ("mode", "verify_signatures")):
+                raise HTTPException(400, "Duplicate Auditum import option")
+            mode = str(form.get("mode", "prompt") or "prompt").strip()
+            verify_signatures = _parse_bool_flag(
+                form.get("verify_signatures", "false"), field_name="verify_signatures"
+            )
+            filename_lower = (upload.filename or "").lower()
+            raw = await upload.read()
+            for part in form.getlist("member_files"):
+                if not isinstance(part, FormUpload) or not part.size:
+                    raise HTTPException(400, "Expected a nonempty member archive")
+                member_files.append(await part.read())
+        finally:
+            await form.close()
+    elif content_type in _RAW_AUDITUM_CONTENT_TYPES:
+        mode = str(request.query_params.get("mode", "prompt") or "prompt").strip()
+        verify_signatures = _parse_bool_flag(
+            request.query_params.get("verify_signatures", "false"),
+            field_name="verify_signatures",
+        )
+        raw = b"".join([chunk async for chunk in _bounded_upload(request, limit)])
+    else:
+        raise HTTPException(
+            415,
+            "Expected multipart/form-data or raw .auditum / application/json body",
+        )
+
+    if mode not in ("prompt", "sound", "both"):
+        raise HTTPException(400, "mode must be one of ('prompt', 'sound', 'both')")
+    if not raw:
+        raise HTTPException(400, "Auditum upload is empty")
+
+    is_collection = (
+        content_type == "application/json"
+        or filename_lower.endswith(".json")
+        or raw.lstrip()[:1] == b"{"
+    )
+    if member_files and not is_collection:
+        raise HTTPException(400, "Member archives require a collection")
+
+    store = _store()
+    try:
+        if is_collection:
+            if mode != "prompt":
+                raise HTTPException(
+                    400,
+                    "auditum.collection/1 documents carry no embedded audio; use mode=prompt",
+                )
+            try:
+                member_archives = index_collection_member_archives(
+                    member_files, verify_signatures=verify_signatures
+                )
+                contract = derive_prompt_contract_from_collection_bytes(
+                    raw,
+                    verify_signatures=verify_signatures,
+                    member_archives=member_archives,
+                    store=store,
+                )
+            except PermissionError as exc:
+                raise HTTPException(403, str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            gen_ctx = contract.get("generation_context") or {}
+            src = contract.get("source") or {}
+            return {
+                "kind": "collection",
+                "mode": "prompt",
+                "collection_id": src.get("collection_id"),
+                "collection_kind": src.get("collection_kind"),
+                "missing_member_policy": src.get("missing_member_policy"),
+                "collection_sha256": src.get("collection_sha256"),
+                "source_genesis_ids": src.get("source_genesis_ids") or [],
+                "profiles": src.get("profiles") or [],
+                "policy_conformance": gen_ctx.get("policy_conformance"),
+                "media_statuses": [],
+                "audio_authorized": False,
+                "audio_auth_reason": "Collections carry no embedded audio",
+                "mode_frames": gen_ctx.get("mode_frames") or [],
+                "orientation_sha256s": gen_ctx.get("orientation_sha256s") or [],
+                "tiers": gen_ctx.get("tiers") or [],
+                "disputes": gen_ctx.get("disputes") or [],
+                "absences": gen_ctx.get("absences") or [],
+                "coded_silence_cues": gen_ctx.get("coded_silence_cues") or [],
+                "prompt_contract": contract,
+                "import_result": None,
+            }
+
+        try:
+            info, media_bundle = import_auditum_bytes(
+                raw,
+                include_media=(mode != "prompt"),
+                verify_signatures=verify_signatures,
+                store=store,
+                max_bytes=limit,
+            )
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+        if mode == "prompt":
+            return {**info, "mode": "prompt", "import_result": None}
+
+        assert media_bundle is not None
+        media_bytes, media_filename, media_meta = media_bundle
+        genesis_id = media_meta["genesis_id"]
+        contract = info.get("prompt_contract") if isinstance(info.get("prompt_contract"), dict) else {}
+        source_payload: dict[str, Any] = {
+            "type": "imported",
+            "kind": "auditum",
+            "genesis_id": genesis_id,
+            "source_genesis_ids": [genesis_id],
+            "archive_sha256": media_meta.get("archive_sha256"),
+            "media_id": media_meta.get("media_id"),
+            "media_sha256": media_meta.get("media_sha256"),
+        }
+        covenant = contract.get("covenant")
+        if isinstance(covenant, dict) and covenant:
+            source_payload["covenant"] = covenant
+        metadata = {
+            "prompt": str(contract.get("prompt") or "") if mode == "both" else "",
+            "output_name": f"auditum_{genesis_id.removeprefix('sha256:')[:16]}",
+            "source_type": "imported",
+            "source": source_payload,
+            "lineage": {
+                "operation": "auditum-import",
+                "source_genesis_ids": [genesis_id],
+            },
+        }
+        media_upload = UploadFile(
+            file=io.BytesIO(media_bytes),
+            filename=media_filename,
+            size=len(media_bytes),
+        )
+        try:
+            result = await import_audio(file=media_upload, metadata=json.dumps(metadata))
+        finally:
+            await media_upload.close()
+        return {
+            **info,
+            "mode": mode,
+            "prompt_contract": contract if mode == "both" else None,
+            "import_result": {
+                "job_id": result.job_id,
+                "audio_files": result.audio_files,
+                "metadata_files": result.metadata_files,
+                "status": result.status,
+            },
+        }
     finally:
         store.close()
 
@@ -297,6 +515,7 @@ class GenerationAkousmaRequest(JSONRequestModel):
     params: dict[str, Any] = Field(default_factory=dict)
     parent_akousma_ids: list[str] = Field(default_factory=list, max_length=64)
     source_genesis_ids: list[str] = Field(default_factory=list, max_length=64)
+    allow_foreign_parents: bool = False
     relations: list[dict[str, Any]] = Field(default_factory=list, max_length=128)
     listening: dict[str, Any] = Field(default_factory=dict)
     tags: list[str] = Field(default_factory=list, max_length=128)
@@ -304,14 +523,16 @@ class GenerationAkousmaRequest(JSONRequestModel):
     session_id: str = Field(default="", max_length=256)
     germ_lineage: dict[str, Any] = Field(default_factory=dict)
     covenant: dict[str, Any] = Field(default_factory=dict)
+    consent_status: Literal["owned", "licensed", "public_domain", "unknown", "restricted"] | None = None
 
 
 @router.post("/akousma/generation")
 def write_generation_akousma(request: GenerationAkousmaRequest) -> dict[str, Any]:
     store = _store()
     try:
-        for pid in request.parent_akousma_ids:
-            _get_record(store, pid)
+        if not request.source_genesis_ids and not request.allow_foreign_parents:
+            for pid in request.parent_akousma_ids:
+                _get_record(store, pid)
         try:
             audio_path = storage.resolve_existing_input_audio_path(
                 request.audio_path,
@@ -325,6 +546,7 @@ def write_generation_akousma(request: GenerationAkousmaRequest) -> dict[str, Any
                 params=request.params,
                 parent_akousma_ids=request.parent_akousma_ids,
                 source_genesis_ids=request.source_genesis_ids or None,
+                allow_foreign_parents=request.allow_foreign_parents,
                 relations=request.relations,
                 listening=request.listening,
                 tags=request.tags,
@@ -332,6 +554,7 @@ def write_generation_akousma(request: GenerationAkousmaRequest) -> dict[str, Any
                 session_id=request.session_id or None,
                 germ_lineage=request.germ_lineage or None,
                 covenant=request.covenant or None,
+                consent_status=request.consent_status,
                 store=store,
             )
         except FileNotFoundError as exc:

@@ -175,15 +175,48 @@ cryptographic prompt digest. External media references require a separate
 release workflow. Imported archive observations are untrusted and have no
 default permission to write back to Akousmata.
 
+## POST /akousma/auditum/import
+
+Requires a bearer token matching a configured `GERM_AUTH_TOKEN` even on loopback,
+same-origin headers, and the current workspace binding in managed workspaces.
+Accepts either `multipart/form-data` with `file` (a `.auditum` archive or an
+`auditum.collection/1` JSON file), `mode` (`prompt` default, `sound`, or `both`),
+and optional `verify_signatures`, or a raw body (`application/vnd.auditum+zip`,
+`application/zip`, `application/octet-stream`, or `application/json`) with `mode`
+and `verify_signatures` query parameters. Unsupported content types return 415.
+
+For a collection, attach each present member's `.auditum` archive as a repeated
+`member_files` part. GERM verifies the archives, matches genesis and head IDs
+against the manifest, and rejects duplicate or unrelated uploads. A member may
+also resolve from the local store. Under `fail_closed`, any absent or unresolved
+member returns HTTP 400. The entire request, including multipart framing, must
+fit within both the configured upload limit and 64 MiB or GERM returns HTTP 413.
+
+In `prompt` mode, GERM verifies the archive or collection strictly (supporting
+`session_weave` and `constellation` collections with `missing_member_policy` and
+coded silence cues), extracts Core-first listening context (`encounter`,
+`observation` tiers/events/`mode_frame`/`orientation_sha256`, `dispute`, and
+`annotation`), merges validated SFL profile cues, and returns an untrusted
+`oida-germ.prompt/v0.1` handoff plus Context Inspector metadata. Media-only
+`governance.refusal` layers allow `prompt` mode only when all stated gates,
+controls and policy metadata agree on media scope. Contradictory scopes,
+encounter-wide refusals and policy-forbidden text fail closed.
+
+In `sound` and `both` modes, collections are rejected with 400 and `.auditum`
+archives must carry verified embedded audio with active authorization (no
+refusal, no revocation or expiry, no unverified external policy, no private
+observation, and an active `media_release` receipt on non-full projections).
+Unauthorized extraction fails closed with 403 before audio import runs.
+
 ## GET /akousma/lineage/{akousma_id}
 
 Returns `{record, parents, children, ancestor_ids}` with parent/child records
-resolved from the shared store — the data behind the lineage explorer.
+resolved from the shared store, the data behind the lineage explorer.
 
 ## POST /akousma/generation
 
 Writes a germ generation into the shared store as a new akousma whose
-`lineage.parent_akousma_ids` point at its sources.
+`lineage.parent_akousma_ids` point at its local sources.
 
 ```json
 {
@@ -192,12 +225,20 @@ Writes a germ generation into the shared store as a new akousma whose
   "model": "stable-audio-3",
   "operation": "audio-to-audio",
   "parent_akousma_ids": ["akm_..."],
+  "source_genesis_ids": ["sha256:..."],
+  "consent_status": "owned",
   "tags": ["metallic"]
 }
 ```
 
-Unknown parent ids are rejected with 404; the response returns `akousma_id` plus the
-full record. The audio stays in place (referenced by `file://` uri + content hash).
+Unknown parent ids are rejected with 404 unless `source_genesis_ids` (or
+`allow_foreign_parents: true`) is provided, in which case only locally existing
+ids enter `lineage.parent_akousma_ids` and foreign ids plus portable
+`source_genesis_ids` are recorded under `extensions["germ.conditioning"]`.
+`consent_status` is an optional opt-in validated against `owned`, `licensed`,
+`public_domain`, `unknown`, and `restricted`; omitting it preserves the default.
+The response returns `akousma_id` plus the full record. The audio stays in place
+(referenced by `file://` uri + content hash).
 
 ## GET /huggingface/status
 

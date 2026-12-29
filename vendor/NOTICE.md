@@ -4,7 +4,7 @@ The package identities, source baselines and artifact digests are recorded in
 Installation uses the vendored bytes and requires no sibling checkouts.
 
 AKOÚŌ 0.13.2 used the recorded commit and Hatchling's default timestamp.
-Auditum 0.2.0, Akousma 0.12.0, and Akousmata 0.11.0 were built deterministically
+Auditum 0.3.0, Akousma 0.13.0, and Akousmata 0.12.0 were built deterministically
 from their recorded owner commits with `SOURCE_DATE_EPOCH=1796947200`. Preserve
 these exact artifacts until the owners provide committed replacements. Registry
 publication and runtime rollout are separate.

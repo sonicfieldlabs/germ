@@ -104,6 +104,9 @@
                 <button id="canvasLoadSnapshotBtn" class="transport-icon-button" type="button" aria-label="Open sessions and snapshots" title="Sessions &amp; snapshots" data-help="Open server sessions (shared with the mac app) and local snapshots.">
                   <svg class="button-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 15v4a2 2 0 002 2h14a2 2 0 002-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
                 </button>
+                <button id="canvasLoadAuditumBtn" class="transport-icon-button" type="button" aria-label="Load .auditum archive" title="Load .auditum" data-help="Load a .auditum archive or collection JSON into the Context Inspector.">
+                  <svg class="button-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M12 18v-6"/><path d="m9 15 3-3 3 3"/></svg>
+                </button>
                 <button id="canvasSnapshotBtn" class="transport-icon-button" type="button" aria-label="Save canvas snapshot" title="Save snapshot" data-help="Save the current graph snapshot.">
                   <svg class="button-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 01-2-2V5a2 2 0 012-2h11l5 5v11a2 2 0 01-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
                 </button>
@@ -416,6 +419,11 @@
                             <span class="source-tool-icon"><svg class="source-tool-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#sourceIconImage"></use></svg></span>
                             <strong class="source-tool-title">Image</strong>
                             <span class="source-tool-desc">Use image input with local fallback or cloud opt-in.</span>
+                          </button>
+                          <button class="source-tool-card" type="button" title="Load .auditum" aria-label="Load .auditum archive or collection" data-action="canvas-source-option" data-source="auditum">
+                            <span class="source-tool-icon"><svg class="source-tool-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#sourceIconUpload"></use></svg></span>
+                            <strong class="source-tool-title">Load .auditum</strong>
+                            <span class="source-tool-desc">Import archive or collection context.</span>
                           </button>
                         </section>
                         <section class="canvas-source-panel" data-source-panel="time" aria-label="Time modules" hidden>
@@ -1032,8 +1040,26 @@
               </section>
             </div>
 
+            <div id="auditumInspectorModal" class="canvas-modal" role="dialog" aria-modal="true" aria-labelledby="auditumInspectorTitle" hidden>
+              <section class="canvas-modal-dialog auditum-inspector-dialog">
+                <header class="canvas-modal-head">
+                  <div>
+                    <span class="eyebrow">Auditum transfer</span>
+                    <h2 id="auditumInspectorTitle">Context Inspector</h2>
+                  </div>
+                  <button class="secondary" type="button" data-action="canvas-close-modal" data-modal-id="auditumInspectorModal">Close</button>
+                </header>
+                <div id="auditumInspectorBody" class="auditum-inspector-body"></div>
+              </section>
+            </div>
+
+            <div id="auditumDropOverlay" class="auditum-drop-overlay" hidden>
+              <span>Drop .auditum archive or collection JSON</span>
+            </div>
+
             <input id="canvasUploadInput" type="file" accept="audio/*,.wav,.mp3,.ogg,.flac,.m4a,.aif,.aiff,.webm" multiple style="display:none" />
             <input id="canvasImageInput" type="file" accept="image/jpeg,image/png,image/webp" style="display:none" />
+            <input id="canvasAuditumInput" type="file" accept=".auditum,.json" style="display:none" />
           </section>
 
           <!-- MICROCOSMOS -->
